@@ -5,61 +5,27 @@ pub mod openai_responses;
 pub(crate) mod sse;
 #[cfg(test)]
 pub(crate) mod wire;
-use crate::llm::registry::RoutedModel;
-use crate::llm::types::ProviderId;
+
+use super::{magpie::Endpoint, registry::RoutedModel};
 use anyhow::Result;
-use miumiu_core::model::ModelClient;
+use miumiu_core::{llm::Wire, model::ModelClient};
 use std::sync::Arc;
 
-/// Builds the wire client for one authenticated route. The router calls it on every
-/// attempt, so the client always reflects the current route and credentials.
-pub type ConnectModel =
-    Arc<dyn Fn(&RoutedModel, &str) -> Result<Arc<dyn ModelClient>> + Send + Sync>;
+pub type ConnectModel = Arc<dyn Fn(&RoutedModel) -> Result<Arc<dyn ModelClient>> + Send + Sync>;
 
-fn connect_anthropic(routed: &RoutedModel, api_key: &str) -> Result<Arc<dyn ModelClient>> {
-    let model = anthropic::AnthropicModel::new(
-        routed.provider.base_url.as_deref(),
-        api_key.to_owned(),
-        routed.route.model.clone(),
-        routed.provider.session_id.clone(),
-    )?;
-    Ok(Arc::new(model))
-}
-
-const SESSION_ID_ENV: &str = "MIUMIU_CUSTOM_SESSION_ID";
-
-fn resolve_session_id(routed: &RoutedModel) -> Option<String> {
-    let from_config = routed
-        .provider
-        .session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
-    if from_config.is_some() {
-        return from_config;
-    }
-    std::env::var(SESSION_ID_ENV)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-}
-
-fn connect_openai(routed: &RoutedModel, api_key: &str) -> Result<Arc<dyn ModelClient>> {
-    let model = openai_responses::OpenAiResponsesModel::openai(
-        routed.provider.base_url.as_deref(),
-        api_key.to_owned(),
-        routed.route.model.clone(),
-        resolve_session_id(routed),
-    )?;
-    Ok(Arc::new(model))
-}
-
-/// Match every supported provider to its wire adapter at startup.
-pub(crate) fn mount(id: ProviderId) -> (ProviderId, ConnectModel) {
-    let connect: ConnectModel = match id {
-        ProviderId::Anthropic => Arc::new(connect_anthropic),
-        ProviderId::OpenAi => Arc::new(connect_openai),
-    };
-    (id, connect)
+pub fn connect(routed: &RoutedModel) -> Result<Arc<dyn ModelClient>> {
+    let gateway = &routed.gateway;
+    let id = routed.model.id.clone();
+    Ok(match routed.model.wire {
+        Wire::Messages => Arc::new(anthropic::AnthropicModel::new(
+            gateway.endpoint(Endpoint::Messages),
+            gateway.bearer(),
+            id,
+        )?),
+        Wire::Responses => Arc::new(openai_responses::OpenAiResponsesModel::new(
+            gateway.endpoint(Endpoint::Responses),
+            gateway.bearer(),
+            id,
+        )?),
+    })
 }

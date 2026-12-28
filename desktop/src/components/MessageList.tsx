@@ -5,10 +5,10 @@ import { Input, TextView } from "nsh/base";
 import { t } from "nsh/i18n";
 import {
   activeSessionExpired,
+  activeSession,
   activeSessionId,
   activeWorkspaceRoot,
   cancelEditTurn,
-  chatRoute,
   copiedId,
   copyMessageText,
   editingRunId,
@@ -17,7 +17,10 @@ import {
   forkFromTurn,
   formatElapsedSeconds,
   formatSeconds,
-  hasConfiguredProvider,
+  gatewayStatus,
+  magpie,
+  selectableModels,
+  selectedModel,
   imageDataUrls,
   isStreamingActive,
   openArtifact,
@@ -459,10 +462,10 @@ function LiveStreamingTurn() {
 
 export function MessageList() {
   const emptySubtitle = () => {
-    if (chatRoute()) {
+    if (selectedModel() || (activeSession() && activeSession()?.head.agent !== "builtin")) {
       return activeSessionId() ? t("chat.empty.sendBelow") : t("chat.empty.createOrSelect");
     }
-    return hasConfiguredProvider() ? t("chat.empty.noModel") : t("chat.empty.noProvider");
+    return selectableModels().length ? t("chat.empty.noModel") : gatewayStatus(magpie());
   };
 
   return (
@@ -480,7 +483,7 @@ export function MessageList() {
             <MiuMiuIcon size={56} />
             <Text class="text-[18px] font-semibold text-foreground">{t("chat.empty.title")}</Text>
             <Text class="text-[13px] text-muted-foreground">{emptySubtitle()}</Text>
-            <If when={!chatRoute()}>
+            <If when={!selectedModel() && (!activeSession() || activeSession()?.head.agent === "builtin")}>
               <Button
                 testID="open-settings-cta"
                 label={t("chat.empty.openSettings")}

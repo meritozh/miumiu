@@ -189,7 +189,7 @@ mod tests {
             ("HOME", "/owner"),
             ("PATH", "/usr/bin:/bin"),
             ("LANG", "C"),
-            ("OPENAI_API_KEY", "sk-secret"),
+            ("PRIVATE_API_KEY", "sk-secret"),
             ("GEMINI_PROFILE", "work"),
         ]);
         let kept = environment(

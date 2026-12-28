@@ -14,7 +14,6 @@ common:
   dismissErrorA11y: "Dismiss error"
   open: "Open %{name}"
   save: "Save"
-  urlPlaceholder: "https://..."
 
 session:
   untitled: "New Chat"
@@ -34,7 +33,6 @@ errors:
   imagePreview: "Image preview unavailable."
   attachFiles: "Could not attach files. Check that they are readable and that the images total 15.875 MiB or less."
   noChatModel: "No chat model selected yet. Choose a model below or set a default in Settings."
-  noProvider: "No model provider configured yet. Open Settings to configure a provider."
   memoryNotEnabled: "This daemon doesn't have memory (knowledge/memory) enabled."
   memoryPageRepeated: "the daemon repeated a memory page"
   memoryChanged: "This memory was just changed. The latest version is shown; try again."
@@ -73,14 +71,27 @@ app:
     retry: "Retry"
     retryA11y: "Retry startup"
 
+magpie:
+  title: "Magpie gateway"
+  address: "Gateway address"
+  automatic: "Leave blank to detect automatically"
+  apiKey: "Gateway API key"
+  optional: "Optional"
+  keep: "Keep saved key"
+  clear: "Clear saved key"
+  model: "Default model"
+  refresh: "Refresh"
+  detecting: "Checking Magpie…"
+  probe: "Refresh to check these settings."
+  online: "Connected to Magpie"
+  empty: "Magpie is online but has no compatible models."
+  unreachable: "Start Magpie or check the gateway address, then refresh."
+  rejected: "Magpie rejected the API key. Check it in Settings."
+  failed: "Check the Magpie address and gateway configuration."
+
 onboarding:
   title: "Welcome to MiuMiu"
-  intro: "Configure a model provider now, or skip and set it up later in Settings (%{dataRoot})."
-  provider: "Provider"
-  apiKey: "API Key"
-  apiKeyPlaceholder: "sk-..."
-  baseUrl: "Base URL (Optional)"
-  defaultModel: "Default Model"
+  intro: "Choose a Magpie model or skip setup for now. Your data stays in %{dataRoot}."
   skip: "Skip for now"
   submit: "Save & Continue"
   submitA11y: "Save and Continue"
@@ -174,7 +185,6 @@ chat:
     sendBelow: "Send a message below to begin."
     createOrSelect: "Create or select a chat."
     noModel: "No chat model selected yet. Pick a model below or set a default in Settings."
-    noProvider: "No model provider configured yet. Set one up in Settings to start chatting."
     openSettings: "Open Settings"
   expired:
     title: "Session expired"
@@ -211,7 +221,6 @@ composer:
   reasoningEffort: "Reasoning Effort"
   effortA11y: "Reasoning effort %{effort}"
   models: "Models"
-  noProviders: "No model providers configured yet."
   configureInSettings: "Configure in Settings"
 
 inspector:
@@ -231,7 +240,7 @@ inspector:
 
 settings:
   title: "Settings"
-  subtitle: "Appearance, language, default workspace, and provider credentials"
+  subtitle: "Appearance, language, workspace and Magpie"
   saved: "Settings saved."
   savedRestart: "Settings saved. Restart the service to apply your changes."
   saving: "Saving..."
@@ -247,24 +256,13 @@ settings:
     optionA11y: "Language %{language}"
     system: "System"
   workspace:
-    title: "Workspace & Model Default"
+    title: "Workspace"
     folder: "Default Workspace Folder"
     browseA11y: "Browse default workspace"
   route:
     none: "No default model configured yet."
-    active: "Active route: %{provider} / %{model}"
-    activeWithEffort: "Active route: %{provider} / %{model} (%{effort})"
-    provider: "Default Provider"
-    providerA11y: "Default provider %{name}"
-    model: "Default Model"
-    modelPlaceholder: "Select a provider or enter model ID..."
-  providers:
-    title: "Providers"
-    authenticated: "Authenticated"
-    notConfigured: "Not configured"
-    apiKey: "API Key (leave blank to keep current)"
-    apiKeyPlaceholder: "Enter API key..."
-    baseUrl: "Base URL"
+    active: "Active model · %{model}"
+    activeWithEffort: "Active model · %{model} (%{effort})"
 
 project:
   new: "New Project"
@@ -287,7 +285,7 @@ memories:
   subtitle: "Check suggested memories before confirming them. Project memories apply only to their project."
   distillation:
     disabled: "Distillation is off (memory.distill.enabled is false), so no new memories are added from chats."
-    unrouted: "Distillation is not running: no model route is trusted with conversation content. Route memory or general to your chat provider, or list the provider in llm.memoryInference.trustedProviders."
+    unrouted: "Memory distillation needs a trusted model. Use the chat model’s owner for memory or general, or add the owner to llm.memoryInference.trustedOwners."
   forgotten: "Suggestions cleared: %{count}."
   loading: "Loading memories…"
   section: "%{label} (%{count})"

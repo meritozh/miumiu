@@ -31,8 +31,22 @@
     "runtimeModes": ["approval-required", "auto-accept-edits", "auto", "full-access"],
     "sessions": [],
     "projects": [],
-    "providers": [],
-    "models": [],
+    "magpie": {
+      "baseUrl": "http://127.0.0.1:1",
+      "source": "environment",
+      "connection": "online",
+      "detail": null,
+      "models": [
+        {
+          "id": "fixture/local",
+          "owner": "fixture",
+          "name": "Offline",
+          "wire": "responses",
+          "limit": { "context": 8192, "input": null, "output": 0 },
+          "reasoning": ["high", "xhigh"]
+        }
+      ]
+    },
     "chatRoute": null
   },
   "open": {

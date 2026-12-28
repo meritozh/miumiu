@@ -31,53 +31,39 @@ pub fn load_llm_config(raw: &serde_json::Value) -> anyhow::Result<LlmConfig> {
 mod tests {
     use super::*;
 
-    fn valid_raw_config() -> serde_json::Value {
-        serde_json::json!({
-            "llm": {
-                "providers": { "openai": { "apiKey": "sk-test" } },
-                "routing": {
-                    "chat": { "provider": "openai", "model": "test-model" },
-                    "general": { "provider": "openai", "model": "general-model" }
-                }
-            }
-        })
+    #[test]
+    fn routing_can_be_empty_or_include_both_required_tasks() {
+        use serde_json::json;
+        assert!(load_llm_config(&json!({})).is_err());
+        assert!(load_llm_config(&json!({"llm":{"routing":{}}}))
+            .unwrap()
+            .routing
+            .is_empty());
+        let mut raw = json!({"llm": {
+            "routing": {"chat":{"model":"a/b","reasoningEffort":"xhigh"}, "general":{"model":"c"}},
+            "memoryInference":{"trustedOwners":["c"]}
+        }});
+        let config = load_llm_config(&raw).unwrap();
+        assert_eq!(config.memory_inference.trusted_owners, ["c"]);
+        raw["llm"]["routing"]
+            .as_object_mut()
+            .unwrap()
+            .remove("chat");
+        assert!(load_llm_config(&raw)
+            .unwrap_err()
+            .to_string()
+            .contains("chat"));
     }
 
     #[test]
-    fn load_llm_config_validates_routing_and_missing_sections() {
-        let config = load_llm_config(&valid_raw_config()).unwrap();
-        assert_eq!((config.routing.len(), config.providers.contains_key("openai"), config.memory_inference.trusted_providers.is_empty()), (2, true, true));
-
-        assert!(load_llm_config(&serde_json::json!({})).unwrap_err().to_string().contains("missing 'llm'"));
-
-        let mut missing_chat = valid_raw_config();
-        missing_chat["llm"]["routing"].as_object_mut().unwrap().remove("chat");
-        assert!(load_llm_config(&missing_chat).unwrap_err().to_string().contains("chat"));
-
-        for raw in [serde_json::json!({ "llm": { "providers": {}, "routing": {} } }), serde_json::json!({ "llm": { "providers": {} } })] {
-            assert!(load_llm_config(&raw).unwrap().routing.is_empty());
+    fn legacy_fields_are_rejected() {
+        use serde_json::json;
+        for llm in [
+            json!({"providers": {}}),
+            json!({"memoryInference":{"trustedProviders":[]}}),
+            json!({"routing":{"chat":{"model":"m","provider":"p"},"general":{"model":"m"}}}),
+        ] {
+            assert!(load_llm_config(&json!({"llm":llm})).is_err());
         }
-    }
-
-    #[test]
-    fn load_llm_config_trust_overrides_and_filters() {
-        let mut raw = valid_raw_config();
-        raw["llm"]["providers"] = serde_json::json!({});
-        raw["llm"]["memoryInference"] = serde_json::json!({ "trustedProviders": ["anthropic"] });
-        let config = load_llm_config(&raw).unwrap();
-        assert!(config.providers.is_empty());
-        assert_eq!(config.memory_inference.trusted_providers, vec![miumiu_core::llm::ProviderId::Anthropic]);
-
-        let raw = serde_json::json!({
-            "llm": {
-                "providers": { "anthropic": { "apiKey": "sk-x", "models": { "claude-sonnet-4-6": { "limit": { "context": 500000 } } }, "blacklist": ["claude-opus-4-5"] } },
-                "routing": { "chat": { "provider": "anthropic", "model": "claude-sonnet-4-6" }, "general": { "provider": "anthropic", "model": "claude-haiku-4-5" } },
-                "disabled_providers": ["openai"]
-            }
-        });
-        let config = load_llm_config(&raw).unwrap();
-        let anthropic = &config.providers["anthropic"];
-        assert_eq!((anthropic.models.len(), anthropic.models.contains_key("claude-sonnet-4-6"), config.disabled_providers.len()), (1, true, 1));
-        assert_eq!(anthropic.blacklist, vec!["claude-opus-4-5"]);
     }
 }

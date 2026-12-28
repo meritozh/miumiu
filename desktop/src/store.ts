@@ -10,9 +10,9 @@ import {
 } from "./watch";
 import type {
   AppearanceMode, ArtifactRef, AttachmentRef, DaemonBootstrap, DistillationState, EnrichedTurn,
-  LanguageSetting, MemoryClass, MemoryDetail, MemoryView, ModelSummary, ProjectRecord,
-  ProviderSummary, ReasoningEffort, RouteConfig, SessionPurgePreview, SettingsSnapshot,
-  SetupProviderOption, UpdateSettingsRequest,
+  LanguageSetting, MemoryClass, MemoryDetail, MemoryView, ModelInfo, ProjectRecord,
+  Gateway, ReasoningEffort, RouteConfig, SessionPurgePreview, SettingsSnapshot,
+  SubmitSetupRequest, UpdateSettingsRequest,
 } from "./types";
 
 export type AppPhase = "stopping" | "restarting" | "failed" | "recovery" | "loading" | "onboarding" | "ready" | "error";
@@ -78,12 +78,10 @@ export const dataRoot = signal("");
 export const workspaceRoot = signal("");
 export const appearance = signal<AppearanceMode>("system");
 export const language = signal<LanguageSetting>("system");
-export const setupProviders = signal<SetupProviderOption[]>([]);
 
 export const projects = signal<ProjectRecord[]>([]);
 export const sessions = signal<Session[]>([]);
-export const providers = signal<ProviderSummary[]>([]);
-export const models = signal<ModelSummary[]>([]);
+export const magpie = signal<Gateway | null>(null);
 export const chatRoute = signal<RouteConfig | null>(null);
 export const settingsSnapshot = signal<SettingsSnapshot | null>(null);
 
@@ -182,27 +180,32 @@ export const activeWorkspaceRoot = computed(() => {
   return activeSession()?.head.workspaceRoot || activeProject()?.workspaceRoot || workspaceRoot() || ".";
 });
 export const ungroupedSessions = computed(() => sessions().filter((s) => !projects().some(p => p.id === s.head.projectId)));
-export const selectableModels = computed(() => models().filter((m) => m.selectable));
-
-export const hasConfiguredProvider = computed(
-  () => providers().some((p) => p.enabled && p.authenticated) || selectableModels().length > 0,
+export const selectableModels = computed(() => magpie()?.models ?? []);
+export const selectedModel = computed<ModelInfo | null>(() =>
+  selectableModels().find((m) => m.id === chatRoute()?.model) ?? null,
 );
 
-export const selectedModelSummary = computed<ModelSummary | null>(() => {
-  const route = chatRoute();
-  return route
-    ? models().find((m) => m.info.provider === route.provider && m.info.id === route.model) ?? null
-    : null;
-});
-
-export function missingChatRouteError(): string | null {
-  if (chatRoute() || (activeSession() && activeSession()?.head.agent !== "builtin")) return null;
-  return hasConfiguredProvider() ? t("errors.noChatModel") : t("errors.noProvider");
+export function gatewayStatus(report: Gateway | null): string {
+  if (!report) return t("magpie.detecting");
+  if (report.connection === "online" && !report.models.length) return t("magpie.empty");
+  return t(`magpie.${report.connection}`);
 }
 
-export const selectedModelSupportsReasoning = computed(() =>
-  Boolean(selectedModelSummary()?.info.capabilities.reasoning),
-);
+export function missingChatRouteError(): string | null {
+  if (activeSession() && activeSession()?.head.agent !== "builtin") return null;
+  if (selectedModel()) return null;
+  return selectableModels().length ? t("errors.noChatModel") : gatewayStatus(magpie());
+}
+
+export const selectedModelSupportsReasoning = computed(() => Boolean(selectedModel()?.reasoning.length));
+
+export async function refreshModels() {
+  const read = settingsRead;
+  await withErrorToast(async () => {
+    const report = await bridge.refreshModels();
+    if (read === settingsRead) magpie.set(report);
+  });
+}
 
 export const isStreamingActive = computed(() => {
   const state = activeSession()?.state;
@@ -322,10 +325,10 @@ function applySharedBootstrap(bootstrap: DaemonBootstrap, settings: SettingsSnap
     }
     runtimeModes.set(bootstrap.runtimeModes);
     grantedFeatures.set(bootstrap.features ?? []);
-    providers.set(bootstrap.providers ?? []);
-    models.set(bootstrap.models ?? []);
+    magpie.set(bootstrap.magpie);
     chatRoute.set(bootstrap.chatRoute);
-    settingsSnapshot.set(settings);
+    // A gateway status notification must not reset unsaved Settings drafts.
+    if (JSON.stringify(settingsSnapshot()) !== JSON.stringify(settings)) settingsSnapshot.set(settings);
   });
 }
 
@@ -630,10 +633,15 @@ async function start(open: () => Promise<CoreStatus>, progress: "loading" | "res
     applyLanguage(launch.language);
     batch(() => {
       dataRoot.set(launch.dataRoot);
-      setupProviders.set(launch.setupProviders ?? []);
     });
     if (launch.needsSetup) {
+      magpie.set(null);
       phase.set("onboarding");
+      void bridge.probeMagpie({}).then(report => {
+        if (current === lifecycle) magpie.set(report);
+      }).catch(error => {
+        if (current === lifecycle) showError(error);
+      });
       return;
     }
     await connectAndLoadWorkspace(current);
@@ -678,7 +686,7 @@ async function finishOnboarding(action: () => Promise<unknown>): Promise<void> {
   }
 }
 
-export const completeOnboarding = (input: { provider: string; apiKey: string; baseUrl: string; model: string }) =>
+export const completeOnboarding = (input: SubmitSetupRequest) =>
   finishOnboarding(() => bridge.submitSetup(input));
 export const skipOnboarding = () => finishOnboarding(bridge.skipSetup);
 
@@ -1044,14 +1052,13 @@ export async function changeAgent(id: string) {
 }
 
 export async function setModelAndEffort(
-  provider: string,
   model: string,
   reasoningEffort: ReasoningEffort | null | undefined,
 ) {
   const session = activeSession();
   const generation = sessionGeneration;
   await withErrorToast(async () => {
-    const route = await bridge.setChatRoute({ provider, model, reasoningEffort });
+    const route = await bridge.setChatRoute({ model, reasoningEffort });
     settingsRead++;
     chatRoute.set(route);
     if (generation === sessionGeneration && session) await openBranch(session, "builtin");
@@ -1143,10 +1150,9 @@ export function saveSettingsPatch(
 ): Promise<{ restartRequired: boolean } | null> {
   return withErrorToast(async () => {
     const res = await updateSettings(input);
-    const hasProviderOrRouteUpdate =
-      Object.keys(input.providers ?? {}).length > 0 || input.chatRoute !== undefined;
+    const changedRoute = input.magpie !== undefined || input.chatRoute !== undefined;
 
-    if (hasProviderOrRouteUpdate) {
+    if (changedRoute) {
       const { bootstrap, settings } = await bridge.connectBootstrap();
       applySharedBootstrap(bootstrap, settings ?? res.settings);
     } else {

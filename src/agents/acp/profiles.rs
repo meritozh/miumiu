@@ -279,7 +279,7 @@ mod tests {
         std::fs::write(&exe, "#!/bin/sh\n[ \"$1\" = --version ] && echo codex-cli 0.179.0\n").unwrap();
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let saved = serde_json::json!({
-            "llm": {"providers": {}, "routing": {}},
+            "llm": {"routing": {}},
             "harnesses": {
                 "review": {"kind":"acp","command":exe,"modes":{"plan":"plan"}},
                 "code": {"kind":"codex","command":exe},

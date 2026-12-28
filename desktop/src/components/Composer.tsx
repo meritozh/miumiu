@@ -8,19 +8,21 @@ import {
   chatRoute,
   composerText,
   formatReasoningEffort,
-  hasConfiguredProvider,
+  magpie,
+  gatewayStatus,
+  refreshModels,
   isStreamingActive,
   pendingAttachments,
   pickAttachments,
   removePendingAttachment,
   selectableModels,
-  selectedModelSummary,
+  selectedModel,
   selectedModelSupportsReasoning,
   sendMessage,
   sending,
   setModelAndEffort,
 } from "../store";
-import type { ModelSummary, ReasoningEffort } from "../types";
+import type { ModelInfo, ReasoningEffort } from "../types";
 import {
   ArrowUpIcon,
   CheckIcon,
@@ -33,29 +35,24 @@ import {
 import { HarnessPicker, ModeNotice, ModePicker } from "./HarnessControls";
 import { accentBlue, Button, IconButton, PillOption } from "./ui";
 
-const EFFORT_VALUES: ReasoningEffort[] = ["low", "medium", "high", "xhigh", "max"];
-
 export function Composer() {
   const pickerOpen = signal(false);
   let pickerButtonRef: ViewRef | undefined;
 
   const displayModelName = () =>
-    selectedModelSummary()?.info.name ??
+    selectedModel()?.name ??
     chatRoute()?.model ??
-    (hasConfiguredProvider() ? t("composer.selectModel") : t("composer.configureModel"));
+    (selectableModels().length ? t("composer.selectModel") : t("composer.configureModel"));
   const hasPayload = () =>
     composerText().trim().length > 0 || pendingAttachments().length > 0;
 
-  const handleSelectModel = (m: ModelSummary) => {
-    const effort = m.info.capabilities.reasoning
-      ? chatRoute()?.reasoningEffort ?? "high"
-      : null;
-    void setModelAndEffort(m.info.provider, m.info.id, effort);
+  const handleSelectModel = (m: ModelInfo) => {
+    void setModelAndEffort(m.id, chatRoute()?.reasoningEffort);
   };
 
   const handleSelectEffort = (effort: ReasoningEffort) => {
-    const activeModel = selectedModelSummary();
-    if (activeModel) void setModelAndEffort(activeModel.info.provider, activeModel.info.id, effort);
+    const activeModel = selectedModel();
+    if (activeModel) void setModelAndEffort(activeModel.id, effort);
   };
 
   return (
@@ -198,7 +195,7 @@ export function Composer() {
                   {t("composer.reasoningEffort")}
                 </Text>
                 <View class="flex-row items-center gap-1 rounded-lg bg-secondary p-1">
-                  <Each of={EFFORT_VALUES} key={(opt) => opt}>
+                  <Each of={selectedModel()?.reasoning ?? []} key={(opt) => opt}>
                     {(opt) => {
                       const label = () => formatReasoningEffort(opt());
                       return (
@@ -219,12 +216,17 @@ export function Composer() {
             </If>
 
             <View class="gap-1">
-              <Text class="text-[11px] font-medium text-muted-foreground px-1">{t("composer.models")}</Text>
+              <View class="flex-row items-center justify-between px-1">
+                <Text class="text-[11px] font-medium text-muted-foreground">{t("composer.models")}</Text>
+                <Button testID="model-refresh" label={t("magpie.refresh")} onPress={() => void refreshModels()} />
+              </View>
+              <If when={magpie()?.connection !== "online" || !selectableModels().length}>
+                <Text class="text-[12px] text-muted-foreground">{gatewayStatus(magpie())}</Text>
+              </If>
               <If
                 when={selectableModels().length > 0}
                 else={
                   <View class="gap-2.5 p-1">
-                    <Text class="text-[12px] text-muted-foreground">{t("composer.noProviders")}</Text>
                     <Button
                       testID="model-picker-open-settings-btn"
                       label={t("composer.configureInSettings")}
@@ -240,16 +242,15 @@ export function Composer() {
               >
                 <Scroll class="max-h-[240px]" scrollbar={true}>
                   <View class="gap-1">
-                    <Each of={selectableModels()} key={(m) => `${m.info.provider}:${m.info.id}`}>
+                    <Each of={selectableModels()} key={(m) => m.id}>
                       {(m) => {
                         const isCurrent = () =>
-                          selectedModelSummary()?.info.provider === m().info.provider &&
-                          selectedModelSummary()?.info.id === m().info.id;
+                          selectedModel()?.id === m().id;
                         return (
                           <View
-                            testID={`model-option-${m().info.id}`}
+                            testID={`model-option-${m().id}`}
                             role="button"
-                            accessibilityLabel={m().info.name}
+                            accessibilityLabel={m().name}
                             class={`flex-row items-center justify-between rounded-lg px-2.5 py-2 ${
                               isCurrent() ? "bg-secondary" : "hover:bg-secondary/70"
                             }`}
@@ -260,10 +261,10 @@ export function Composer() {
                           >
                             <View class="flex-1 pr-2">
                               <Text class="text-[13px] font-medium text-foreground">
-                                {m().info.name}
+                                {m().name}
                               </Text>
                               <Text class="text-[11px] text-muted-foreground">
-                                {m().info.provider}
+                                {m().owner}
                               </Text>
                             </View>
                             <If when={isCurrent()}>

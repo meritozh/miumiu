@@ -16,6 +16,7 @@ fn desktop_command_and_frame_views_round_trip() {
     let confirm = round_trip::<ConfirmMemory>(&wire["confirmMemory"]);
     assert_eq!(page.memories[0].revision, confirm.expected_revision);
     let bootstrap = round_trip::<Bootstrap>(&wire["bootstrap"]);
+    assert_eq!(bootstrap.magpie.models[0].reasoning[1].as_str(), "xhigh");
     assert_eq!(bootstrap.runtime_modes, miumiu_core::permission::RuntimeMode::ALL);
     round_trip::<ForkRequest>(&json!({"session":wire["snapshot"]["data"]["head"]["id"],"at":null}));
     round_trip::<ModeChange>(&json!({

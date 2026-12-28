@@ -16,6 +16,11 @@ pub struct SpawnedCore {
 
 /// Call inside a Tokio runtime. The supervisor owns and reaps the returned child.
 pub fn spawn_helper(paths: &RuntimePaths, exe: &Path) -> io::Result<SpawnedCore> {
+    spawn_helper_command(paths, Command::new(exe))
+}
+
+/// Configure child-only environment overrides without mutating the host process.
+pub fn spawn_helper_command(paths: &RuntimePaths, mut command: Command) -> io::Result<SpawnedCore> {
     const SLOT: i32 = 3;
     // UnixStream::pair creates an anonymous AF_UNIX/SOCK_STREAM socketpair
     // with close-on-exec set on both endpoints. Never clear it in the parent.
@@ -28,7 +33,6 @@ pub fn spawn_helper(paths: &RuntimePaths, exe: &Path) -> io::Result<SpawnedCore>
         .append(true)
         .mode(0o600)
         .open(&paths.daemon_log)?;
-    let mut command = Command::new(exe);
     command
         .arg("--rpc-fd")
         .arg(SLOT.to_string())

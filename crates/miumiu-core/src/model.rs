@@ -2,59 +2,8 @@ use std::pin::Pin;
 
 use crate::llm::{
     AssistantMessage, ChatContentPart, ChatMessage, ChatRequest, ImageSource, ModelInfo,
-    ProviderId, ReasoningEffort, RouteConfig, SecretString, StopReason, TokenUsage,
-    ToolCall as LegacyToolCall,
+    ReasoningEffort, RouteConfig, StopReason, TokenUsage, ToolCall as LegacyToolCall,
 };
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum KeySource {
-    None,
-    Env(String),
-    Config,
-}
-
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum ModelSource {
-    Catalog,
-    UserOverride,
-    UserAdded,
-}
-
-#[derive(Debug, Clone)]
-pub struct ProviderEntry {
-    pub id: ProviderId,
-    pub api_key: Option<SecretString>,
-    pub base_url: Option<String>,
-    /// Optional `x-session-id` header value for providers that need it.
-    /// `None` means the header is omitted (no production default).
-    pub session_id: Option<String>,
-    pub key_source: KeySource,
-    pub enabled: bool,
-    pub model_count: usize,
-}
-
-impl ProviderEntry {
-    pub fn is_authenticated(&self) -> bool {
-        self.api_key.is_some()
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ResolvedModel {
-    pub info: ModelInfo,
-    pub source: ModelSource,
-}
-
-#[derive(Debug, Clone)]
-pub struct RoutedModel {
-    pub provider: ProviderEntry,
-    pub model: ResolvedModel,
-    /// Owned (not borrowed) so it can outlive the routing read-lock guard.
-    /// `RouteConfig` is two `String`s — cheap to clone.
-    pub route: RouteConfig,
-}
 
 // ── Canonical model protocol types ───────────────────────────────────
 
@@ -403,7 +352,7 @@ pub struct ModelToolDefinition {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ModelRequest {
     /// Opaque root session and profile scope. Never a request id or prompt.
-    /// The provider binds it to the authenticated account and rendered head.
+    /// The encoder binds it to the gateway, credential and rendered head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_scope: Option<[u8; 32]>,
     /// Number of messages before the current turn, including any retained
@@ -429,7 +378,11 @@ pub struct ModelRequest {
 }
 
 impl ModelRequest {
-    pub fn from_chat_request(req: &ChatRequest, routed: &RoutedModel) -> anyhow::Result<Self> {
+    pub fn from_chat_request(
+        req: &ChatRequest,
+        model: &ModelInfo,
+        route: &RouteConfig,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             !req.messages.is_empty(),
             "ChatRequest must contain at least one message"
@@ -459,16 +412,15 @@ impl ModelRequest {
             history_len: messages.iter().rposition(|message| {
                 matches!(message, ModelMessage::User { .. }) && !message.is_orphan_tool_result()
             }).unwrap_or(0),
-            model: routed.route.model.clone(),
+            model: model.id.clone(),
             system,
             messages,
             tools,
             max_tokens: req.max_tokens.map(u64::from),
             temperature: req.temperature,
-            reasoning_effort: req.reasoning_effort.or(routed.route.reasoning_effort),
-            model_output_limit: (routed.model.info.limit.output > 0)
-                .then_some(routed.model.info.limit.output),
-            supports_reasoning: routed.model.info.capabilities.reasoning,
+            reasoning_effort: model.effort_for(req.reasoning_effort.or(route.reasoning_effort)),
+            model_output_limit: (model.limit.output > 0).then_some(model.limit.output),
+            supports_reasoning: !model.reasoning.is_empty(),
         })
     }
 }
@@ -585,52 +537,39 @@ impl<T: ModelClient + ?Sized> ModelClient for std::sync::Arc<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::{
-        AgentTool, Capabilities, Modalities, Modality, ModelLimit, TaskType,
-    };
+    use crate::llm::{AgentTool, ModelLimit, TaskType, Wire};
     use serde_json::json;
 
-    fn sample_routed(provider: ProviderId, reasoning: bool) -> RoutedModel {
-        RoutedModel {
-            provider: ProviderEntry {
-                id: provider,
-                api_key: Some(SecretString::from("k")),
-                base_url: None,
-                session_id: None,
-                key_source: KeySource::Config,
-                enabled: true,
-                model_count: 1,
+    fn sample_model() -> ModelInfo {
+        ModelInfo {
+            id: "test-model".into(),
+            name: "Test".into(),
+            owner: "test".into(),
+            wire: Wire::Responses,
+            limit: ModelLimit {
+                context: 128_000,
+                output: 8_192,
+                input: None,
             },
-            model: ResolvedModel {
-                info: ModelInfo {
-                    id: "test-model".into(),
-                    provider,
-                    name: "Test".into(),
-                    family: None,
-                    limit: ModelLimit {
-                        context: 128_000,
-                        output: 8_192,
-                        input: None,
-                    },
-                    capabilities: Capabilities {
-                        tools: true,
-                        reasoning,
-                        attachment: true,
-                        modalities: Modalities {
-                            input: vec![Modality::Text, Modality::Image],
-                            output: vec![Modality::Text],
-                        },
-                    },
-                    cost: None,
-                },
-                source: ModelSource::Catalog,
-            },
-            route: RouteConfig {
-                provider: provider.as_route_name().into(),
-                model: "test-model".into(),
-                reasoning_effort: Some(ReasoningEffort::Medium),
-            },
+            reasoning: vec![ReasoningEffort::Medium, ReasoningEffort::XHigh],
         }
+    }
+
+    #[test]
+    fn effort_respects_the_published_levels() {
+        use ReasoningEffort::*;
+        let mut model = sample_model();
+        assert_eq!(model.effort_for(None), None);
+        for (asked, expected) in [
+            (Low, Medium),
+            (Medium, Medium),
+            (High, Medium),
+            (Max, XHigh),
+        ] {
+            assert_eq!(model.effort_for(Some(asked)), Some(expected));
+        }
+        model.reasoning.clear();
+        assert_eq!(model.effort_for(Some(Max)), None);
     }
 
     #[test]
@@ -699,8 +638,12 @@ mod tests {
             tools: vec![],
             reasoning_effort: None,
         };
-        let routed = sample_routed(ProviderId::OpenAi, true);
-        assert!(ModelRequest::from_chat_request(&empty, &routed).is_err());
+        let model = sample_model();
+        let route = RouteConfig {
+            model: model.id.clone(),
+            reasoning_effort: Some(ReasoningEffort::Medium),
+        };
+        assert!(ModelRequest::from_chat_request(&empty, &model, &route).is_err());
 
         let req = ChatRequest {
             messages: vec![ChatMessage::User("hi".into())],
@@ -715,7 +658,7 @@ mod tests {
             }],
             reasoning_effort: None,
         };
-        let model_req = ModelRequest::from_chat_request(&req, &routed).unwrap();
+        let model_req = ModelRequest::from_chat_request(&req, &model, &route).unwrap();
         assert_eq!(model_req.system.as_deref(), Some("sys"));
         assert_eq!(model_req.reasoning_effort, Some(ReasoningEffort::Medium));
         assert_eq!(model_req.model_output_limit, Some(8_192));

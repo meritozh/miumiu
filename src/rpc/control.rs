@@ -1,24 +1,27 @@
-use super::{internal, settings};
-use super::{invalid, projects, sessions, setup, wire, Composition, Reply, RpcError};
+use super::{invalid, projects, sessions, settings, setup, wire, Composition, Reply, RpcError};
 use crate::llm::{
-    catalog::refresh,
-    types::{ProviderId, RouteConfig, TaskType},
+    magpie::{Connection, GatewayError, GatewayReport},
+    types::{RouteConfig, TaskType},
 };
 
+pub(super) fn gateway(report: GatewayReport) -> wire::Gateway {
+    let (connection, detail) = match report.connection {
+        Connection::Detecting => (wire::Connection::Detecting, None),
+        Connection::Online => (wire::Connection::Online, None),
+        Connection::Error(GatewayError::Unreachable(e)) => (wire::Connection::Unreachable, Some(e)),
+        Connection::Error(GatewayError::Rejected(e)) => (wire::Connection::Rejected, Some(e)),
+        Connection::Error(GatewayError::Failed(e)) => (wire::Connection::Failed, Some(e)),
+    };
+    wire::Gateway {
+        base_url: report.url.map(|u| u.to_string()),
+        source: report.source,
+        connection,
+        detail,
+        models: report.models,
+    }
+}
+
 pub(crate) async fn bootstrap(app: &Composition) -> Reply<wire::Bootstrap> {
-    let providers = app
-        .registry()
-        .list_providers()
-        .into_iter()
-        .filter(|p| app.has_provider(p.id))
-        .map(|p| wire::ProviderSummary {
-            id: p.id,
-            key_source: p.key_source.clone(),
-            enabled: p.enabled,
-            authenticated: p.is_authenticated(),
-            model_count: p.model_count,
-        })
-        .collect();
     Ok(wire::Bootstrap {
         runtime_modes: miumiu_core::permission::RuntimeMode::ALL.to_vec(),
         process_id: std::process::id(),
@@ -32,28 +35,11 @@ pub(crate) async fn bootstrap(app: &Composition) -> Reply<wire::Bootstrap> {
             .collect(),
         sessions: sessions::all(app).await?,
         projects: projects::all(app).await?,
-        providers,
+        magpie: gateway(app.registry().status()),
         mcp: app.mcp_status().await,
         skills: app.skills().to_vec(),
-        models: models(app, None),
         chat_route: app.registry().route_for(TaskType::Chat),
     })
-}
-
-fn models(app: &Composition, provider: Option<ProviderId>) -> Vec<wire::ModelSummary> {
-    app.registry()
-        .list_models(provider)
-        .into_iter()
-        .filter(|m| app.has_provider(m.info.provider))
-        .map(|m| wire::ModelSummary {
-            selectable: app
-                .registry()
-                .provider(m.info.provider)
-                .is_some_and(|p| p.enabled && p.is_authenticated()),
-            info: m.info,
-            source: m.source,
-        })
-        .collect()
 }
 
 pub(crate) async fn status(app: &Composition) -> wire::ControlStatus {
@@ -64,10 +50,10 @@ pub(crate) async fn status(app: &Composition) -> wire::ControlStatus {
 }
 
 fn reload_requires_restart(app: &Composition, preserve: bool) -> bool {
-    match app.reload_providers(preserve) {
+    match app.reload_llm(preserve) {
         Ok(()) => false,
         Err(error) => {
-            tracing::warn!(%error,"settings saved but provider reload requires restart");
+            tracing::warn!(%error,"settings saved but Magpie reload requires restart");
             true
         }
     }
@@ -77,15 +63,17 @@ pub(crate) async fn save_setup(
     app: &Composition,
     body: wire::SetupRequest,
 ) -> Reply<wire::SetupResponse> {
-    app.update_settings(|| {
+    let result = app.update_settings(|| {
         setup::persist_valid_choices(app.paths(), &body).map_err(invalid)?;
         let restart_required =
             reload_requires_restart(app, false) || (body.add_cua_mcp && body.cua_path.is_some());
-        Ok(wire::SetupResponse {
+        Ok::<_, RpcError>(wire::SetupResponse {
             saved: true,
             restart_required,
         })
-    })
+    })?;
+    app.refresh_models().await;
+    Ok(result)
 }
 
 pub(crate) async fn skip(app: &Composition) -> Reply<wire::SetupResponse> {
@@ -116,72 +104,65 @@ pub(crate) async fn update(
     app: &Composition,
     body: wire::UpdateSettingsRequest,
 ) -> Reply<wire::UpdateSettingsResponse> {
-    app.update_settings(|| {
-        let workspace_changed = settings::persist_settings(app.paths(), app.workspace(), &body)?;
-        let reload = (!body.providers.is_empty() || body.chat_route.is_some())
-            && reload_requires_restart(app, body.chat_route.is_none());
+    let current = app.registry().configured();
+    let candidate = body
+        .magpie
+        .as_ref()
+        .map(|patch| settings::override_config(current.clone(), patch))
+        .transpose()
+        .map_err(invalid)?;
+    let changed = candidate.as_ref().filter(|cfg| **cfg != current);
+    // A default picked from a preview belongs to that gateway, even before publication.
+    let preview = match (changed, body.chat_route.as_ref()) {
+        (Some(config), Some(_)) => Some(app.probe_magpie(config).await),
+        _ => None,
+    };
+    let result = app.update_settings(|| {
+        if body.magpie.is_some() && app.registry().configured() != current {
+            return Err(RpcError::Conflict {
+                message: "Magpie settings changed, refresh and retry".into(),
+                revision: None,
+            });
+        }
+        let route = body
+            .chat_route
+            .as_ref()
+            .map(|route| {
+                if let Some(preview) = &preview {
+                    return preview.chat_route(&route.model, route.reasoning_effort);
+                }
+                app.registry()
+                    .chat_route(&route.model, route.reasoning_effort)
+            })
+            .transpose()
+            .map_err(invalid)?;
+        let workspace_changed = settings::persist_settings(
+            app.paths(),
+            app.workspace(),
+            &body,
+            changed,
+            route.as_ref(),
+        )?;
+        let reload =
+            (changed.is_some() || route.is_some()) && reload_requires_restart(app, route.is_none());
         Ok(wire::UpdateSettingsResponse {
             saved: true,
             restart_required: workspace_changed || reload,
             settings: snapshot(app),
         })
-    })
+    })?;
+    if changed.is_some() {
+        app.refresh_models().await;
+    }
+    Ok(result)
 }
 
 pub(crate) async fn route(app: &Composition, body: wire::ModelRouteRequest) -> Reply<RouteConfig> {
-    if !app.has_provider(settings::resolve_provider(&body.provider)?) {
-        return Err(RpcError::InvalidInput(
-            "provider adapter unavailable".into(),
-        ));
-    }
     app.update_settings(|| {
         app.registry()
-            .set_chat_route(&body.provider, &body.model, body.reasoning_effort)
-            .map_err(invalid)?;
-        app.registry()
-            .route_for(TaskType::Chat)
-            .ok_or_else(|| RpcError::NotFound("chat route unavailable".into()))
+            .set_chat_route(&body.model, body.reasoning_effort)
+            .map_err(invalid)
     })
-}
-
-pub(crate) async fn catalog(
-    app: &Composition,
-    provider: Option<String>,
-) -> Reply<Vec<wire::ModelSummary>> {
-    Ok(models(
-        app,
-        provider
-            .as_deref()
-            .map(settings::resolve_provider)
-            .transpose()?,
-    ))
-}
-
-fn changes(summary: refresh::RefreshSummary) -> wire::CatalogDiff {
-    wire::CatalogDiff {
-        added: summary.added,
-        updated: summary.updated,
-        removed: summary.removed,
-        total: summary.total,
-    }
-}
-
-pub(crate) async fn refresh_catalog(app: &Composition) -> Reply<wire::CatalogDiff> {
-    let summary = refresh::refresh(app.paths())
-        .await
-        .map_err(|e| internal("refresh", &e))?;
-    app.update_settings(|| Ok(changes(summary)))
-}
-
-pub(crate) async fn diff(app: &Composition) -> Reply<wire::CatalogDiff> {
-    refresh::diff(app.paths())
-        .await
-        .map(changes)
-        .map_err(|e| internal("diff", &e))
-}
-
-pub(crate) async fn reset(app: &Composition) -> Reply<()> {
-    app.update_settings(|| refresh::reset(app.paths()).map_err(|e| internal("reset", &e)))
 }
 
 pub(crate) async fn profiles(app: &Composition) -> Reply<Vec<wire::Profile>> {
@@ -202,7 +183,7 @@ pub(crate) async fn save_profile(
     profile: wire::Profile,
 ) -> Reply<wire::SetupResponse> {
     app.update_settings(|| {
-        setup::update_config_json(app.paths(), true, |root, _| {
+        setup::update_config_json(app.paths(), |root| {
             setup::ensure_obj(root, "harnesses", "harnesses")?
                 .insert(profile.id, serde_json::to_value(profile.driver)?);
             Ok(())

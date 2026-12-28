@@ -63,7 +63,7 @@ pub(crate) enum ProposedChange {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DistillError {
-    /// No route the distiller may take carries session content to a trusted provider.
+    /// No route the distiller may take carries session content to a trusted owner.
     #[error("no trusted route for memory distillation")]
     Untrusted,
     /// The model call failed or its reply was not the JSON asked for.
@@ -346,6 +346,7 @@ fn sources_of(input: &DistillInput, class: FactClass, numbers: &[usize]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::magpie::{fixture_model, Upstream};
 
     #[test]
     fn feedback_and_project_require_owner_evidence_and_project_context() {
@@ -407,26 +408,24 @@ mod tests {
         use std::sync::Arc;
         use crate::llm::providers::mock::{MockModel, MockStreamEvent};
         let reply = r#"{"changes": [{"op": "add", "class": "personal", "text": "lives in Lyon", "sources": [1]}]}"#;
-        let model = MockModel::from_stream_turns([vec![MockStreamEvent::text(reply), MockStreamEvent::final_response_with_default_usage()]]);
-        let models = ["openai", "anthropic"].map(|provider| -> crate::llm::types::ModelInfo {
-            serde_json::from_value(serde_json::json!({
-                "id": "m", "provider": provider, "name": "M", "limit": {"context": 100000, "output": 4096},
-                "capabilities": {"tools": false, "reasoning": false, "attachment": false, "modalities": {"input": ["text"], "output": ["text"]}}
-            }))
-            .unwrap()
-        });
-        let router = |memory_provider: &str| {
-            let config: miumiu_core::llm::LlmConfig = serde_json::from_value(serde_json::json!({
-                "providers": {"openai": {"apiKey": "test-only"}, "anthropic": {"apiKey": "test-only"}},
-                "routing": {"chat": {"provider": "openai", "model": "m"}, "general": {"provider": "openai", "model": "m"}, "memory": {"provider": memory_provider, "model": "m"}}
-            }))
-            .unwrap();
-            let connect = model.clone();
-            let provider: crate::llm::providers::ConnectModel = Arc::new(move |_: &crate::llm::registry::RoutedModel, _: &str| {
-                Ok(Arc::new(connect.clone()) as Arc<dyn miumiu_core::model::ModelClient>)
-            });
-            let registry = Arc::new(Registry::build(models.to_vec(), &config).unwrap());
-            Arc::new(LlmRouter::new(registry, [(crate::llm::types::ProviderId::OpenAi, provider.clone()), (crate::llm::types::ProviderId::Anthropic, provider)]))
+        let model = MockModel::from_stream_turns([vec![
+            MockStreamEvent::text(reply),
+            MockStreamEvent::final_response_with_default_usage(),
+        ]]);
+        let router = |memory: &str| {
+            let config = serde_json::from_value(serde_json::json!({
+                "routing":{"chat":{"model":"openai"},"general":{"model":"openai"},"memory":{"model":memory}}
+            })).unwrap();
+            let model = model.clone();
+            let models = ["openai", "anthropic"].map(|owner| fixture_model(owner, owner));
+            let upstream = Upstream::fixed(
+                models.to_vec(),
+                Arc::new(move |_| Ok(Arc::new(model.clone()))),
+            );
+            Arc::new(LlmRouter::new(
+                Arc::new(Registry::new(&config, &Default::default())),
+                upstream,
+            ))
         };
         let input = DistillInput {
             has_project: false,
@@ -447,27 +446,37 @@ mod tests {
     #[test]
     fn the_task_is_memory_when_routed_and_trusted_else_general_when_trusted() {
         use miumiu_core::llm::LlmConfig;
-        let models = ["openai", "anthropic"].map(|provider| -> crate::llm::types::ModelInfo {
-            serde_json::from_value(serde_json::json!({
-                "id": "m", "provider": provider, "name": "M", "limit": {"context": 1000, "output": 100},
-                "capabilities": {"tools": false, "reasoning": false, "attachment": false, "modalities": {"input": ["text"], "output": ["text"]}}
-            }))
-            .unwrap()
-        });
         let registry = |routing: serde_json::Value, trusted: serde_json::Value| {
             let config: LlmConfig = serde_json::from_value(serde_json::json!({
-                "routing": routing, "memoryInference": {"trustedProviders": trusted}
+                "routing":routing,"memoryInference":{"trustedOwners":trusted}
             }))
             .unwrap();
-            Registry::build(models.to_vec(), &config).unwrap()
+            let registry = Registry::new(&config, &Default::default());
+            let models = vec![
+                fixture_model("openai", "chat"),
+                fixture_model("same-owner", "chat"),
+                fixture_model("anthropic", "other"),
+            ];
+            Upstream::fixed(models, std::sync::Arc::new(|_| panic!())).seed(&registry);
+            registry
         };
-        let route = |provider: &str| serde_json::json!({"provider": provider, "model": "m"});
-        let chat_general = serde_json::json!({"chat": route("openai"), "general": route("openai")});
-        assert_eq!(distill_task(&registry(chat_general.clone(), serde_json::json!([]))), Some(TaskType::General));
+        let route = |model: &str| serde_json::json!({"model":model});
+        let chat_general =
+            serde_json::json!({"chat": route("openai"), "general": route("same-owner")});
+        assert_eq!(
+            distill_task(&registry(chat_general.clone(), serde_json::json!([]))),
+            Some(TaskType::General)
+        );
         let mut with_memory = chat_general.clone();
         with_memory["memory"] = route("anthropic");
-        assert_eq!(distill_task(&registry(with_memory.clone(), serde_json::json!([]))), None);
-        assert_eq!(distill_task(&registry(with_memory, serde_json::json!(["anthropic"]))), Some(TaskType::Memory));
+        assert_eq!(
+            distill_task(&registry(with_memory.clone(), serde_json::json!([]))),
+            None
+        );
+        assert_eq!(
+            distill_task(&registry(with_memory, serde_json::json!(["other"]))),
+            Some(TaskType::Memory)
+        );
         let mut untrusted_general = chat_general;
         untrusted_general["general"] = route("anthropic");
         assert_eq!(distill_task(&registry(untrusted_general, serde_json::json!([]))), None);

@@ -75,37 +75,19 @@ impl RpcClient {
         Ok(view::route(v))
     }
 
-    pub async fn catalog(&self, provider: Option<&str>) -> Reply<Vec<ModelSummary>> {
-        let Response::Catalog(v) = self
-            .request(Request::ListCatalog {
-                provider: provider.map(str::to_owned),
-            })
-            .await?
+    pub async fn probe_magpie(&self, request: &MagpieOverride) -> Reply<Gateway> {
+        let Response::Gateway(report) = self.request(Request::ProbeMagpie(request.clone())).await?
         else {
             return Err(unexpected());
         };
-        Ok(v.into_iter().map(view::model).collect())
+        Ok(report)
     }
 
-    pub async fn refresh_catalog(&self) -> Reply<CatalogDiff> {
-        let Response::CatalogDiff(v) = self.request(Request::RefreshCatalog).await? else {
+    pub async fn refresh_models(&self) -> Reply<Gateway> {
+        let Response::Gateway(report) = self.request(Request::RefreshModels).await? else {
             return Err(unexpected());
         };
-        Ok(v)
-    }
-
-    pub async fn diff_catalog(&self) -> Reply<CatalogDiff> {
-        let Response::CatalogDiff(v) = self.request(Request::DiffCatalog).await? else {
-            return Err(unexpected());
-        };
-        Ok(v)
-    }
-
-    pub async fn reset_catalog(&self) -> Reply<()> {
-        let Response::Unit = self.request(Request::ResetCatalog).await? else {
-            return Err(unexpected());
-        };
-        Ok(())
+        Ok(report)
     }
 
     pub async fn projects(&self) -> Reply<Vec<Project>> {

@@ -3,7 +3,12 @@
 use super::*;
 use crate::{
     kernel::memory::SourceContent,
-    llm::{providers::ConnectModel, registry::Registry, router::LlmRouter, types::ProviderId},
+    llm::{
+        magpie::{fixture_model, Upstream},
+        providers::ConnectModel,
+        registry::Registry,
+        router::LlmRouter,
+    },
     memory::MemoryUpkeep,
     tools::{implementations::search_tools::search_tools, registry::ToolRegistry},
 };
@@ -17,24 +22,14 @@ const EMPTY: &str = r#"{"changes":[]}"#;
 
 fn router(model: MockModel, provider: &str) -> Arc<LlmRouter> {
     let cfg = serde_json::from_value(json!({
-        "providers": {"openai": {"apiKey":"fixture"}, "anthropic":{"apiKey":"fixture"}},
-        "routing": {"chat":{"provider":"openai","model":"m"}, "memory":{"provider":provider,"model":"m"}}
-    })).unwrap();
-    let catalog = ["openai", "anthropic"].map(|name| {
-        serde_json::from_value(json!({
-            "provider": name, "id": "m", "name":"M", "limit":{"context":128000,"output":4096},
-            "capabilities":{"tools":false,"reasoning":false,"attachment":false,
-                "modalities":{"input":["text"], "output":["text"]}}
-        }))
-        .unwrap()
-    });
-    let connect: ConnectModel = Arc::new(move |_, _| Ok(Arc::new(model.clone())));
+        "routing":{"chat":{"model":"openai"},"memory":{"model":provider}}
+    }))
+    .unwrap();
+    let models = ["openai", "anthropic"].map(|owner| fixture_model(owner, owner));
+    let connect: ConnectModel = Arc::new(move |_| Ok(Arc::new(model.clone())));
     Arc::new(LlmRouter::new(
-        Arc::new(Registry::build(catalog.to_vec(), &cfg).unwrap()),
-        [
-            (ProviderId::OpenAi, connect.clone()),
-            (ProviderId::Anthropic, connect),
-        ],
+        Arc::new(Registry::new(&cfg, &Default::default())),
+        Upstream::fixed(models.to_vec(), connect),
     ))
 }
 

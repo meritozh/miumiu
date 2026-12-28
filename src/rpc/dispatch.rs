@@ -11,11 +11,6 @@ pub(super) async fn ready(app: &Composition, request: Request) -> Reply<Response
                 "invalid lifecycle request in Ready".into(),
             ))
         }
-        ReloadProviders => {
-            app.update_settings(|| app.reload_providers(false))
-                .map_err(invalid)?;
-            Response::Unit
-        }
         SetupStatus => Response::SetupStatus(convert::status(control::status(app).await)),
         ApplySetup(body) => Response::Setup(control::save_setup(app, body).await?),
         SkipSetup => Response::Setup(control::skip(app).await?),
@@ -34,19 +29,12 @@ pub(super) async fn ready(app: &Composition, request: Request) -> Reply<Response
         SetChatRoute(route) => Response::ChatRoute(convert::route(
             control::route(app, convert::route_request(route)).await?,
         )),
-        ListCatalog { provider } => Response::Catalog(
-            control::catalog(app, provider)
-                .await?
-                .into_iter()
-                .map(convert::model)
-                .collect(),
-        ),
-        RefreshCatalog => Response::CatalogDiff(control::refresh_catalog(app).await?),
-        DiffCatalog => Response::CatalogDiff(control::diff(app).await?),
-        ResetCatalog => {
-            control::reset(app).await?;
-            Response::Unit
+        ProbeMagpie(patch) => {
+            let config = super::settings::override_config(app.registry().configured(), &patch)
+                .map_err(invalid)?;
+            Response::Gateway(control::gateway(app.probe_magpie(&config).await))
         }
+        RefreshModels => Response::Gateway(control::gateway(app.refresh_models().await)),
         ListProfiles => Response::Profiles(
             control::profiles(app)
                 .await?

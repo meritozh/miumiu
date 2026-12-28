@@ -4,27 +4,12 @@ use std::os::unix::fs::OpenOptionsExt;
 use anyhow::Context;
 use serde_json::{json, Value};
 
-use crate::llm::types::ProviderId;
 use crate::memory::paths::RuntimePaths;
-use miumiu_client::{ControlStatus, SetupProviderOption, SetupRequest};
+use miumiu_client::{ControlStatus, MagpieOverride, SetupRequest};
+use plugin_config::MagpieConfig;
 
 // Setup and Ready share this writer.
 static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-pub(crate) fn setup_provider_options() -> Vec<SetupProviderOption> {
-    ProviderId::ALL
-        .iter()
-        .map(|&pid| {
-            let meta = pid.meta();
-            SetupProviderOption {
-                id: pid.as_route_name().to_string(),
-                label: meta.label.to_string(),
-                default_base_url: meta.default_base_url.to_string(),
-                default_model: meta.default_model.to_string(),
-            }
-        })
-        .collect()
-}
 
 pub(crate) fn read_configured_appearance(paths: &RuntimePaths) -> String {
     plugin_config::read_configured_appearance(paths).unwrap_or_else(|| "system".to_string())
@@ -36,7 +21,6 @@ pub(crate) fn build_control_status(paths: &RuntimePaths, needs_setup: bool) -> C
         needs_setup,
         appearance: read_configured_appearance(paths),
         language: plugin_config::read_configured_language(paths).unwrap_or_default(),
-        setup_providers: setup_provider_options(),
     }
 }
 
@@ -45,26 +29,39 @@ pub(crate) fn validate_runtime_configuration(paths: &RuntimePaths) -> anyhow::Re
     if !std::path::Path::new(&paths.config).exists() {
         anyhow::bail!("configuration requires setup");
     }
-    let config = match plugin_config::load_config(paths)? {
-        plugin_config::LoadConfigResult::Ok(config) => config,
+    match plugin_config::load_config(paths)? {
+        plugin_config::LoadConfigResult::Ok(_) => Ok(()),
         plugin_config::LoadConfigResult::StubWritten { .. } => {
             anyhow::bail!("configuration requires setup")
         }
-    };
+    }
+}
 
-    let catalog_json = match std::fs::read_to_string(&paths.catalog) {
-        Ok(json) => json,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            crate::llm::catalog::BUNDLED_SEED.to_string()
+fn read_existing(paths: &RuntimePaths) -> anyhow::Result<Value> {
+    match std::fs::read_to_string(&paths.config) {
+        Ok(raw) => serde_json::from_str(&raw).context("invalid existing configuration"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Setup can repair an invalid URL, but probing without an override must
+/// never silently switch to another destination.
+fn setup_magpie(saved: Option<&Value>, patch: &MagpieOverride) -> anyhow::Result<MagpieConfig> {
+    let mut saved = saved.cloned().unwrap_or_else(|| json!({}));
+    if let Some(fields) = saved.as_object_mut() {
+        if patch.base_url.is_some() {
+            fields.remove("baseUrl");
         }
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to read catalog at {}", paths.catalog));
-        }
-    };
-    let catalog = crate::llm::catalog::parse_and_validate(&catalog_json)?;
-    crate::llm::registry::Registry::build(catalog, &config.llm)?;
-    Ok(())
+    }
+    super::settings::override_config(serde_json::from_value(saved)?, patch)
+}
+
+pub(super) fn probe_config(
+    paths: &RuntimePaths,
+    patch: &MagpieOverride,
+) -> anyhow::Result<MagpieConfig> {
+    setup_magpie(read_existing(paths)?.get("magpie"), patch)
 }
 
 pub(crate) fn ensure_obj<'a>(
@@ -82,103 +79,15 @@ pub(crate) fn persist_valid_choices(
     paths: &RuntimePaths,
     request: &SetupRequest,
 ) -> anyhow::Result<()> {
-    persist_choices_impl(paths, request, true)
-}
-
-/// Persist a minimal validated configuration with empty `llm.routing` so the
-/// user can skip initial onboarding and configure providers later in Settings.
-pub(crate) fn persist_skip_setup(paths: &RuntimePaths) -> anyhow::Result<()> {
-    update_config_json(paths, true, |root, _| {
-        let llm = ensure_obj(root, "llm", "llm configuration")?;
-        let providers = llm.entry("providers").or_insert_with(|| json!({}));
-        anyhow::ensure!(providers.is_object(), "llm.providers must be an object");
-        llm.insert("routing".into(), json!({}));
-        Ok(())
-    })
-}
-
-pub(crate) fn update_config_json<F>(
-    paths: &RuntimePaths,
-    validate: bool,
-    mutate: F,
-) -> anyhow::Result<()>
-where
-    F: FnOnce(&mut serde_json::Map<String, Value>, bool) -> anyhow::Result<()>,
-{
-    let _guard = CONFIG_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let (mut config, existing): (Value, bool) = match std::fs::read_to_string(&paths.config) {
-        Ok(raw) => (
-            serde_json::from_str(&raw).context("invalid existing configuration")?,
-            true,
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (json!({}), false),
-        Err(error) => return Err(error.into()),
-    };
-    let root = config
-        .as_object_mut()
-        .context("configuration must be an object")?;
-    if !root.contains_key("agents") {
-        let agents = plugin_config::AgentProfilesConfig::default();
-        root.insert("agents".into(), serde_json::to_value(agents)?);
-    }
-    mutate(root, existing)?;
-    let target = std::path::Path::new(&paths.config);
-    let parent = target
-        .parent()
-        .context("configuration has no parent directory")?;
-    std::fs::create_dir_all(parent)?;
-    let staging = parent.join(format!(".config-{}.tmp", uuid::Uuid::new_v4()));
-    let result = (|| -> anyhow::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&staging)?;
-        writeln!(file, "{}", serde_json::to_string_pretty(&config)?)?;
-        file.sync_all()?;
-        if validate {
-            let mut candidate_paths = paths.clone();
-            candidate_paths.config = staging.to_string_lossy().into_owned();
-            validate_runtime_configuration(&candidate_paths)?;
-        }
-        std::fs::rename(&staging, target)?;
-        std::fs::File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&staging);
-    }
-    result
-}
-
-fn persist_choices_impl(
-    paths: &RuntimePaths,
-    request: &SetupRequest,
-    validate: bool,
-) -> anyhow::Result<()> {
-    update_config_json(paths, validate, |root, _| {
+    update_config_json(paths, |root| {
         anyhow::ensure!(!request.model.trim().is_empty(), "model must not be empty");
-        {
-            let llm = ensure_obj(root, "llm", "llm configuration")?;
-            {
-                let providers = ensure_obj(llm, "providers", "providers")?;
-                let provider = ensure_obj(providers, request.provider.as_route_name(), "provider")?;
-                if !request.api_key.is_empty() {
-                    provider.insert("apiKey".into(), json!(request.api_key));
-                }
-                if !request.base_url.is_empty() {
-                    provider.insert("baseUrl".into(), json!(request.base_url));
-                }
-            }
-            let routing = ensure_obj(llm, "routing", "routing")?;
-            for task in ["chat", "general"] {
-                let route = ensure_obj(routing, task, "route")?;
-                route.insert("provider".into(), json!(request.provider.as_route_name()));
-                route.insert("model".into(), json!(request.model));
-            }
-        }
+        let route = json!({"model":request.model.trim()});
+        root.insert(
+            "llm".into(),
+            json!({"routing":{"chat":route,"general":route}}),
+        );
+        let magpie = setup_magpie(root.get("magpie"), &request.magpie)?;
+        super::settings::apply_magpie(root, &magpie)?;
         if request.add_cua_mcp {
             if let Some(path) = &request.cua_path {
                 let mcp = ensure_obj(root, "mcp", "mcp")?;
@@ -196,12 +105,66 @@ fn persist_choices_impl(
     })
 }
 
+/// Persist a minimal validated configuration with empty `llm.routing` so the
+/// user can skip initial onboarding and configure Magpie later in Settings.
+pub(crate) fn persist_skip_setup(paths: &RuntimePaths) -> anyhow::Result<()> {
+    update_config_json(paths, |root| {
+        root.insert("llm".into(), json!({"routing":{}}));
+        Ok(())
+    })
+}
+
+pub(crate) fn update_config_json<F>(paths: &RuntimePaths, mutate: F) -> anyhow::Result<()>
+where
+    F: FnOnce(&mut serde_json::Map<String, Value>) -> anyhow::Result<()>,
+{
+    let _guard = CONFIG_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let mut config = read_existing(paths)?;
+    let root = config
+        .as_object_mut()
+        .context("configuration must be an object")?;
+    if !root.contains_key("agents") {
+        let agents = plugin_config::AgentProfilesConfig::default();
+        root.insert("agents".into(), serde_json::to_value(agents)?);
+    }
+    mutate(root)?;
+    let target = std::path::Path::new(&paths.config);
+    let parent = target
+        .parent()
+        .context("configuration has no parent directory")?;
+    std::fs::create_dir_all(parent)?;
+    let staging = parent.join(format!(".config-{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> anyhow::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&staging)?;
+        writeln!(file, "{}", serde_json::to_string_pretty(&config)?)?;
+        file.sync_all()?;
+        let mut candidate_paths = paths.clone();
+        candidate_paths.config = staging.to_string_lossy().into_owned();
+        validate_runtime_configuration(&candidate_paths)?;
+        std::fs::rename(&staging, target)?;
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&staging);
+    }
+    result
+}
+
 #[cfg(test)]
 pub(crate) fn choices() -> SetupRequest {
     SetupRequest {
-        provider: ProviderId::OpenAi,
-        api_key: "isolated-test-key".into(),
-        base_url: "http://127.0.0.1:1".into(),
+        magpie: miumiu_client::MagpieOverride {
+            base_url: Some("http://127.0.0.1:1".into()),
+            api_key: Some("isolated-test-key".into()),
+            clear_api_key: false,
+        },
         model: "gpt-4o".into(),
         add_cua_mcp: false,
         cua_path: None,
@@ -212,10 +175,6 @@ pub(crate) fn choices() -> SetupRequest {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
-
-    fn persist_unvalidated(paths: &RuntimePaths, request: &SetupRequest) -> anyhow::Result<()> {
-        persist_choices_impl(paths, request, false)
-    }
 
     /// The standard profile as an older config wrote it, with `workspace/read`
     /// granted under an instance id other than its feature.
@@ -310,51 +269,44 @@ mod tests {
             noncanonical
         );
 
-        // 3. Invalid catalog rejects readiness and submission without replacing catalog or opening stores.
-        let cat_dir = tempfile::tempdir().unwrap();
-        let cat_paths = RuntimePaths::resolve(cat_dir.path().to_str().unwrap());
-        persist_unvalidated(&cat_paths, &choices()).unwrap();
-        assert!(validate_runtime_configuration(&cat_paths).is_ok());
-        std::fs::create_dir(&cat_paths.catalog_dir).unwrap();
-        let mut catalog: Value = serde_json::from_str(crate::llm::catalog::BUNDLED_SEED).unwrap();
-        catalog[0]["limit"]["context"] = json!(0);
-        for bad_catalog in ["invalid JSON".to_string(), catalog.to_string()] {
-            std::fs::write(&cat_paths.catalog, &bad_catalog).unwrap();
-            assert!(validate_runtime_configuration(&cat_paths).is_err());
-            assert!(persist_valid_choices(&cat_paths, &choices()).is_err());
-        }
-        assert!(!std::path::Path::new(&cat_paths.state_dir).exists());
+        assert!(!std::path::Path::new(&paths.store_dir).exists());
     }
 
     #[test]
-    fn setup_validates_models_overrides_and_blacklists() {
-        let temp = tempfile::tempdir().unwrap();
-        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
-        let mut req = choices();
-        req.provider = ProviderId::OpenAi;
-        req.model = "openai/gpt-4o".into();
-        persist_unvalidated(&paths, &req).unwrap();
-        assert!(validate_runtime_configuration(&paths).is_err());
-        assert!(persist_valid_choices(&paths, &req).is_err());
+    fn setup_repairs_a_bad_address_without_losing_the_saved_key() {
+        let bad = json!({"baseUrl":"bad:port","apiKey":"saved"});
+        assert!(setup_magpie(Some(&bad), &Default::default()).is_err());
+        let patch = MagpieOverride {
+            base_url: Some("127.0.0.1:7".into()),
+            ..Default::default()
+        };
+        let repaired = setup_magpie(Some(&bad), &patch).unwrap();
+        assert_eq!(repaired.api_key.unwrap().expose(), "saved");
+        assert_eq!(repaired.base_url.unwrap().to_string(), "http://127.0.0.1:7");
+    }
 
-        req.model = "gpt-4o".into();
-        persist_valid_choices(&paths, &req).unwrap();
-        assert!(validate_runtime_configuration(&paths).is_ok());
-
-        std::fs::create_dir(&paths.catalog_dir).unwrap();
-        std::fs::write(&paths.catalog, "[]").unwrap();
+    #[test]
+    fn setup_replaces_legacy_routes_without_requiring_a_live_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(dir.path().to_str().unwrap());
+        let legacy =
+            json!({"llm":{"providers":{"old":{}}},"custom":1,"magpie":{"baseUrl":"localhost:7"}});
+        std::fs::write(&paths.config, legacy.to_string()).unwrap();
         assert!(validate_runtime_configuration(&paths).is_err());
-        let mut cfg: Value =
-            serde_json::from_str(&std::fs::read_to_string(&paths.config).unwrap()).unwrap();
-        cfg["llm"]["providers"]["openai"]["models"] =
-            json!({ "gpt-4o": { "limit": { "context": 128000, "output": 16384 } } });
-        std::fs::write(&paths.config, cfg.to_string()).unwrap();
-        assert!(validate_runtime_configuration(&paths).is_ok());
-        cfg["llm"]["providers"]["openai"]["blacklist"] = json!(["gpt-4o"]);
-        std::fs::write(&paths.config, cfg.to_string()).unwrap();
-        assert!(validate_runtime_configuration(&paths).is_err());
-        assert!(persist_valid_choices(&paths, &req).is_err());
-        assert!(!std::path::Path::new(&paths.state_dir).exists());
+        persist_skip_setup(&paths).unwrap();
+        let read = || {
+            serde_json::from_str::<Value>(&std::fs::read_to_string(&paths.config).unwrap()).unwrap()
+        };
+        assert_eq!(read()["llm"], json!({"routing":{}}));
+        assert_eq!(read()["magpie"], legacy["magpie"]);
+        let mut request = choices();
+        request.magpie.base_url = Some(String::new());
+        request.magpie.clear_api_key = true;
+        persist_valid_choices(&paths, &request).unwrap();
+        assert!(read().get("magpie").is_none());
+        assert_eq!(read()["custom"], 1);
+        assert_eq!(read()["llm"]["routing"]["general"]["model"], request.model);
+        validate_runtime_configuration(&paths).unwrap();
     }
 
     #[test]

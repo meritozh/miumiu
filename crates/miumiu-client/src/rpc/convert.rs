@@ -26,7 +26,6 @@ pub fn status(data: wire::ControlStatus) -> SetupStatus {
         needs_setup: data.needs_setup,
         appearance: data.appearance,
         language: language(data.language),
-        setup_providers: data.setup_providers,
     }
 }
 
@@ -39,91 +38,40 @@ pub fn bootstrap(data: wire::Bootstrap) -> Bootstrap {
         features: data.features,
         projects: data.projects.into_iter().map(project).collect(),
         sessions: data.sessions.into_iter().map(session).collect(),
-        providers: data.providers,
+        magpie: data.magpie,
         mcp: data.mcp,
         skills: data.skills,
-        models: data.models.into_iter().map(model).collect(),
         chat_route: data.chat_route.map(route),
     }
 }
 
 pub fn route(value: RouteConfig) -> ModelRoute {
     ModelRoute {
-        provider: value.provider,
         model: value.model,
         reasoning_effort: value.reasoning_effort,
     }
 }
 
-pub fn model(data: wire::ModelSummary) -> Model {
-    let info = data.info;
-    Model {
-        id: info.id,
-        provider: info.provider,
-        name: info.name,
-        family: info.family,
-        context: info.limit.context,
-        output: info.limit.output,
-        input: info.limit.input,
-        capabilities: info.capabilities,
-        cost: info.cost,
-        source: data.source,
-        selectable: data.selectable,
-    }
-}
-
 pub fn settings(data: wire::SettingsSnapshot) -> Reply<Settings> {
-    let providers = data
-        .providers
-        .into_iter()
-        .map(|p| ProviderSettings {
-            id: p.id,
-            label: p.label,
-            default_base_url: p.default_base_url,
-            default_model: p.default_model,
-            base_url: p.base_url,
-            has_api_key: p.has_api_key,
-            api_key_masked: p.api_key_masked,
-            enabled: p.enabled,
-            authenticated: p.authenticated,
-            key_source: p.key_source,
-        })
-        .collect();
     Ok(Settings {
         appearance: data.appearance,
         language: language(data.language),
         keymap: data.keymap.as_ref().map(json).transpose()?,
         workspace_root: data.workspace_root,
         chat_route: data.chat_route.map(route),
-        providers,
+        magpie: data.magpie,
         data_root: data.data_root,
     })
 }
 
 pub fn route_request(value: ModelRoute) -> wire::ModelRouteRequest {
     wire::ModelRouteRequest {
-        provider: value.provider,
         model: value.model,
         reasoning_effort: value.reasoning_effort,
     }
 }
 
 pub fn patch(value: SettingsPatch) -> Reply<wire::UpdateSettingsRequest> {
-    let providers = value
-        .providers
-        .into_iter()
-        .map(|(name, p)| {
-            (
-                name,
-                wire::ProviderSettingsPatch {
-                    api_key: p.api_key,
-                    clear_api_key: p.clear_api_key,
-                    base_url: p.base_url,
-                    enabled: p.enabled,
-                },
-            )
-        })
-        .collect();
     let keymap = match value.keymap {
         Some(Some(raw)) => {
             Some(Some(serde_json::from_slice(&raw.0).map_err(|_| {
@@ -143,7 +91,7 @@ pub fn patch(value: SettingsPatch) -> Reply<wire::UpdateSettingsRequest> {
         keymap,
         workspace_root: value.workspace_root,
         chat_route: value.chat_route.map(route_request),
-        providers,
+        magpie: value.magpie,
     })
 }
 
@@ -274,7 +222,7 @@ pub fn open(data: Open) -> wire::Open {
         agent: match o.agent {
             Agent::Builtin => wire::Agent::Builtin,
             Agent::External { profile } => wire::Agent::External { profile },
-            Agent::Pinned { provider, model } => wire::Agent::Pinned { provider, model },
+            Agent::Pinned { model } => wire::Agent::Pinned { model },
         },
     });
     wire::Open {

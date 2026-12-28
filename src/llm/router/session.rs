@@ -1,6 +1,7 @@
 //! A generation uses the exact model frozen when the session opened.
-use super::{LlmRouter, ProviderId, Registry, RoutedModel, TaskType};
+use super::{LlmRouter, Registry};
 use crate::llm::window::WindowBudget;
+use crate::llm::{registry::RoutedModel, types::TaskType};
 use anyhow::{ensure, Context};
 use futures::StreamExt;
 use miumiu_core::model::{
@@ -17,28 +18,23 @@ struct Route {
 }
 
 impl Route {
-    fn resolve(registry: &Registry, pinned: Option<(ProviderId, &str)>) -> anyhow::Result<Self> {
-        let (routed, trusted) = registry.resolve_with_trust(TaskType::Chat, pinned)?;
-        let info = &routed.model.info;
+    fn resolve(registry: &Registry, pinned: Option<&str>) -> anyhow::Result<Self> {
+        let (routed, trusted) = match pinned {
+            Some(id) => registry.resolve_pinned(id)?,
+            None => registry.resolve(TaskType::Chat)?,
+        };
+        let info = &routed.model;
         let limit = &info.limit;
         let budget = WindowBudget::resolve(limit.context, limit.input, limit.output)?;
         ensure!(
-            info.capabilities.reasoning || routed.route.reasoning_effort.is_none(),
+            info.effort_for(routed.route.reasoning_effort) == routed.route.reasoning_effort,
             "model does not support the requested reasoning effort"
         );
-        // Model names can overlap across providers. Bind endpoint and wire
-        // behavior too, without persisting URLs, credentials or headers.
-        let stamp = blake3::hash(&serde_json::to_vec(&(
-            &routed.provider.base_url,
-            &routed.provider.session_id,
-            limit,
-            &info.capabilities,
-            trusted,
-        ))?);
+        // A gateway move or limit correction preserves an open session.
+        let stamp = blake3::hash(&serde_json::to_vec(&(info.wire, trusted))?);
         let scope = if pinned.is_some() { "pinned" } else { "chat" };
-        let provider = routed.provider.id.as_route_name();
         let model = Model {
-            id: format!("{scope}/{provider}/{stamp}/{}", routed.route.model),
+            id: format!("{scope}/{stamp}/{}", routed.route.model),
             reasoning_effort: routed.route.reasoning_effort,
         };
         Ok(Self {
@@ -50,14 +46,12 @@ impl Route {
     }
 
     fn current(registry: &Registry, frozen: &Model) -> anyhow::Result<Self> {
-        // Only the provider adapter interprets this durable id. Preserve
+        // Only the router interprets this durable id. Preserve
         // slashes in arbitrary user-defined upstream model names.
         let pinned = match frozen.id.strip_prefix("pinned/") {
             Some(rest) => {
-                let (provider, rest) = rest.split_once('/').context("missing provider")?;
-                let provider = ProviderId::from_route_name(provider).context("unknown provider")?;
                 let (_, name) = rest.split_once('/').context("missing model")?;
-                Some((provider, name))
+                Some(name)
             }
             None => None,
         };
@@ -84,21 +78,14 @@ fn invalid(error: anyhow::Error) -> ModelError {
 impl LlmRouter {
     /// Resolve the default chat route or an explicit profile pin at open.
     /// The returned id is opaque to the kernel and survives daemon restart.
-    pub fn session_model(&self, pinned: Option<(ProviderId, &str)>) -> anyhow::Result<Model> {
+    pub fn session_model(&self, pinned: Option<&str>) -> anyhow::Result<Model> {
         Ok(self.session_binding(pinned)?.0)
     }
 
     /// The trust bit is part of the opaque binding. Even a pinned model
     /// must refuse a frozen card if a settings change revokes that trust.
-    pub fn session_binding(
-        &self,
-        pinned: Option<(ProviderId, &str)>,
-    ) -> anyhow::Result<(Model, bool)> {
+    pub fn session_binding(&self, pinned: Option<&str>) -> anyhow::Result<(Model, bool)> {
         let route = Route::resolve(&self.registry, pinned)?;
-        ensure!(
-            self.has_provider(route.routed.provider.id) && route.routed.provider.is_authenticated(),
-            "model adapter or credentials unavailable"
-        );
         Ok((route.model, route.trusted))
     }
 
@@ -113,11 +100,11 @@ impl LlmRouter {
             reasoning_effort: request.reasoning_effort,
         };
         let Route { routed, budget, .. } = Route::current(&self.registry, &frozen)?;
-        let client = self.connect(&routed, TaskType::Chat)?;
-        let output = routed.model.info.limit.output;
+        let client = self.upstream.connect(&routed)?;
+        let output = routed.model.limit.output;
         let cap = budget.output_tokens as u64;
         request.model = routed.route.model;
-        request.supports_reasoning = routed.model.info.capabilities.reasoning;
+        request.supports_reasoning = !routed.model.reasoning.is_empty();
         request.model_output_limit = (output > 0).then_some(output);
         request.max_tokens = Some(request.max_tokens.unwrap_or(cap).min(cap));
         Ok(Dispatch {

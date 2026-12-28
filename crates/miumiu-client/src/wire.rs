@@ -1,4 +1,4 @@
-use crate::{Entry, Gate, Head, ModelSummary, ProviderSummary, Session, UpdateProjectRequest};
+use crate::{Entry, Gate, Gateway, Head, Session, UpdateProjectRequest};
 pub use miumiu_core::alignment::{FactClass as MemoryClass, Scope, Tier};
 use miumiu_core::llm::RouteConfig;
 pub use miumiu_core::memory::DistillationState;
@@ -19,12 +19,11 @@ pub struct Bootstrap {
     pub features: Vec<String>,
     pub projects: Vec<Project>,
     pub sessions: Vec<Session>,
-    pub providers: Vec<ProviderSummary>,
+    pub magpie: Gateway,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp: Vec<miumiu_core::mcp::McpConnectionStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<miumiu_core::extensions::SkillPackage>,
-    pub models: Vec<ModelSummary>,
     pub chat_route: Option<RouteConfig>,
 }
 
@@ -65,15 +64,6 @@ pub struct Profile {
 pub struct Candidate {
     pub id: String,
     pub modes: DriverModes,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CatalogDiff {
-    pub added: Vec<String>,
-    pub updated: Vec<String>,
-    pub removed: Vec<String>,
-    pub total: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

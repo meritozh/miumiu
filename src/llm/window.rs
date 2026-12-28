@@ -1,4 +1,4 @@
-//! Catalog limits for a frozen model binding.
+//! Live context and output budgets for a frozen model binding.
 
 /// A conservative byte-based estimate, with extra framing and safety space.
 pub struct WindowBudget {

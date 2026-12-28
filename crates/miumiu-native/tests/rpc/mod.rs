@@ -392,3 +392,28 @@ fn review_and_confirm_share_the_wire_fixture() {
         },
     );
 }
+
+#[test]
+fn magpie_probe_and_refresh_cross_the_native_boundary() {
+    let fake = Fake::commands(|request| {
+        match request {
+            Request::ProbeMagpie(patch) => assert!(patch.clear_api_key && patch.api_key.is_none()),
+            Request::RefreshModels => {}
+            _ => panic!("unexpected command"),
+        }
+        Ok(Response::Gateway(
+            serde_json::from_value(fixture()["bootstrap"]["magpie"].clone()).unwrap(),
+        ))
+    });
+    exercise(
+        fake,
+        r#"
+        const preview = JSON.parse(await api.probeMagpie(JSON.stringify({clearApiKey:true})));
+        const live = JSON.parse(await api.refreshModels());
+        result.set(preview.models[0].id + " " + live.connection);
+    "#,
+        |app| {
+            app.wait_for("fixture/local online").unwrap();
+        },
+    );
+}

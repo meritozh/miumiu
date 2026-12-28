@@ -21,7 +21,7 @@ pub use dto::*;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const EXIT_LEASE_BUSY: i32 = 75;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,7 +104,6 @@ pub enum RpcError {
 #[derive(Serialize, Deserialize)]
 pub enum Request {
     Shutdown,
-    ReloadProviders,
     ResetState {
         confirm: bool,
     },
@@ -115,12 +114,8 @@ pub enum Request {
     GetSettings,
     UpdateSettings(SettingsPatch),
     SetChatRoute(ModelRoute),
-    ListCatalog {
-        provider: Option<String>,
-    },
-    RefreshCatalog,
-    DiffCatalog,
-    ResetCatalog,
+    ProbeMagpie(crate::MagpieOverride),
+    RefreshModels,
     ListProfiles,
     SaveProfile(Profile),
     ListCandidates,
@@ -224,8 +219,7 @@ pub enum Response {
         settings: Settings,
     },
     ChatRoute(ModelRoute),
-    Catalog(Vec<Model>),
-    CatalogDiff(crate::CatalogDiff),
+    Gateway(crate::Gateway),
     Profiles(Vec<Profile>),
     Candidates(Vec<Candidate>),
     Projects(Vec<Project>),
@@ -287,4 +281,4 @@ mod tests;
 #[cfg(unix)]
 mod spawn;
 #[cfg(unix)]
-pub use spawn::{spawn_helper, SpawnedCore};
+pub use spawn::{spawn_helper, spawn_helper_command, SpawnedCore};

@@ -1,4 +1,5 @@
 use super::*;
+use crate::llm::{magpie::fixture_model, providers::ConnectModel};
 use crate::{llm::providers::mock::MockModel, mcp::client::testing::echo_server};
 use miumiu_core::{
     alignment::{FactClass, Scope},
@@ -15,7 +16,7 @@ mod ontology;
 mod wire;
 
 fn config() -> Value {
-    let route = json!({"provider":"openai","model":"fixture"});
+    let route = json!({"model":"fixture"});
     json!({
         "standingOrders":["Write short answers."],
         "harnesses":{
@@ -23,7 +24,6 @@ fn config() -> Value {
             "code":{"kind":"codex","command":"unused"}
         },
         "llm":{
-            "providers":{"openai":{"apiKey":"fixture"},"anthropic":{"apiKey":"fixture"}},
             "routing":{"chat":route,"general":route}
         }
     })
@@ -33,30 +33,28 @@ fn fixture(dir: &tempfile::TempDir, config: Value) -> RuntimePaths {
     let paths = RuntimePaths::resolve(dir.path().join("data").to_str().unwrap());
     paths.bootstrap_directories().unwrap();
     fs::write(&paths.config, config.to_string()).unwrap();
-    let catalog = ["openai", "anthropic"].map(|provider| {
-        json!({
-            "provider":provider, "id":"fixture","name":"Offline model",
-            "limit":{"context":128000,"output":4096},
-            "capabilities":{"tools":true,"reasoning":true,"attachment":false,
-                "modalities":{"input":["text"],"output":["text"]}}
-        })
-    });
-    fs::write(&paths.catalog, serde_json::to_vec(&catalog).unwrap()).unwrap();
     paths
+}
+
+fn fixed(connect: ConnectModel) -> Upstream {
+    Upstream::fixed(
+        vec![
+            fixture_model("fixture", "primary"),
+            fixture_model("other/fixture", "other"),
+        ],
+        connect,
+    )
+}
+
+fn offline() -> Upstream {
+    fixed(Arc::new(|_| anyhow::bail!("unexpected model call")))
 }
 
 async fn start(paths: &RuntimePaths, model: &MockModel) -> Composition {
     let model = model.clone();
-    let connect: ConnectModel = Arc::new(move |_, _| Ok(Arc::new(model.clone())));
-    Composition::start_with_providers(
-        paths,
-        [
-            (ProviderId::OpenAi, connect.clone()),
-            (ProviderId::Anthropic, connect),
-        ],
-    )
-    .await
-    .unwrap()
+    Composition::start_with(paths, fixed(Arc::new(move |_| Ok(Arc::new(model.clone())))))
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -64,10 +62,10 @@ async fn tracked_writers_drain_before_the_kernel_and_mcp_disconnect() {
     let dir = tempfile::tempdir().unwrap();
     let peer = echo_server().await;
     let mut cfg = config();
-    cfg["llm"] = json!({"providers":{},"routing":{}});
+    cfg["llm"] = json!({"routing":{}});
     cfg["mcp"] = json!({"servers":{"loopback":{"url":peer.url}}});
     let paths = fixture(&dir, cfg);
-    let app = Composition::start(&paths).await.unwrap();
+    let app = Composition::start_with(&paths, offline()).await.unwrap();
     assert!(Path::new(&paths.store_dir).join("version").exists());
     let stores: Vec<_> = fs::read_dir(&paths.state_dir)
         .unwrap()
@@ -79,7 +77,7 @@ async fn tracked_writers_drain_before_the_kernel_and_mcp_disconnect() {
     let manager = app.mcp.manager.clone();
     assert_eq!(manager.list_tools().await.len(), 1);
     assert!(
-        Composition::start(&paths).await.is_err(),
+        Composition::start_with(&paths, offline()).await.is_err(),
         "lease must be exclusive"
     );
 
@@ -112,7 +110,7 @@ async fn tracked_writers_drain_before_the_kernel_and_mcp_disconnect() {
     assert!(root.is_cancelled());
     assert!(dormant.next().await.is_err());
     assert!(manager.get_statuses().await.is_empty());
-    let reopened = Composition::start(&paths).await.unwrap();
+    let reopened = Composition::start_with(&paths, offline()).await.unwrap();
     assert_eq!(reopened.kernel().era(), &era);
     assert_eq!(reopened.kernel().sessions().await.unwrap().len(), 1);
     reopened.shutdown().await.unwrap();
@@ -122,7 +120,7 @@ async fn tracked_writers_drain_before_the_kernel_and_mcp_disconnect() {
 async fn startup_refuses_legacy_or_damaged_state_without_adopting_it() {
     for legacy in [true, false] {
         let dir = tempfile::tempdir().unwrap();
-        let paths = fixture(&dir, json!({"llm":{"providers":{},"routing":{}}}));
+        let paths = fixture(&dir, json!({"llm":{"routing":{}}}));
         let prior = if legacy {
             Path::new(&paths.state_dir).join("content-v2")
         } else {
@@ -130,7 +128,7 @@ async fn startup_refuses_legacy_or_damaged_state_without_adopting_it() {
         };
         fs::create_dir(&prior).unwrap();
         fs::write(prior.join("keep"), "untouched").unwrap();
-        let error = Composition::start(&paths)
+        let error = Composition::start_with(&paths, offline())
             .await
             .err()
             .expect("must refuse existing state");
@@ -198,8 +196,7 @@ async fn runtime_profile_and_route_trust_limit_builtin_cards_and_exclude_externa
     let pinned = app
         .prepare_session(SessionOptions {
             agent: SessionAgent::Pinned {
-                provider: ProviderId::Anthropic,
-                model: "fixture",
+                model: "other/fixture",
             },
             ..Default::default()
         })
@@ -249,12 +246,13 @@ async fn settings_publish_only_after_reload_and_candidates_use_the_bound_drivers
     let paths = fixture(&dir, config());
     let app = start(&paths, &MockModel::default()).await;
     let mut revisions = app.settings_revision();
-    let generation = app.registry().generation();
+    let initial = app.registry().status();
     assert!(app.update_settings(|| Err::<(), _>("rejected")).is_err());
     assert!(!revisions.has_changed().unwrap());
-    app.update_settings(|| app.reload_providers(true)).unwrap();
+    app.update_settings(|| app.reload_llm(true)).unwrap();
     assert_eq!(*revisions.borrow_and_update(), 1);
-    assert!(app.registry().generation() > generation);
+    assert_eq!(app.refresh_models().await, initial);
+    assert!(!revisions.has_changed().unwrap());
     assert!(app
         .candidates()
         .any(|(id, modes)| id == "review" && modes == DriverModes::PlanOnly));

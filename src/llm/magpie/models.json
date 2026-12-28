@@ -1,0 +1,8 @@
+{"object":"list","has_more":false,"data":[
+  {"id":"claude/sonnet","display_name":"Sonnet","owned_by":"claude","native_endpoints":["/v1/messages"],"context_length":200000,"max_input_tokens":180000,"max_output_tokens":32000,"modalities":{"input":["text","image"],"output":["text"]},"tool_call":true},
+  {"id":"codex/gpt-6.3-astra","name":"Astra","owned_by":"codex","native_endpoints":["/v1/responses"],"context_length":131072,"max_output_tokens":8192,"reasoning":true,"reasoning_levels":["none","low","minimal","xhigh","high","low","ultra"]},
+  {"id":"mixed/chat","native_endpoints":["/v1/chat/completions","/v1/messages"],"context_window":8192,"max_output_tokens":512,"reasoning":false,"reasoning_levels":["high"]},
+  {"id":"voice","native_endpoints":["/v1/responses"],"context_length":8192,"modalities":{"input":["audio"]}},
+  {"id":"other/auto","native_endpoints":["/v1/responses","/v1/messages"],"context_length":4096},
+  {"id":"chat-only","context_length":8192,"native_endpoints":["/v1/chat/completions"]}
+]}

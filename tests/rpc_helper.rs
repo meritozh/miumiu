@@ -1,7 +1,7 @@
 //! Real helper, anonymous sockets and isolated data roots. No model calls.
 #![cfg(unix)]
 use miumiu_client::{rpc::*, CreateProjectRequest, LayoutFormat, SetupRequest};
-use miumiu_core::llm::ProviderId;
+use miumiu_client::{Connection, MagpieOverride};
 use plugin_config::RuntimePaths;
 use std::{fs, os::fd::AsRawFd, path::Path, process::ExitStatus, time::Duration};
 use tokio::{
@@ -47,7 +47,9 @@ fn root() -> (tempfile::TempDir, RuntimePaths) {
 }
 
 fn spawn(paths: &RuntimePaths) -> SpawnedCore {
-    let core = spawn_helper(paths, Path::new(HELPER)).unwrap();
+    let mut command = Command::new(HELPER);
+    command.env("MAGPIE_ADDR", "http://127.0.0.1:1");
+    let core = spawn_helper_command(paths, command).unwrap();
     let flags = unsafe { libc::fcntl(core.stream.as_raw_fd(), libc::F_GETFD) };
     assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
     core
@@ -87,10 +89,12 @@ async fn shutdown(mut child: Child, client: RpcClient) {
 
 fn choices() -> SetupRequest {
     SetupRequest {
-        provider: ProviderId::OpenAi,
-        api_key: "isolated-fixture".into(),
-        base_url: "http://127.0.0.1:1".into(),
-        model: "gpt-4o".into(),
+        magpie: MagpieOverride {
+            base_url: None,
+            api_key: Some("isolated-fixture".into()),
+            clear_api_key: false,
+        },
+        model: "codex/gpt-6.3-astra".into(),
         add_cua_mcp: false,
         cua_path: None,
     }
@@ -115,16 +119,57 @@ async fn setup_ready_commands_streams_and_restart_share_one_durable_state() {
     let Response::SetupStatus(status) = client.request(Request::SetupStatus).await.unwrap() else {
         panic!()
     };
-    assert!(status.needs_setup && !status.setup_providers.is_empty());
-    assert!(
-        matches!(client.request(Request::ApplySetup(choices())).await.unwrap(),Response::Setup(s) if s.saved && !s.restart_required)
+    assert!(status.needs_setup);
+    assert_eq!(
+        client
+            .probe_magpie(&Default::default())
+            .await
+            .unwrap()
+            .connection,
+        Connection::Unreachable
+    );
+    let mut server = mockito::Server::new_async().await;
+    let models = server
+        .mock("GET", mockito::Matcher::Any)
+        .match_header("authorization", "Bearer isolated-fixture")
+        .with_body(include_str!("../src/llm/magpie/models.json"))
+        .expect_at_least(3)
+        .create_async()
+        .await;
+    let mut setup = choices();
+    setup.magpie.base_url = Some(server.url());
+    let preview = client.probe_magpie(&setup.magpie).await.unwrap();
+    assert_eq!(preview.connection, Connection::Online);
+    assert!(preview.models.iter().any(|model| model.id == setup.model));
+    assert!(!Path::new(&paths.config).exists());
+    assert!(client.setup(&setup).await.unwrap().saved);
+    assert_eq!(
+        client.refresh_models().await.unwrap().connection,
+        Connection::Online
+    );
+    assert_eq!(
+        client
+            .probe_magpie(&Default::default())
+            .await
+            .unwrap()
+            .connection,
+        Connection::Online
+    );
+    models.assert_async().await;
+    let clear = MagpieOverride {
+        clear_api_key: true,
+        ..Default::default()
+    };
+    assert_ne!(
+        client.probe_magpie(&clear).await.unwrap().connection,
+        Connection::Online
     );
     let Response::Bootstrap(data) = client.request(Request::Bootstrap).await.unwrap() else {
         panic!()
     };
     assert_eq!(data.process_id, client.pid());
     assert_eq!(data.data_root, paths.root);
-    assert!(data.chat_route.is_some() && !data.models.is_empty());
+    assert!(data.chat_route.is_some() && !data.magpie.models.is_empty());
     assert!(!Path::new(&paths.run_dir).join("miumiu.pid").exists());
     assert!(!Path::new(&paths.state_dir)
         .join("memory-operator-v9.capability")
@@ -205,10 +250,10 @@ async fn setup_ready_commands_streams_and_restart_share_one_durable_state() {
     assert!(
         matches!(client.request(Request::GetSession {session_id}).await.unwrap(),Response::Session(s) if s.pending.is_empty())
     );
-    assert!(matches!(
-        client.request(Request::ReloadProviders).await.unwrap(),
-        Response::Unit
-    ));
+    assert_eq!(
+        client.refresh_models().await.unwrap().connection,
+        Connection::Online
+    );
     assert!(
         matches!(client.request(Request::GetSettings).await.unwrap(),Response::Settings(s) if s.chat_route.is_some())
     );
@@ -564,7 +609,7 @@ async fn watchdog_exits_even_if_the_runtime_owner_is_stuck_in_startup() {
 async fn an_unknown_feature_fails_startup_without_offering_a_reset() {
     let (_dir, paths) = root();
     let config = serde_json::json!({
-        "llm":{"providers":{},"routing":{}},
+        "llm":{"routing":{}},
         "agents":{"defaultProfile":"reader","profiles":{
             "reader":{"id":"reader","revision":1,"features":[{"feature":"workspace/reed"}]}
         }}

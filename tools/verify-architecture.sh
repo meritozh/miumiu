@@ -28,7 +28,10 @@ reject_matches "Retired execution or projection dependency" \
   Cargo.toml Cargo.lock src crates desktop locales
 reject_matches "Desktop IPC must use the private RPC protocol" \
   '(/v[12]/|x-miumiu-api-version|MIUMIU_DAEMON_TOKEN|memory_operator_capability|pid_file|axum::|reqwest::)' \
-  src/rpc src/main.rs src/memory crates/miumiu-client crates/miumiu-native desktop
+  src/rpc src/main.rs src/memory crates/miumiu-client crates/miumiu-native desktop locales
+reject_matches "Only the production host may enable Magpie discovery" \
+  'Upstream::magpie\(|MagpieLocator::from_environment\(' src crates tests \
+  --glob '!src/rpc/host.rs' --glob '!src/llm/magpie.rs' --glob '!crates/plugin-config/src/magpie.rs'
 reject_matches "Store access must go through the kernel" \
   'mmdb::Store\b|commit_setting' src --glob '!src/kernel/**' --glob '!src/composition/**'
 

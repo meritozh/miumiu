@@ -1,21 +1,17 @@
-//! Native OpenAI Responses API client
-//! (`POST {base_url}/responses`).
+//! Responses wire encoder and streaming client for Magpie.
 
 use std::collections::{BTreeMap, HashMap};
 
 use futures::StreamExt;
-use miumiu_core::llm::{ReasoningEffort, StopReason, TokenUsage};
+use miumiu_core::llm::{ReasoningEffort, SecretString, StopReason, TokenUsage};
 use miumiu_core::model::{
     AssistantContent, ModelClient, ModelError, ModelMessage, ModelRequest, ModelResponse,
     ModelStream, ModelStreamEvent, ModelToolCall, ReasoningProviderKind, ToolResultContent,
     UserContent,
 };
-use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::{json, Map, Value};
 
 use super::sse::{build_http_client, check_http_status, resolve_image_base64, sse_events};
-
-const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResponsesToolDefinition {
@@ -151,47 +147,30 @@ fn check_strict_node(node: &Value) -> bool {
 pub struct OpenAiResponsesModel {
     client: reqwest::Client,
     endpoint: String,
-    bearer_token: String,
+    bearer: Option<SecretString>,
     model_id: String,
-    session_id: Option<String>,
 }
 
 impl OpenAiResponsesModel {
-    pub fn openai(
-        base_url: Option<&str>,
-        api_key: String,
+    pub fn new(
+        endpoint: String,
+        bearer: Option<SecretString>,
         model_id: String,
-        session_id: Option<String>,
     ) -> Result<Self, ModelError> {
         Ok(Self {
             client: build_http_client()?,
-            endpoint: normalize_endpoint(base_url, OPENAI_DEFAULT_BASE_URL),
-            bearer_token: api_key,
+            endpoint,
+            bearer,
             model_id,
-            session_id: session_id
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty()),
         })
     }
 
-    fn headers(&self) -> Result<HeaderMap, ModelError> {
-        let mut headers = HeaderMap::new();
-        let auth = HeaderValue::from_str(&format!("Bearer {}", self.bearer_token)).map_err(|error| {
-            ModelError::InvalidRequest(format!("invalid Bearer token header: {error}"))
-        })?;
-        headers.insert(reqwest::header::AUTHORIZATION, auth);
-        headers.insert(
-            reqwest::header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        let session_id = self.session_id.as_deref();
-        if let Some(session_id) = session_id {
-            let value = HeaderValue::from_str(session_id).map_err(|error| {
-                ModelError::InvalidRequest(format!("invalid x-session-id value: {error}"))
-            })?;
-            headers.insert("x-session-id", value);
+    fn post(&self) -> reqwest::RequestBuilder {
+        let request = self.client.post(&self.endpoint);
+        match &self.bearer {
+            Some(key) => request.bearer_auth(key.expose()),
+            None => request,
         }
-        Ok(headers)
     }
 
     pub(super) fn build_body(&self, request: &ModelRequest, stream: bool) -> Result<Value, ModelError> {
@@ -296,40 +275,25 @@ impl OpenAiResponsesModel {
         model: &str,
         scope: &[u8; 32],
     ) -> Result<(), ModelError> {
-        // A custom Responses endpoint may reject OpenAI-specific fields.
-        let base = OPENAI_DEFAULT_BASE_URL;
-        if self.endpoint != normalize_endpoint(None, base) {
-            return Ok(());
-        }
-        let account = &self.bearer_token;
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"miumiu.cache.v1");
-        hasher.update(blake3::hash(account.as_bytes()).as_bytes());
+        hasher.update(b"miumiu.cache.v2");
+        hasher.update(blake3::hash(self.endpoint.as_bytes()).as_bytes());
+        let key = self.bearer.as_ref().map(SecretString::expose).unwrap_or("");
+        hasher.update(blake3::hash(key.as_bytes()).as_bytes());
         hasher.update(scope);
-        serde_json::to_writer(&mut hasher, &(
-            base, model, body.get("instructions"), body.get("tools"), body.get("reasoning"),
-        )).map_err(|error| ModelError::InvalidRequest(error.to_string()))?;
+        serde_json::to_writer(
+            &mut hasher,
+            &(
+                model,
+                body.get("instructions"),
+                body.get("tools"),
+                body.get("reasoning"),
+            ),
+        )
+        .map_err(|error| ModelError::InvalidRequest(error.to_string()))?;
         let key = hasher.finalize().to_hex();
         body.insert("prompt_cache_key".into(), json!(&key[..32]));
-        set_retention(body, model);
         Ok(())
-    }
-}
-
-// Only opt in on supported models. In particular a compatible model with
-// a similar name does not imply support for extended retention.
-fn set_retention(body: &mut Map<String, Value>, model: &str) {
-    match model {
-        "gpt-4.1" | "gpt-5" | "gpt-5-codex" | "gpt-5.1" | "gpt-5.1-codex"
-        | "gpt-5.1-codex-mini" | "gpt-5.1-codex-max" | "gpt-5.1-chat-latest"
-        | "gpt-5.2" | "gpt-5.4" | "gpt-5.5" | "gpt-5.5-pro" => {
-            body.insert("prompt_cache_retention".into(), json!("24h"));
-        }
-        "gpt-5.6" | "gpt-5.6-pro" | "gpt-6.1-sol" | "gpt-6.1-terra"
-        | "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6.3-astra" => {
-            body.insert("prompt_cache_options".into(), json!({"mode":"implicit","ttl":"12h"}));
-        }
-        _ => {}
     }
 }
 
@@ -341,11 +305,8 @@ impl ModelClient for OpenAiResponsesModel {
 
     async fn complete(&self, request: ModelRequest) -> Result<ModelResponse, ModelError> {
         let body = self.build_body(&request, false)?;
-        let headers = self.headers()?;
         let resp = self
-            .client
-            .post(&self.endpoint)
-            .headers(headers)
+            .post()
             .json(&body)
             .send()
             .await
@@ -360,11 +321,8 @@ impl ModelClient for OpenAiResponsesModel {
 
     async fn stream(&self, request: ModelRequest) -> Result<ModelStream, ModelError> {
         let body = self.build_body(&request, true)?;
-        let headers = self.headers()?;
         let resp = self
-            .client
-            .post(&self.endpoint)
-            .headers(headers)
+            .post()
             .json(&body)
             .send()
             .await
@@ -416,19 +374,6 @@ impl ModelClient for OpenAiResponsesModel {
                 }
             }
         })))
-    }
-}
-
-fn normalize_endpoint(base_url: Option<&str>, default_base: &str) -> String {
-    let base = base_url
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(default_base)
-        .trim_end_matches('/');
-    if base.ends_with("/responses") {
-        base.to_owned()
-    } else {
-        format!("{base}/responses")
     }
 }
 
@@ -1020,8 +965,11 @@ mod tests {
     use miumiu_core::model::ModelToolDefinition;
 
     #[test]
-    fn cache_keys_partition_accounts_sessions_and_heads_but_not_input_or_token_refresh() {
-        let openai = |key: &str| OpenAiResponsesModel::openai(None, key.into(), "mock".into(), None).unwrap();
+    fn cache_keys_partition_endpoints_credentials_sessions_and_heads_but_not_input() {
+        let openai = |key: &str| {
+            OpenAiResponsesModel::new("http://localhost".into(), Some(key.into()), "mock".into())
+                .unwrap()
+        };
         let api = openai("account");
         let mut request = ModelRequest {
             cache_scope: Some([3; 32]),
@@ -1043,7 +991,7 @@ mod tests {
         let first = &body["prompt_cache_key"];
         assert!(first.as_str().is_some_and(|k| k.len() == 32 && k.bytes().all(|b| b.is_ascii_hexdigit())));
         assert_eq!(body["store"], false);
-        assert_eq!(body["prompt_cache_retention"], "24h");
+        assert!(body.get("prompt_cache_retention").is_none());
         assert!(body.get("prompt_cache_options").is_none());
         request.messages.push(ModelMessage::user("different input"));
         assert_eq!(first, &key(&api, &request));
@@ -1054,16 +1002,23 @@ mod tests {
         request.system = None;
         assert_ne!(first, &key(&api, &request));
 
-        request.model = "gpt-5.6".into();
-        let newer = api.build_body(&request, true).unwrap();
-        assert_eq!(newer["prompt_cache_options"], json!({"mode":"implicit","ttl":"12h"}));
-        assert!(newer.get("prompt_cache_retention").is_none());
-        let proxy = OpenAiResponsesModel::openai(Some("https://proxy.example"), "k".into(), "mock".into(), None).unwrap();
-        let compatible = proxy.build_body(&request, true).unwrap();
-        assert!(!compatible.as_object().unwrap().keys().any(|k| k.starts_with("prompt_cache")));
-        request.model = "gpt-5.6-unknown".into();
-        let unknown = api.build_body(&request, true).unwrap();
-        assert!(unknown.get("prompt_cache_options").is_none() && unknown.get("prompt_cache_retention").is_none());
+        let proxy = OpenAiResponsesModel::new(
+            "http://localhost:2".into(),
+            Some("account".into()),
+            "mock".into(),
+        )
+        .unwrap();
+        assert_ne!(key(&proxy, &request), key(&api, &request));
+        let anonymous =
+            OpenAiResponsesModel::new("http://localhost:2".into(), None, "mock".into()).unwrap();
+        assert!(key(&anonymous, &request).is_string());
+        assert_ne!(key(&proxy, &request), key(&anonymous, &request));
+        assert!(!anonymous
+            .post()
+            .build()
+            .unwrap()
+            .headers()
+            .contains_key("authorization"));
         request.cache_scope = None;
         assert!(key(&api, &request).is_null());
     }
@@ -1125,7 +1080,6 @@ mod tests {
             let endpoint = server
                 .mock("POST", "/v1/responses")
                 .match_header("authorization", "Bearer mock-credential")
-                .match_header("x-session-id", "isolated-test")
                 .match_body(mockito::Matcher::PartialJson(json!({
                     "model": "gpt-4o",
                     "stream": true,
@@ -1137,11 +1091,10 @@ mod tests {
                 .create_async()
                 .await;
 
-            let model = OpenAiResponsesModel::openai(
-                Some(&format!("{}/v1", server.url())),
-                "mock-credential".into(),
+            let model = OpenAiResponsesModel::new(
+                format!("{}/v1/responses", server.url()),
+                Some("mock-credential".into()),
                 "gpt-4o".into(),
-                Some("isolated-test".into()),
             )
             .unwrap();
             let mut stream = model
@@ -1204,11 +1157,10 @@ mod tests {
             .with_body(format!("data: {incomplete}\n\n"))
             .create_async()
             .await;
-        let model = OpenAiResponsesModel::openai(
-            Some(&format!("{}/v1", server.url())),
-            "k".into(),
+        let model = OpenAiResponsesModel::new(
+            format!("{}/v1/responses", server.url()),
+            Some("k".into()),
             "gpt-4o".into(),
-            None,
         )
         .unwrap();
         let mut stream = model
@@ -1274,11 +1226,10 @@ mod tests {
             .create_async()
             .await;
 
-        let model = OpenAiResponsesModel::openai(
-            Some(&format!("{}/v1", server.url())),
-            "test-key".into(),
+        let model = OpenAiResponsesModel::new(
+            format!("{}/v1/responses", server.url()),
+            Some("test-key".into()),
             "gpt-5.4".into(),
-            None,
         )
         .unwrap();
 
@@ -1387,11 +1338,10 @@ mod tests {
             .create_async()
             .await;
 
-        let model = OpenAiResponsesModel::openai(
-            Some(&format!("{}/v1", server.url())),
-            "sk-test".into(),
+        let model = OpenAiResponsesModel::new(
+            format!("{}/v1/responses", server.url()),
+            Some("sk-test".into()),
             "gpt-4o".into(),
-            None,
         )
         .unwrap();
         let req = ModelRequest {

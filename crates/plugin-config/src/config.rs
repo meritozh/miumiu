@@ -1,10 +1,12 @@
 use crate::load_llm_config;
 use crate::{MagpieConfig, RuntimePaths};
-use miumiu_core::llm::{LlmConfig, LlmProviderConfig, ProviderId, RouteConfig, TaskType};
+use miumiu_core::llm::LlmConfig;
+#[cfg(test)]
+use miumiu_core::llm::TaskType;
 use miumiu_core::mcp::McpServerConfig;
 use miumiu_core::permission::RuntimeMode;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::Duration;
 
@@ -612,11 +614,6 @@ fn validate_daemon_config(config: &DaemonConfig) -> Result<(), ConfigError> {
 }
 
 pub fn stub_config_json() -> serde_json::Value {
-    let route = |model: &str| RouteConfig {
-        provider: "openai".into(),
-        model: model.into(),
-        reasoning_effort: None,
-    };
     let cfg = AppConfig {
         harness_advisor: false,
         max_runtime_mode: widest_runtime_mode(),
@@ -624,22 +621,7 @@ pub fn stub_config_json() -> serde_json::Value {
         harnesses: BTreeMap::new(),
         shadow_planner_enabled: false,
         magpie: MagpieConfig::default(),
-        llm: LlmConfig {
-            providers: HashMap::from([(
-                "openai".into(),
-                LlmProviderConfig {
-                    api_key: Some("".into()),
-                    ..Default::default()
-                },
-            )]),
-            routing: HashMap::from([
-                (TaskType::Chat, route("gpt-4o")),
-                (TaskType::General, route("gpt-4o")),
-            ]),
-            enabled_providers: None,
-            disabled_providers: Vec::new(),
-            memory_inference: Default::default(),
-        },
+        llm: LlmConfig::default(),
         agents: AgentProfilesConfig::default(),
         workspace_root: None,
         desktop: DesktopConfig::default(),
@@ -659,18 +641,13 @@ fn validate_route(
     route: &miumiu_core::llm::RouteConfig,
     task_type: miumiu_core::llm::TaskType,
     config_path: &str,
-) -> Result<ProviderId, ConfigError> {
-    let provider = ProviderId::from_route_name(&route.provider).ok_or_else(|| {
-        ConfigError::Validation(format!(
-            "routing.{task_type:?} names unknown provider `{}` in {config_path}", route.provider
-        ))
-    })?;
-    if route.model.is_empty() {
+) -> Result<(), ConfigError> {
+    if route.model.trim().is_empty() {
         return Err(ConfigError::Validation(format!(
             "routing.{task_type:?}.model must not be empty in {config_path}"
         )));
     }
-    Ok(provider)
+    Ok(())
 }
 
 #[derive(Default, Deserialize)]
@@ -790,23 +767,7 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
     }
 
     for (&task_type, route) in &llm.routing {
-        let provider = validate_route(route, task_type, &paths.config)?;
-        let api_key = llm
-            .providers
-            .get(provider.as_route_name())
-            .and_then(|p| p.api_key.as_ref())
-            .map(|s| s.expose())
-            .unwrap_or("");
-        if api_key.is_empty() {
-            let env_key = provider.api_key_env_var().expect("API key provider");
-            let authenticated = std::env::var(env_key).is_ok_and(|v| !v.is_empty());
-            if !authenticated {
-                return Err(ConfigError::Validation(format!(
-                    "missing API key for provider '{}' (used by routing.{:?}), set llm.providers.{}.apiKey in {} or export {}",
-                    provider, task_type, provider, paths.config, env_key
-                )));
-            }
-        }
+        validate_route(route, task_type, &paths.config)?;
     }
 
     Ok(LoadConfigResult::Ok(Box::new(AppConfig {
@@ -886,23 +847,15 @@ mod tests {
         RuntimePaths::resolve(dir.path().to_string_lossy().as_ref())
     }
 
-    fn base_llm_json(provider: &str, api_key: &str) -> serde_json::Value {
-        serde_json::json!({
-            "providers": { provider: { "apiKey": api_key } },
-            "routing": {
-                "chat": { "provider": provider, "model": "m1" },
-                "general": { "provider": provider, "model": "m2" }
-            }
-        })
+    fn base_llm_json() -> serde_json::Value {
+        serde_json::json!({"routing": {"chat": {"model": "m1"}, "general": {"model": "m2"}}})
     }
 
     #[test]
-    fn stub_env_and_run_budget_helpers() {
+    fn stub_and_run_budget_helpers() {
         let stub = stub_config_json();
         assert!(stub.get("magpie").is_none());
-        let config: LlmConfig = serde_json::from_value(stub["llm"].clone()).unwrap();
-        assert_eq!((config.routing.len(), config.providers.contains_key("openai"), config.memory_inference.trusted_providers.is_empty()), (2, true, true));
-        assert_eq!(ProviderId::OpenAi.api_key_env_var(), Some("OPENAI_API_KEY"));
+        assert_eq!(stub["llm"], serde_json::json!({"routing": {}}));
 
         let default = AgentProfilesConfig::default();
         assert_eq!((default.run_budget.max_model_iterations, default.run_budget.max_total_tokens, default.run_budget.max_duration_secs), (None, None, None));
@@ -929,7 +882,11 @@ mod tests {
             LoadConfigResult::Ok(_) => panic!("expected StubWritten"),
         }
 
-        std::fs::write(&paths.config, serde_json::json!({ "llm": base_llm_json("openai", "sk-test") }).to_string()).unwrap();
+        std::fs::write(
+            &paths.config,
+            serde_json::json!({ "llm": base_llm_json() }).to_string(),
+        )
+        .unwrap();
         match load_config(&paths).unwrap() {
             LoadConfigResult::Ok(cfg) => {
                 assert_eq!(cfg.llm.routing.len(), 2);
@@ -939,17 +896,25 @@ mod tests {
             _ => panic!("expected Ok"),
         }
 
-        std::fs::write(&paths.config, serde_json::json!({ "agents": AgentProfilesConfig::default(), "llm": { "providers": {}, "routing": {} } }).to_string()).unwrap();
+        std::fs::write(&paths.config, serde_json::json!({ "agents": AgentProfilesConfig::default(), "llm": { "routing": {} } }).to_string()).unwrap();
         assert!(matches!(load_config(&paths).unwrap(), LoadConfigResult::Ok(cfg) if cfg.llm.routing.is_empty()));
 
         // Sections of deleted features that older configs still carry are ignored,
         // even with values the old validation would have refused.
-        std::fs::write(&paths.config, serde_json::json!({
-            "llm": base_llm_json("openai", "sk-test"),
-            "workflows": { "paths": ["/gone"], "tickIntervalSecs": 0 },
-            "plugins": { "paths": ["./plugins/demo", 42] },
-        }).to_string()).unwrap();
-        assert!(matches!(load_config(&paths).unwrap(), LoadConfigResult::Ok(_)));
+        std::fs::write(
+            &paths.config,
+            serde_json::json!({
+                "llm": base_llm_json(),
+                "workflows": { "paths": ["/gone"], "tickIntervalSecs": 0 },
+                "plugins": { "paths": ["./plugins/demo", 42] },
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(matches!(
+            load_config(&paths).unwrap(),
+            LoadConfigResult::Ok(_)
+        ));
     }
 
     #[test]
@@ -957,7 +922,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths_for(&dir);
         let config = serde_json::json!({
-            "llm": base_llm_json("openai", "sk-test"),
+            "llm": base_llm_json(),
             "work": { "maxActiveWork": 0 }
         });
         std::fs::write(&paths.config, config.to_string()).unwrap();
@@ -973,7 +938,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths_for(&dir);
         let config = serde_json::json!({
-            "llm": { "providers": {}, "routing": {} },
+            "llm": { "routing": {} },
             "agents": { "defaultProfile": "personal", "profiles": {
                 "personal": { "id": "personal", "revision": 2, "features": [
                     { "feature": "orchestration/work" },
@@ -1025,7 +990,11 @@ mod tests {
                 "defaultProfile": "personal",
                 "profiles": { "personal": { "id": "personal", "revision": 3, "features": features } },
             });
-            std::fs::write(&paths.config, serde_json::json!({ "llm": base_llm_json("openai", "sk-test"), "agents": agents }).to_string()).unwrap();
+            std::fs::write(
+                &paths.config,
+                serde_json::json!({ "llm": base_llm_json(), "agents": agents }).to_string(),
+            )
+            .unwrap();
         };
 
         // Older configs named each entry with an instance id equal to its feature.
@@ -1074,7 +1043,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths_for(&dir);
         let write = |servers: serde_json::Value| {
-            std::fs::write(&paths.config, serde_json::json!({ "llm": base_llm_json("openai", "sk-test"), "mcp": { "servers": servers } }).to_string()).unwrap();
+            std::fs::write(
+                &paths.config,
+                serde_json::json!({ "llm": base_llm_json(), "mcp": { "servers": servers } })
+                    .to_string(),
+            )
+            .unwrap();
         };
         let stdio = serde_json::json!({ "command": "npx", "args": ["-y", "server"], "env": { "TOKEN": "t" }, "cwd": "/srv" });
         let http = serde_json::json!({ "url": "https://mcp.example.com/mcp", "headers": { "Authorization": "Bearer t" } });
@@ -1119,9 +1093,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths_for(&dir);
         // Configs written before the Dream/Lawyer pipeline was deleted carry both
-        // retired routes; their provider has no key, so they must be dropped
+        // retired routes; their fields are obsolete, so they must be dropped
         // before credential validation.
-        let mut llm = base_llm_json("openai", "sk-test");
+        let mut llm = base_llm_json();
         llm["routing"]["topic_router"] = serde_json::json!({ "provider": "retiredprov", "model": "classify" });
         llm["routing"]["memory_dream"] = serde_json::json!({ "provider": "retiredprov", "model": "dream" });
         llm["routing"]["memory_lawyer"] = serde_json::json!({ "provider": "retiredprov", "model": "lawyer" });
@@ -1136,7 +1110,7 @@ mod tests {
             _ => panic!("expected Ok"),
         }
 
-        llm["routing"]["memory_judge"] = serde_json::json!({ "provider": "openai", "model": "judge" });
+        llm["routing"]["memory_judge"] = serde_json::json!({ "model": "judge" });
         std::fs::write(&paths.config, serde_json::json!({ "llm": llm }).to_string()).unwrap();
         assert!(matches!(load_config(&paths).unwrap_err(), ConfigError::LlmConfig(msg) if msg.contains("memory_judge")));
     }
@@ -1150,31 +1124,68 @@ mod tests {
             load_config(&paths)
         };
         // Without a section the defaults apply, and no `memory` route is required.
-        let LoadConfigResult::Ok(cfg) = load(serde_json::json!({ "llm": base_llm_json("openai", "sk-test") })).unwrap() else { panic!("expected Ok") };
-        assert_eq!(cfg.memory, MemoryConfig { distill: DistillConfig { enabled: true, idle_minutes: 10, turns: 32 }, decay_after_days: 90 });
+        let LoadConfigResult::Ok(cfg) =
+            load(serde_json::json!({ "llm": base_llm_json() })).unwrap()
+        else {
+            panic!("expected Ok")
+        };
+        assert_eq!(
+            cfg.memory,
+            MemoryConfig {
+                distill: DistillConfig {
+                    enabled: true,
+                    idle_minutes: 10,
+                    turns: 32
+                },
+                decay_after_days: 90
+            }
+        );
         assert!(!cfg.llm.routing.contains_key(&TaskType::Memory));
 
-        let mut llm = base_llm_json("openai", "sk-test");
-        llm["routing"]["memory"] = serde_json::json!({ "provider": "openai", "model": "m3" });
+        let mut llm = base_llm_json();
+        llm["routing"]["memory"] = serde_json::json!({ "model": "m3" });
         let memory = serde_json::json!({ "distill": { "enabled": false, "idleMinutes": 30, "turns": 8 }, "decayAfterDays": 0 });
         let LoadConfigResult::Ok(cfg) = load(serde_json::json!({ "llm": llm, "memory": memory })).unwrap() else { panic!("expected Ok") };
         assert_eq!(cfg.memory, MemoryConfig { distill: DistillConfig { enabled: false, idle_minutes: 30, turns: 8 }, decay_after_days: 0 });
         assert_eq!(cfg.llm.routing[&TaskType::Memory].model, "m3");
         // A partial section keeps the other defaults.
-        let LoadConfigResult::Ok(cfg) = load(serde_json::json!({ "llm": base_llm_json("openai", "sk-test"), "memory": { "distill": { "turns": 4 } } })).unwrap() else { panic!("expected Ok") };
-        assert_eq!((cfg.memory.distill.turns, cfg.memory.distill.idle_minutes, cfg.memory.decay_after_days), (4, 10, 90));
+        let LoadConfigResult::Ok(cfg) = load(
+            serde_json::json!({ "llm": base_llm_json(), "memory": { "distill": { "turns": 4 } } }),
+        )
+        .unwrap() else {
+            panic!("expected Ok")
+        };
+        assert_eq!(
+            (
+                cfg.memory.distill.turns,
+                cfg.memory.distill.idle_minutes,
+                cfg.memory.decay_after_days
+            ),
+            (4, 10, 90)
+        );
 
         for (memory, expected) in [
             (serde_json::json!({ "distill": { "idleMinutes": 0 } }), "memory.distill.idleMinutes"),
             (serde_json::json!({ "distill": { "turns": 0 } }), "memory.distill.turns"),
             (serde_json::json!({ "decayAfterDays": 4000 }), "memory.decayAfterDays"),
         ] {
-            let error = load(serde_json::json!({ "llm": base_llm_json("openai", "sk-test"), "memory": memory })).unwrap_err();
-            assert!(matches!(&error, ConfigError::Validation(msg) if msg.starts_with(expected)), "{error}");
+            let error =
+                load(serde_json::json!({ "llm": base_llm_json(), "memory": memory })).unwrap_err();
+            assert!(
+                matches!(&error, ConfigError::Validation(msg) if msg.starts_with(expected)),
+                "{error}"
+            );
         }
-        for memory in [serde_json::json!({ "decay": 3 }), serde_json::json!({ "distill": { "idle": 3 } })] {
-            let error = load(serde_json::json!({ "llm": base_llm_json("openai", "sk-test"), "memory": memory })).unwrap_err();
-            assert!(matches!(&error, ConfigError::InvalidJson { reason, .. } if reason.contains("unknown field")), "{error}");
+        for memory in [
+            serde_json::json!({ "decay": 3 }),
+            serde_json::json!({ "distill": { "idle": 3 } }),
+        ] {
+            let error =
+                load(serde_json::json!({ "llm": base_llm_json(), "memory": memory })).unwrap_err();
+            assert!(
+                matches!(&error, ConfigError::InvalidJson { reason, .. } if reason.contains("unknown field")),
+                "{error}"
+            );
         }
     }
 
@@ -1188,15 +1199,30 @@ mod tests {
             std::fs::write(&paths.config, config.to_string()).unwrap();
             load_config(&paths)
         };
-        let LoadConfigResult::Ok(cfg) = load(serde_json::json!({ "llm": base_llm_json("openai", "sk-test") })).unwrap() else { panic!("expected Ok") };
+        let LoadConfigResult::Ok(cfg) =
+            load(serde_json::json!({ "llm": base_llm_json() })).unwrap()
+        else {
+            panic!("expected Ok")
+        };
         assert_eq!(cfg.max_runtime_mode, RuntimeMode::FullAccess);
         assert!(stub_config_json().get("maxRuntimeMode").is_none());
-        let capped = serde_json::json!({ "llm": base_llm_json("openai", "sk-test"), "maxRuntimeMode": "auto-accept-edits" });
-        let LoadConfigResult::Ok(cfg) = load(capped).unwrap() else { panic!("expected Ok") };
+        let capped =
+            serde_json::json!({ "llm": base_llm_json(), "maxRuntimeMode": "auto-accept-edits" });
+        let LoadConfigResult::Ok(cfg) = load(capped).unwrap() else {
+            panic!("expected Ok")
+        };
         assert_eq!(cfg.max_runtime_mode, RuntimeMode::AutoAcceptEdits);
-        assert_eq!(serde_json::to_value(&*cfg).unwrap()["maxRuntimeMode"], "auto-accept-edits");
-        let error = load(serde_json::json!({ "llm": base_llm_json("openai", "sk-test"), "maxRuntimeMode": "everything" })).unwrap_err();
-        assert!(matches!(&error, ConfigError::InvalidJson { reason, .. } if reason.contains("everything")), "{error}");
+        assert_eq!(
+            serde_json::to_value(&*cfg).unwrap()["maxRuntimeMode"],
+            "auto-accept-edits"
+        );
+        let error =
+            load(serde_json::json!({ "llm": base_llm_json(), "maxRuntimeMode": "everything" }))
+                .unwrap_err();
+        assert!(
+            matches!(&error, ConfigError::InvalidJson { reason, .. } if reason.contains("everything")),
+            "{error}"
+        );
     }
 
     /// `shellEnv` names the variables a shell inherits beyond the allowlist; the
@@ -1209,16 +1235,27 @@ mod tests {
             std::fs::write(&paths.config, config.to_string()).unwrap();
             load_config(&paths)
         };
-        let LoadConfigResult::Ok(cfg) = load(serde_json::json!({ "llm": base_llm_json("openai", "sk-test") })).unwrap() else { panic!("expected Ok") };
+        let LoadConfigResult::Ok(cfg) =
+            load(serde_json::json!({ "llm": base_llm_json() })).unwrap()
+        else {
+            panic!("expected Ok")
+        };
         assert!(cfg.shell_env.is_empty());
         assert!(stub_config_json().get("shellEnv").is_none());
-        let named = serde_json::json!({ "llm": base_llm_json("openai", "sk-test"), "shellEnv": ["GITHUB_TOKEN", "_X1"] });
-        let LoadConfigResult::Ok(cfg) = load(named).unwrap() else { panic!("expected Ok") };
+        let named =
+            serde_json::json!({ "llm": base_llm_json(), "shellEnv": ["GITHUB_TOKEN", "_X1"] });
+        let LoadConfigResult::Ok(cfg) = load(named).unwrap() else {
+            panic!("expected Ok")
+        };
         assert_eq!(cfg.shell_env, ["GITHUB_TOKEN", "_X1"]);
         assert_eq!(serde_json::to_value(&*cfg).unwrap()["shellEnv"], serde_json::json!(["GITHUB_TOKEN", "_X1"]));
         for bad in ["", "A=B", "1ST", "LC_*", "a b"] {
-            let error = load(serde_json::json!({ "llm": base_llm_json("openai", "sk-test"), "shellEnv": [bad] })).unwrap_err();
-            assert!(matches!(&error, ConfigError::Validation(msg) if msg.contains("shellEnv")), "{bad}: {error}");
+            let error =
+                load(serde_json::json!({ "llm": base_llm_json(), "shellEnv": [bad] })).unwrap_err();
+            assert!(
+                matches!(&error, ConfigError::Validation(msg) if msg.contains("shellEnv")),
+                "{bad}: {error}"
+            );
         }
     }
 
@@ -1234,7 +1271,11 @@ mod tests {
             std::fs::write(&paths.config, config.to_string()).unwrap();
             load_config(&paths)
         };
-        let LoadConfigResult::Ok(cfg) = load(serde_json::json!({ "llm": base_llm_json("openai", "sk-test") })).unwrap() else { panic!("expected Ok") };
+        let LoadConfigResult::Ok(cfg) =
+            load(serde_json::json!({ "llm": base_llm_json() })).unwrap()
+        else {
+            panic!("expected Ok")
+        };
         assert!(cfg.harnesses.is_empty());
         assert!(stub_config_json().get("harnesses").is_none());
         let agy = serde_json::json!({
@@ -1243,7 +1284,7 @@ mod tests {
             "env": ["GEMINI_PROFILE"],
             "modes": { "plan": "plan", "approval-required": "default", "auto-accept-edits": "default", "auto": "auto", "full-access": "auto" }
         });
-        let configured = serde_json::json!({ "llm": base_llm_json("openai", "sk-test"), "harnesses": { "agy": agy } });
+        let configured = serde_json::json!({ "llm": base_llm_json(), "harnesses": { "agy": agy } });
         let LoadConfigResult::Ok(cfg) = load(configured).unwrap() else { panic!("expected Ok") };
         let HarnessEntry::Acp(read) = &cfg.harnesses["agy"] else { panic!("expected a custom agent") };
         assert_eq!((read.command.as_str(), read.args.as_slice(), read.model.as_deref()), ("agy", ["acp".to_owned(), "--disable-telemetry".to_owned()].as_slice(), None));
@@ -1268,7 +1309,7 @@ mod tests {
             (serde_json::json!({ "agy": entry(serde_json::json!({ "modes": {} })) }), "harnesses.agy: modes maps none"),
             (serde_json::json!({ "agy": entry(serde_json::json!({ "modes": { "plan": "" } })) }), "harnesses.agy: a session mode id"),
         ] {
-            let config = serde_json::json!({ "llm": base_llm_json("openai", "sk-test"), "harnesses": agents });
+            let config = serde_json::json!({ "llm": base_llm_json(), "harnesses": agents });
             let error = load(config).unwrap_err();
             assert!(matches!(&error, ConfigError::Validation(msg) if msg.starts_with(expected)), "{expected}: {error}");
         }
@@ -1277,11 +1318,18 @@ mod tests {
             serde_json::json!({ "agy": entry(serde_json::json!({ "cwd": "/" })) }),
             serde_json::json!({ "agy": entry(serde_json::json!({ "modes": { "planning": "plan" } })) }),
         ] {
-            let error = load(serde_json::json!({ "llm": base_llm_json("openai", "sk-test"), "harnesses": agents })).unwrap_err();
+            let error = load(serde_json::json!({ "llm": base_llm_json(), "harnesses": agents }))
+                .unwrap_err();
             assert!(matches!(&error, ConfigError::InvalidJson { .. }), "{error}");
         }
-        for legacy in ["acpAgents", "codexAppServer", "claudeCode", "disabledHarnesses"] {
-            let error = load(serde_json::json!({ "llm": base_llm_json("openai", "sk-test"), legacy: {} })).unwrap_err();
+        for legacy in [
+            "acpAgents",
+            "codexAppServer",
+            "claudeCode",
+            "disabledHarnesses",
+        ] {
+            let error =
+                load(serde_json::json!({ "llm": base_llm_json(), legacy: {} })).unwrap_err();
             assert!(
                 matches!(&error, ConfigError::Validation(msg) if msg.contains(legacy) && msg.contains("harnesses")),
                 "{legacy}: {error}"
@@ -1313,10 +1361,18 @@ mod tests {
         std::fs::write(&paths.config, "not json!!!").unwrap();
         assert!(matches!(load_config(&paths).unwrap_err(), ConfigError::InvalidJson { .. }));
 
-        std::fs::write(&paths.config, serde_json::json!({ "llm": base_llm_json("fakeprov", "") }).to_string()).unwrap();
-        assert!(matches!(load_config(&paths).unwrap_err(), ConfigError::Validation(msg) if msg.contains("fakeprov")));
+        let mut invalid = base_llm_json();
+        invalid["routing"]["chat"]["model"] = serde_json::json!(" ");
+        std::fs::write(
+            &paths.config,
+            serde_json::json!({"llm": invalid}).to_string(),
+        )
+        .unwrap();
+        assert!(
+            matches!(load_config(&paths).unwrap_err(), ConfigError::Validation(msg) if msg.contains("model"))
+        );
 
-        let mut llm = base_llm_json("openai", "sk-test");
+        let mut llm = base_llm_json();
         llm["routing"]["chat"]["fallback"] = serde_json::json!({ "provider": "no-such-provider", "model": "other" });
         std::fs::write(&paths.config, serde_json::json!({ "llm": llm }).to_string()).unwrap();
         assert!(load_config(&paths).unwrap_err().to_string().contains("fallback"));
@@ -1329,21 +1385,45 @@ mod tests {
         assert!(validate_workspace_root(dir.path().to_str().unwrap()).is_ok());
 
         for valid in ["system", "light", "dark"] {
-            std::fs::write(&paths.config, serde_json::json!({ "llm": base_llm_json("openai", "sk-test"), "desktop": { "appearance": valid } }).to_string()).unwrap();
+            std::fs::write(
+                &paths.config,
+                serde_json::json!({ "llm": base_llm_json(), "desktop": { "appearance": valid } })
+                    .to_string(),
+            )
+            .unwrap();
             assert_eq!(read_configured_appearance(&paths).as_deref(), Some(valid));
             assert!(matches!(load_config(&paths).unwrap(), LoadConfigResult::Ok(cfg) if cfg.desktop.appearance.as_deref() == Some(valid)));
         }
-        std::fs::write(&paths.config, serde_json::json!({ "llm": base_llm_json("openai", "sk-test"), "desktop": { "appearance": "sepia" } }).to_string()).unwrap();
+        std::fs::write(
+            &paths.config,
+            serde_json::json!({ "llm": base_llm_json(), "desktop": { "appearance": "sepia" } })
+                .to_string(),
+        )
+        .unwrap();
         assert_eq!(read_configured_appearance(&paths), None);
         assert!(matches!(load_config(&paths).unwrap_err(), ConfigError::Validation(msg) if msg.contains("desktop.appearance")));
 
-        for (name, language) in [("system", DesktopLanguage::System), ("zh", DesktopLanguage::Zh), ("en", DesktopLanguage::En)] {
-            std::fs::write(&paths.config, serde_json::json!({ "llm": base_llm_json("openai", "sk-test"), "desktop": { "language": name } }).to_string()).unwrap();
+        for (name, language) in [
+            ("system", DesktopLanguage::System),
+            ("zh", DesktopLanguage::Zh),
+            ("en", DesktopLanguage::En),
+        ] {
+            std::fs::write(
+                &paths.config,
+                serde_json::json!({ "llm": base_llm_json(), "desktop": { "language": name } })
+                    .to_string(),
+            )
+            .unwrap();
             assert_eq!(read_configured_language(&paths), Some(language));
             assert!(matches!(load_config(&paths).unwrap(), LoadConfigResult::Ok(cfg) if cfg.desktop.language == Some(language)));
             assert_eq!(serde_json::to_value(language).unwrap(), name);
         }
-        std::fs::write(&paths.config, serde_json::json!({ "llm": base_llm_json("openai", "sk-test"), "desktop": { "language": "fr" } }).to_string()).unwrap();
+        std::fs::write(
+            &paths.config,
+            serde_json::json!({ "llm": base_llm_json(), "desktop": { "language": "fr" } })
+                .to_string(),
+        )
+        .unwrap();
         assert_eq!(read_configured_language(&paths), None);
         assert!(matches!(load_config(&paths).unwrap_err(), ConfigError::InvalidJson { reason, .. } if reason.contains("language must be 'system', 'zh', or 'en', got 'fr'")));
     }

@@ -2,11 +2,11 @@
 mod interop;
 use super::*;
 use crate::llm::{
+    magpie::{fixture_model, Upstream},
     providers::{
         mock::{MockModel, MockStreamEvent as Mock},
         ConnectModel,
     },
-    types::ProviderId,
 };
 use miumiu_client::rpc::{Request, Response, RpcClient as Client};
 use plugin_config::RuntimePaths;
@@ -37,18 +37,20 @@ impl Server {
         let paths = RuntimePaths::resolve(dir.path().join("data").to_str().unwrap());
         paths.bootstrap_directories().unwrap();
         let mut config = json!({});
-        let route = json!({"provider":"openai","model":"fixture"});
-        config["llm"] = json!({"providers":{"openai":{"apiKey":"fixture"}},"routing":{"chat":route,"general":route}});
+        let route = json!({"model":"fixture"});
+        config["magpie"] = json!({"apiKey":"fixture"});
+        config["llm"] = json!({"routing":{"chat":route,"general":route}});
         configure(&mut config);
         fs::write(&paths.config, config.to_string()).unwrap();
-        fs::write(&paths.catalog,json!([{"provider":"openai","id":"fixture","name":"Offline",
-        "limit":{"context":128000,"output":4096},"capabilities":{"tools":true,"reasoning":true,"attachment":true,"modalities":{"input":["text","image"],"output":["text"]}}}]).to_string()).unwrap();
         let model = MockModel::from_stream_turns(turns);
-        let connect: ConnectModel = Arc::new(move |_, _| Ok(Arc::new(model.clone())));
+        let connect: ConnectModel = Arc::new(move |_| Ok(Arc::new(model.clone())));
         let app = Arc::new(
-            Composition::start_with_providers(&paths, [(ProviderId::OpenAi, connect)])
-                .await
-                .unwrap(),
+            Composition::start_with(
+                &paths,
+                Upstream::fixed(vec![fixture_model("fixture", "a")], connect),
+            )
+            .await
+            .unwrap(),
         );
         let (parent, peer) = tokio::io::duplex(4096);
         let root = paths.root.clone();
@@ -106,7 +108,10 @@ async fn store_failure_retires_the_connection_and_restart_reads_durable_state() 
     assert_eq!(error.to_string(), "kernel stopped");
     server.a.closed().await;
     assert!(server.a.bootstrap().await.is_err());
-    let restarted = Composition::start(&paths).await.unwrap();
+    let restarted =
+        Composition::start_with(&paths, Upstream::fixed(vec![], Arc::new(|_| panic!())))
+            .await
+            .unwrap();
     assert_eq!(restarted.projects().await.unwrap()[0].record, saved.record);
     restarted.shutdown().await.unwrap();
 }
@@ -134,10 +139,21 @@ async fn settings_reload_and_profile_changes_distinguish_disk_from_live_drivers(
     let a = &server.a;
     assert!(!a.setup_status().await.unwrap().needs_setup);
     let initial = a.settings().await.unwrap();
-    let provider = initial.providers.iter().find(|p| p.id == "openai").unwrap();
-    assert!(provider.authenticated);
-    assert_ne!(provider.api_key_masked.as_deref(), Some("fixture"));
-    assert_eq!(a.catalog(Some("openai")).await.unwrap().len(), 1);
+    assert_eq!(initial.magpie.api_key_masked.as_deref(), Some("••••"));
+    assert_eq!(a.refresh_models().await.unwrap().models.len(), 1);
+    let bad = wire::UpdateSettingsRequest {
+        chat_route: Some(wire::ModelRouteRequest {
+            model: "absent".into(),
+            reasoning_effort: None,
+        }),
+        appearance: Some("dark".into()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        a.update_settings(&bad).await,
+        Err(RpcError::InvalidInput(_))
+    ));
+    assert_eq!(a.settings().await.unwrap().appearance, initial.appearance);
     let update = wire::UpdateSettingsRequest {
         appearance: Some("dark".into()),
         language: Some(plugin_config::DesktopLanguage::Zh),
@@ -146,7 +162,6 @@ async fn settings_reload_and_profile_changes_distinguish_disk_from_live_drivers(
     assert!(!a.update_settings(&update).await.unwrap().restart_required);
     assert_eq!(server.b.settings().await.unwrap().appearance, "dark");
     let route = wire::ModelRouteRequest {
-        provider: "openai".into(),
         model: "fixture".into(),
         reasoning_effort: None,
     };

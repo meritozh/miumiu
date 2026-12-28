@@ -77,8 +77,8 @@ fn check_wire(requests: &[ModelRequest], field: &str, render: impl Fn(&ModelRequ
 }
 
 pub(crate) fn check_encoders(requests: &[ModelRequest]) {
-    let openai = OpenAiResponsesModel::openai(None, "test".into(), "mock".into(), None).unwrap();
-    let claude = AnthropicModel::new(None, "test".into(), "mock".into(), None).unwrap();
+    let openai = OpenAiResponsesModel::new("http://localhost".into(), None, "mock".into()).unwrap();
+    let claude = AnthropicModel::new("http://localhost".into(), None, "mock".into()).unwrap();
     check_wire(requests, "input", |r| {
         let body = openai.build_body(r, true).unwrap();
         assert_eq!(body["prompt_cache_key"].as_str().unwrap().len(), 32);

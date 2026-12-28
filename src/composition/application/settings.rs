@@ -1,13 +1,12 @@
 //! File-backed settings have no store commit cursor. Serialize publication
 //! with the write and reload, and give live inboxes a local invalidation.
 use super::Composition;
-use crate::llm::{
-    catalog::load_catalog,
-    types::{ProviderId, TaskType},
-};
+use crate::llm::{magpie::GatewayReport, router::LlmRouter};
 use anyhow::Result;
 use plugin_config::RuntimePaths;
+use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 impl Composition {
     pub fn paths(&self) -> &RuntimePaths {
@@ -30,20 +29,45 @@ impl Composition {
         Ok(value)
     }
 
-    pub fn has_provider(&self, provider: ProviderId) -> bool {
-        self.router.has_provider(provider)
+    pub fn reload_llm(&self, preserve_live_route: bool) -> Result<()> {
+        let config = super::host::config(&self.paths)?;
+        self.registry()
+            .reload(&config.llm, &config.magpie, preserve_live_route);
+        Ok(())
     }
 
-    pub fn reload_providers(&self, preserve_live_route: bool) -> Result<()> {
-        let mut config = super::host::config(&self.paths)?.llm.clone();
-        let catalog = load_catalog(&self.paths)?;
-        if let Some(route) = self
-            .registry()
-            .route_for(TaskType::Chat)
-            .filter(|_| preserve_live_route)
-        {
-            config.routing.insert(TaskType::Chat, route);
-        }
-        self.registry().reload(catalog, &config)
+    pub async fn refresh_models(&self) -> GatewayReport {
+        refresh_models(&self.router, &self.settings).await
+    }
+
+    pub async fn probe_magpie(&self, config: &plugin_config::MagpieConfig) -> GatewayReport {
+        self.router.probe(config).await
+    }
+}
+
+async fn refresh_models(router: &LlmRouter, revisions: &watch::Sender<u64>) -> GatewayReport {
+    let (report, changed) = router.refresh_models().await;
+    if changed {
+        revisions.send_modify(|n| *n = n.wrapping_add(1));
+    }
+    report
+}
+
+pub(super) async fn keep_models(
+    router: Arc<LlmRouter>,
+    revisions: Arc<watch::Sender<u64>>,
+    stop: CancellationToken,
+) {
+    let mut ticks = tokio::time::interval(Duration::from_secs(30));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => {},
+        _ = async {
+            loop {
+                ticks.tick().await;
+                refresh_models(&router,&revisions).await;
+            }
+        } => {}
     }
 }

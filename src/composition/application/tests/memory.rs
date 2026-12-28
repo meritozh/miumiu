@@ -177,14 +177,16 @@ async fn untrusted_pinned_chat_has_no_disclosure_but_trusted_upkeep_still_distil
     let distiller = MockModel::from_stream_turns([vec![Mock::text(
         r#"{"changes":[{"op":"add","class":"personal","text":"tea","sources":[1]}]}"#,
     )]]);
-    let connector =
-        |model: MockModel| -> ConnectModel { Arc::new(move |_, _| Ok(Arc::new(model.clone()))) };
-    let app = Composition::start_with_providers(
+    let (a, b) = (distiller.clone(), chat.clone());
+    let app = Composition::start_with(
         &paths,
-        [
-            (ProviderId::OpenAi, connector(distiller.clone())),
-            (ProviderId::Anthropic, connector(chat.clone())),
-        ],
+        fixed(Arc::new(move |route| {
+            Ok(Arc::new(if route.model.id == "fixture" {
+                a.clone()
+            } else {
+                b.clone()
+            }))
+        })),
     )
     .await
     .unwrap();
@@ -201,8 +203,7 @@ async fn untrusted_pinned_chat_has_no_disclosure_but_trusted_upkeep_still_distil
     let open = app
         .prepare_session(SessionOptions {
             agent: SessionAgent::Pinned {
-                provider: ProviderId::Anthropic,
-                model: "fixture",
+                model: "other/fixture",
             },
             ..Default::default()
         })
@@ -400,8 +401,7 @@ async fn cold_forks_cannot_redisclose_memory_entries_to_another_project_or_untru
     let mut untrusted = app
         .prepare_session(SessionOptions {
             agent: SessionAgent::Pinned {
-                provider: ProviderId::Anthropic,
-                model: "fixture",
+                model: "other/fixture",
             },
             ..Default::default()
         })

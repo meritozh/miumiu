@@ -1,20 +1,18 @@
-//! Native Anthropic Messages API client (`POST {base_url}/v1/messages`).
+//! Messages wire encoder and streaming client for Magpie.
 
 use std::collections::BTreeMap;
 
 use futures::StreamExt;
-use miumiu_core::llm::{ReasoningEffort, StopReason, TokenUsage};
+use miumiu_core::llm::{ReasoningEffort, SecretString, StopReason, TokenUsage};
 use miumiu_core::model::{
     AssistantContent, ModelClient, ModelError, ModelMessage, ModelRequest, ModelResponse,
     ModelStream, ModelStreamEvent, ModelToolCall, ReasoningProviderKind, ToolResultContent,
     UserContent,
 };
-use reqwest::header::{HeaderMap, HeaderValue};
 use serde_json::{json, Value};
 
 use super::sse::{build_http_client, check_http_status, resolve_image_base64, sse_events};
 
-const DEFAULT_BASE_URL: &str = "https://api.anthropic.com";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u64 = 8_192;
 
@@ -22,51 +20,33 @@ const DEFAULT_MAX_TOKENS: u64 = 8_192;
 pub struct AnthropicModel {
     client: reqwest::Client,
     endpoint: String,
-    api_key: String,
+    bearer: Option<SecretString>,
     model_id: String,
-    session_id: Option<String>,
 }
 
 impl AnthropicModel {
     pub fn new(
-        base_url: Option<&str>,
-        api_key: String,
+        endpoint: String,
+        bearer: Option<SecretString>,
         model_id: String,
-        session_id: Option<String>,
     ) -> Result<Self, ModelError> {
-        let client = build_http_client()?;
         Ok(Self {
-            client,
-            endpoint: normalize_endpoint(base_url),
-            api_key,
+            client: build_http_client()?,
+            endpoint,
+            bearer,
             model_id,
-            session_id: session_id
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty()),
         })
     }
 
-    fn headers(&self) -> Result<HeaderMap, ModelError> {
-        let mut headers = HeaderMap::new();
-        let api_key = HeaderValue::from_str(&self.api_key).map_err(|error| {
-            ModelError::InvalidRequest(format!("invalid Anthropic API key header: {error}"))
-        })?;
-        headers.insert("x-api-key", api_key);
-        headers.insert(
-            "anthropic-version",
-            HeaderValue::from_static(ANTHROPIC_VERSION),
-        );
-        headers.insert(
-            reqwest::header::CONTENT_TYPE,
-            HeaderValue::from_static("application/json"),
-        );
-        if let Some(session_id) = &self.session_id {
-            let value = HeaderValue::from_str(session_id).map_err(|error| {
-                ModelError::InvalidRequest(format!("invalid x-session-id value: {error}"))
-            })?;
-            headers.insert("x-session-id", value);
+    fn post(&self) -> reqwest::RequestBuilder {
+        let request = self
+            .client
+            .post(&self.endpoint)
+            .header("anthropic-version", ANTHROPIC_VERSION);
+        match &self.bearer {
+            Some(key) => request.bearer_auth(key.expose()),
+            None => request,
         }
-        Ok(headers)
     }
 
     pub(super) fn build_body(&self, request: &ModelRequest, stream: bool) -> Result<Value, ModelError> {
@@ -199,12 +179,9 @@ impl ModelClient for AnthropicModel {
     }
 
     async fn complete(&self, request: ModelRequest) -> Result<ModelResponse, ModelError> {
-        let headers = self.headers()?;
         let body = self.build_body(&request, false)?;
         let resp = self
-            .client
-            .post(&self.endpoint)
-            .headers(headers)
+            .post()
             .json(&body)
             .send()
             .await
@@ -218,12 +195,9 @@ impl ModelClient for AnthropicModel {
     }
 
     async fn stream(&self, request: ModelRequest) -> Result<ModelStream, ModelError> {
-        let headers = self.headers()?;
         let body = self.build_body(&request, true)?;
         let resp = self
-            .client
-            .post(&self.endpoint)
-            .headers(headers)
+            .post()
             .json(&body)
             .send()
             .await
@@ -312,21 +286,6 @@ fn push_or_merge(messages: &mut Vec<AnthropicMessage>, role: &'static str, block
             role,
             content: blocks,
         });
-    }
-}
-
-fn normalize_endpoint(base_url: Option<&str>) -> String {
-    let base = base_url
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(DEFAULT_BASE_URL)
-        .trim_end_matches('/');
-    if base.ends_with("/v1/messages") {
-        base.to_owned()
-    } else if base.ends_with("/v1") {
-        format!("{base}/messages")
-    } else {
-        format!("{base}/v1/messages")
     }
 }
 
@@ -920,34 +879,30 @@ impl AnthropicStreamState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use miumiu_core::model::ModelToolDefinition;
 
     #[test]
     fn xhigh_reserves_room_for_the_visible_answer() {
         assert_eq!(thinking_budget(ReasoningEffort::XHigh, 32_768), Some(24_576));
         assert_eq!(thinking_budget(ReasoningEffort::XHigh, 8_192), Some(7_168));
     }
-    use miumiu_core::model::ModelToolDefinition;
 
     #[test]
-    fn endpoint_normalization_and_body_construction_handle_cache_thinking_and_merges() {
-        assert_eq!(
-            normalize_endpoint(None),
-            "https://api.anthropic.com/v1/messages"
-        );
-        assert_eq!(
-            normalize_endpoint(Some("https://proxy.example/")),
-            "https://proxy.example/v1/messages"
-        );
-        assert_eq!(
-            normalize_endpoint(Some("https://proxy.example/v1/")),
-            "https://proxy.example/v1/messages"
-        );
-        assert_eq!(
-            normalize_endpoint(Some("https://proxy.example/v1/messages")),
-            "https://proxy.example/v1/messages"
-        );
+    fn anonymous_requests_omit_authorization() {
+        let model = AnthropicModel::new("http://localhost".into(), None, "test".into()).unwrap();
+        assert!(!model
+            .post()
+            .build()
+            .unwrap()
+            .headers()
+            .contains_key("authorization"));
+    }
 
-        let model = AnthropicModel::new(None, "k".into(), "claude-sonnet-4-5".into(), None).unwrap();
+    #[test]
+    fn body_construction_handles_cache_thinking_and_merges() {
+        let model =
+            AnthropicModel::new("http://localhost".into(), None, "claude-sonnet-4-5".into())
+                .unwrap();
         let req = ModelRequest {
             cache_scope: None,
             history_len: 3,
@@ -1028,9 +983,8 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         let endpoint = server
             .mock("POST", "/v1/messages")
-            .match_header("x-api-key", "sk-ant-test")
+            .match_header("authorization", "Bearer sk-ant-test")
             .match_header("anthropic-version", "2023-06-01")
-            .match_header("x-session-id", "sess-42")
             .with_status(200)
             .with_header("content-type", "application/json")
             .with_body(
@@ -1056,10 +1010,9 @@ mod tests {
             .await;
 
         let model = AnthropicModel::new(
-            Some(&server.url()),
-            "sk-ant-test".into(),
+            format!("{}/v1/messages", server.url()),
+            Some("sk-ant-test".into()),
             "claude-sonnet-4-5".into(),
-            Some("sess-42".into()),
         )
         .unwrap();
         let resp = model
@@ -1150,10 +1103,9 @@ mod tests {
             .await;
 
         let model = AnthropicModel::new(
-            Some(&server.url()),
-            "sk-ant-test".into(),
+            format!("{}/v1/messages", server.url()),
+            Some("sk-ant-test".into()),
             "claude-sonnet-4-5".into(),
-            None,
         )
         .unwrap();
         let mut stream = model
@@ -1240,10 +1192,9 @@ mod tests {
             .await;
 
         let model = AnthropicModel::new(
-            Some(&server.url()),
-            "sk-ant-test".into(),
+            format!("{}/v1/messages", server.url()),
+            Some("sk-ant-test".into()),
             "claude-sonnet-4-5".into(),
-            None,
         )
         .unwrap();
         let req = ModelRequest {

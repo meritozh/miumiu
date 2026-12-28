@@ -41,13 +41,11 @@ impl HeadlessExt for Headless {
     }
 }
 
-fn model_json(id: &str, provider: &str, name: &str, reasoning: bool, selectable: bool) -> Value {
+fn model_json(id: &str, owner: &str, name: &str, reasoning: bool) -> Value {
     json!({
-        "info": {
-            "id": id, "provider": provider, "name": name, "limit": { "context": 128000, "output": 16384 },
-            "capabilities": { "tools": true, "reasoning": reasoning, "attachment": true, "modalities": { "input": ["text", "image"], "output": ["text"] } }
-        },
-        "source": "catalog", "selectable": selectable,
+        "id":id,"name":name,"owner":owner,"wire":"responses",
+        "limit":{"context":128000,"output":16384,"input":null},
+        "reasoning":if reasoning {vec!["high","xhigh"]} else {vec![]},
     })
 }
 
@@ -87,19 +85,19 @@ impl Peer {
             "through":3,"lastTurn":1,"state":"running","queued":0,"lastActivityMs":7,
             "expiredAtMs":null,"recoveryBlocked":false
         });
-        let route = json!({"provider":"openai","model":"fixture","reasoningEffort":"high"});
+        let route = json!({"model":"fixture","reasoningEffort":"high"});
         bootstrap["sessions"] = json!([row]);
         bootstrap["chatRoute"] = route.clone();
         bootstrap["dataRoot"] = json!(root);
         bootstrap["features"] = json!(["workspace/read", "knowledge/memory"]);
         bootstrap["workspaceRoot"] = json!(root);
-        bootstrap["models"] = json!([
-            model_json("fixture", "openai", "Offline", true, true),
-            model_json("second", "openai", "Other model", false, true)
+        bootstrap["magpie"]["models"] = json!([
+            model_json("fixture", "openai", "Offline", true),
+            model_json("second", "openai", "Other model", false)
         ]);
         let settings = json!({
             "appearance":"system","language":"system","workspaceRoot":root,
-            "chatRoute":route,"providers":[],"dataRoot":root
+            "chatRoute":route,"magpie":{"baseUrl":null,"apiKeyMasked":null},"dataRoot":root
         });
         let memory = vec![json!({
             "id":RECEIPT,"class":"personal","tier":"owner_stated","scope":"Global","revision":7,
@@ -191,11 +189,10 @@ impl Peer {
                 needs_setup: self.setup,
                 language: Language::System,
                 appearance: "system".into(),
-                setup_providers: decode(
-                    &json!([{"id":"openai","label":"Offline",
-                    "defaultBaseUrl":"http://127.0.0.1","defaultModel":"fixture"}]),
-                ),
             }),
+            Request::ProbeMagpie(_) | Request::RefreshModels => {
+                Response::Gateway(decode(&self.bootstrap["magpie"]))
+            }
             Request::ApplySetup(body) => {
                 self.record("setup", json!(body));
                 self.setup = false;
@@ -224,7 +221,6 @@ impl Peer {
                 self.record(
                     "route",
                     json!(convert::route_request(ModelRoute {
-                        provider: primary.provider.clone(),
                         model: primary.model.clone(),
                         reasoning_effort: primary.reasoning_effort
                     })),
@@ -580,6 +576,8 @@ fn setup_create_project_change_model_and_filter_workspace_through_native_binding
         |p| p.setup = true,
         |app, peer| {
             app.wait_type("id:onboarding-apikey-input", "offline");
+            app.wait_press("id:onboarding-refresh");
+            app.wait_press("id:onboarding-model-fixture");
             app.wait_press("id:onboarding-submit-btn");
             app.wait_for("Write note.txt").unwrap();
             app.wait_press("id:new-project-btn");

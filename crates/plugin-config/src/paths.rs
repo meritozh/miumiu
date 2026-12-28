@@ -12,8 +12,6 @@ pub struct RuntimePaths {
     pub run_dir: String,
     pub daemon_log: String,
     pub skills_dir: String,
-    pub catalog_dir: String,
-    pub catalog: String,
     /// The tools' workspace when the config names none.
     pub default_workspace: String,
     /// State directories set aside by a reset, kept until the user deletes them.
@@ -32,7 +30,6 @@ impl RuntimePaths {
         let state_dir = root_path.join("state-v2");
         let data_dir = root_path.join("data");
         let run_dir = root_path.join("run");
-        let catalog_dir = root_path.join("catalog");
         let s = |p: &Path| p.to_string_lossy().into_owned();
 
         Self {
@@ -45,8 +42,6 @@ impl RuntimePaths {
             run_dir: s(&run_dir),
             daemon_log: s(&run_dir.join("daemon.log")),
             skills_dir: s(&root_path.join("skills")),
-            catalog_dir: s(&catalog_dir),
-            catalog: s(&catalog_dir.join("catalog.json")),
             default_workspace: s(&root_path.join("workspace")),
             retired_dir: s(&root_path.join("retired")),
         }
@@ -64,7 +59,6 @@ impl RuntimePaths {
             &self.agents_dir,
             &self.run_dir,
             &self.skills_dir,
-            &self.catalog_dir,
         ];
         for dir in &dirs_to_create {
             std::fs::create_dir_all(dir)?;
@@ -87,7 +81,6 @@ mod tests {
                 paths.agents_dir.as_str(), paths.run_dir.as_str(),
                 paths.daemon_log.as_str(),
                 paths.skills_dir.as_str(),
-                paths.catalog_dir.as_str(), paths.catalog.as_str(),
             ],
             [
                 "/tmp/miumiu", "/tmp/miumiu/config.json", "/tmp/miumiu/state-v2", "/tmp/miumiu/state-v2/mmdb-v9",
@@ -95,7 +88,6 @@ mod tests {
                 "/tmp/miumiu/agents", "/tmp/miumiu/run",
                 "/tmp/miumiu/run/daemon.log",
                 "/tmp/miumiu/skills",
-                "/tmp/miumiu/catalog", "/tmp/miumiu/catalog/catalog.json",
             ]
         );
         assert_eq!((paths.default_workspace.as_str(), paths.retired_dir.as_str()), ("/tmp/miumiu/workspace", "/tmp/miumiu/retired"));
@@ -124,6 +116,5 @@ mod tests {
         assert!(!tmp.path().join("data/memory").exists());
         assert!(std::path::Path::new(&paths.run_dir).exists());
         assert!(std::path::Path::new(&paths.skills_dir).exists());
-        assert!(std::path::Path::new(&paths.catalog_dir).exists());
     }
 }

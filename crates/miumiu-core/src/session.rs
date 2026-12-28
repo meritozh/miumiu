@@ -321,7 +321,7 @@ mod tests {
         let head = test_head();
         let model = Model {
             id: "mock".into(),
-            reasoning_effort: Some(ReasoningEffort::High),
+            reasoning_effort: Some(ReasoningEffort::XHigh),
         };
         let next = head
             .advance(model.clone(), 10, "system".into(), vec![], None)

@@ -2,19 +2,16 @@ use super::setup::ensure_obj;
 use super::{error::sanitize_error, RpcError};
 use crate::llm::{
     registry::Registry,
-    types::{ProviderId, TaskType},
+    types::{RouteConfig, TaskType},
 };
-use miumiu_client::{
-    ModelRouteRequest, ProviderSettingsPatch, ProviderSettingsView, SettingsSnapshot,
-    UpdateSettingsRequest,
-};
-use plugin_config::RuntimePaths;
+use miumiu_client::{MagpieOverride, MagpieSettingsView, SettingsSnapshot, UpdateSettingsRequest};
+use plugin_config::{GatewayUrl, MagpieConfig, RuntimePaths};
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
 fn mask_api_key(key: &str) -> String {
     let trimmed = key.trim();
-    if trimmed.len() >= 10 {
+    if trimmed.chars().count() >= 10 {
         let suffix: String = trimmed
             .chars()
             .rev()
@@ -53,50 +50,7 @@ pub(super) fn build_settings_snapshot(
         .and_then(|cfg| cfg.routing.get(&TaskType::Chat).cloned())
         .or_else(|| registry.route_for(TaskType::Chat));
 
-    let providers = ProviderId::ALL
-        .iter()
-        .map(|pid| {
-            let id_str = pid.as_route_name();
-            let meta = pid.meta();
-            let disk_provider = llm_cfg.as_ref().and_then(|cfg| cfg.providers.get(id_str));
-            let live = registry.provider(*pid);
-            let base_url = disk_provider
-                .and_then(|p| p.base_url.clone())
-                .or_else(|| live.as_ref().and_then(|l| l.base_url.clone()));
-            let config_key = disk_provider
-                .and_then(|p| p.api_key.as_ref().map(|s| s.expose().to_string()))
-                .filter(|s| !s.trim().is_empty());
-            let enabled = llm_cfg.as_ref().map_or_else(
-                || live.as_ref().is_some_and(|l| l.enabled),
-                |cfg| {
-                    cfg.enabled_providers
-                        .as_ref()
-                        .is_none_or(|a| a.contains(pid))
-                        && !cfg.disabled_providers.contains(pid)
-                },
-            );
-            let has_api_key =
-                config_key.is_some() || live.as_ref().is_some_and(|l| l.is_authenticated());
-            let key_source = if config_key.is_some() {
-                crate::llm::registry::KeySource::Config
-            } else {
-                live.map_or(crate::llm::registry::KeySource::None, |l| l.key_source)
-            };
-            ProviderSettingsView {
-                id: id_str.to_string(),
-                label: meta.label.to_string(),
-                default_base_url: meta.default_base_url.to_string(),
-                default_model: meta.default_model.to_string(),
-                base_url,
-                has_api_key,
-                api_key_masked: config_key.as_deref().map(mask_api_key),
-                enabled,
-                authenticated: has_api_key,
-                key_source,
-            }
-        })
-        .collect();
-
+    let configured = registry.configured();
     SettingsSnapshot {
         appearance,
         language,
@@ -105,85 +59,71 @@ pub(super) fn build_settings_snapshot(
         }),
         workspace_root,
         chat_route,
-        providers,
+        magpie: MagpieSettingsView {
+            base_url: configured.base_url.map(|u| u.to_string()),
+            api_key_masked: configured
+                .api_key
+                .as_ref()
+                .filter(|k| !k.is_empty())
+                .map(|k| mask_api_key(k.expose())),
+        },
         data_root: paths.root.clone(),
     }
 }
 
-fn first_authenticated_patched_provider(
-    llm: &Map<String, Value>,
-    normalized_providers: &[(ProviderId, ProviderSettingsPatch)],
-) -> Option<ProviderId> {
-    let cfg =
-        serde_json::from_value::<crate::llm::types::LlmConfig>(Value::Object(llm.clone())).ok();
-    for (pid, _) in normalized_providers {
-        let key = pid.as_route_name();
-        if cfg.as_ref().is_some_and(|c| {
-            c.disabled_providers.contains(pid)
-                || c.enabled_providers
-                    .as_ref()
-                    .is_some_and(|a| !a.contains(pid))
-        }) {
-            continue;
-        }
-        let provider_entry = llm
-            .get("providers")
-            .and_then(Value::as_object)
-            .and_then(|map| map.get(key));
-        let has_config_key = provider_entry
-            .and_then(|v| v.get("apiKey").and_then(Value::as_str))
-            .is_some_and(|s| !s.trim().is_empty());
-        let has_env_key = pid
-            .api_key_env_var()
-            .is_some_and(|name| std::env::var(name).is_ok_and(|v| !v.is_empty()));
-        if has_config_key || has_env_key {
-            return Some(*pid);
-        }
+pub(super) fn override_config(
+    mut saved: MagpieConfig,
+    patch: &MagpieOverride,
+) -> anyhow::Result<MagpieConfig> {
+    if let Some(base) = &patch.base_url {
+        saved.base_url = match base.trim() {
+            "" => None,
+            raw => Some(GatewayUrl::parse(raw).map_err(anyhow::Error::msg)?),
+        };
     }
-    None
+    if patch.clear_api_key {
+        saved.api_key = None;
+    } else if let Some(key) = patch
+        .api_key
+        .as_ref()
+        .map(|k| k.expose().trim())
+        .filter(|s| !s.is_empty())
+    {
+        saved.api_key = Some(key.into());
+    }
+    Ok(saved)
 }
 
-pub(super) fn apply_chat_route_update(
-    llm: &mut Map<String, Value>,
-    route: &ModelRouteRequest,
+pub(super) fn apply_magpie(
+    root: &mut Map<String, Value>,
+    config: &MagpieConfig,
 ) -> anyhow::Result<()> {
-    let canonical_provider = ProviderId::from_route_name(&route.provider)
-        .map(|p| p.as_route_name().to_string())
-        .unwrap_or_else(|| route.provider.clone());
-    let model_id = route.model.trim().to_string();
-
-    let routing = ensure_obj(llm, "routing", "llm.routing")?;
-    {
-        let chat = ensure_obj(routing, "chat", "llm.routing.chat")?;
-        chat.insert("provider".into(), json!(canonical_provider));
-        chat.insert("model".into(), json!(model_id));
-        match route.reasoning_effort {
-            Some(effort) => {
-                chat.insert("reasoningEffort".into(), json!(effort));
-            }
-            None => {
-                chat.remove("reasoningEffort");
-            }
-        }
-    }
-    if !routing.contains_key("general") {
-        routing.insert(
-            "general".into(),
-            json!({ "provider": canonical_provider, "model": model_id }),
-        );
+    if config.is_empty() {
+        root.remove("magpie");
+    } else {
+        root.insert("magpie".into(), serde_json::to_value(config)?);
     }
     Ok(())
 }
 
-pub(super) fn resolve_provider(raw_id: &str) -> Result<ProviderId, RpcError> {
-    ProviderId::from_route_name(raw_id)
-        .ok_or_else(|| RpcError::InvalidInput(format!("unknown provider `{raw_id}`")))
+fn apply_chat_route_update(
+    llm: &mut Map<String, Value>,
+    route: &RouteConfig,
+) -> anyhow::Result<()> {
+    let routing = ensure_obj(llm, "routing", "llm.routing")?;
+    routing.insert("chat".into(), serde_json::to_value(route)?);
+    routing
+        .entry("general")
+        .or_insert_with(|| json!({"model":route.model}));
+    Ok(())
 }
 
 pub(super) fn persist_settings(
     paths: &RuntimePaths,
     workspace: &Path,
     request: &UpdateSettingsRequest,
+    magpie: Option<&MagpieConfig>,
+    route: Option<&RouteConfig>,
 ) -> Result<bool, RpcError> {
     if let Some(ref appearance) = request.appearance {
         if !matches!(appearance.as_str(), "system" | "light" | "dark") {
@@ -200,39 +140,18 @@ pub(super) fn persist_settings(
         Some(None) => Some(None),
         None => None,
     };
-    let mut normalized_providers = Vec::with_capacity(request.providers.len());
-    for (raw_id, patch) in &request.providers {
-        normalized_providers.push((resolve_provider(raw_id)?, patch.clone()));
-    }
-    normalized_providers.sort_by_key(|(pid, patch)| {
-        let supplied_key = patch
-            .api_key
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty());
-        (!supplied_key, pid.as_route_name())
-    });
-    if let Some(ref route) = request.chat_route {
-        resolve_provider(&route.provider)?;
-        if route.model.trim().is_empty() {
-            return Err(RpcError::InvalidInput(
-                "chatRoute.model must not be empty".into(),
-            ));
-        }
-    }
-
     let mut workspace_changed = false;
-    super::setup::update_config_json(paths, true, |root, _| {
+    super::setup::update_config_json(paths, |root| {
         apply_desktop(root, request)?;
         if let Some(target) = &validated_workspace {
             workspace_changed = set_workspace(root, workspace, target.as_deref());
         }
-        if !normalized_providers.is_empty() || request.chat_route.is_some() {
+        if let Some(config) = magpie {
+            apply_magpie(root, config)?;
+        }
+        if let Some(route) = route {
             let llm = ensure_obj(root, "llm", "llm configuration")?;
-            apply_providers(llm, &normalized_providers)?;
-            match &request.chat_route {
-                Some(route) => apply_chat_route_update(llm, route)?,
-                None => seed_routes(llm, &normalized_providers)?,
-            }
+            apply_chat_route_update(llm, route)?;
         }
         Ok(())
     })
@@ -277,133 +196,35 @@ fn set_workspace(root: &mut Map<String, Value>, live: &Path, target: Option<&Pat
         .is_some_and(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
 }
 
-fn apply_providers(
-    llm: &mut Map<String, Value>,
-    patches: &[(ProviderId, ProviderSettingsPatch)],
-) -> anyhow::Result<()> {
-    if patches.is_empty() {
-        return Ok(());
-    }
-    let providers = ensure_obj(llm, "providers", "llm.providers")?;
-    for (pid, patch) in patches {
-        let entry = ensure_obj(providers, pid.as_route_name(), "provider entry")?;
-        apply_connection(entry, patch);
-    }
-    for (pid, patch) in patches {
-        if let Some(enabled) = patch.enabled {
-            set_enabled(llm, pid.as_route_name(), enabled);
-        }
-    }
-    Ok(())
-}
-
-fn apply_connection(entry: &mut Map<String, Value>, patch: &ProviderSettingsPatch) {
-    if patch.clear_api_key {
-        entry.remove("apiKey");
-    } else if let Some(key) = patch
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        entry.insert("apiKey".into(), json!(key));
-    }
-    let Some(base_url) = &patch.base_url else {
-        return;
-    };
-    match base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(url) => entry.insert("baseUrl".into(), json!(url)),
-        None => entry.remove("baseUrl"),
-    };
-}
-
-fn set_enabled(llm: &mut Map<String, Value>, key: &str, enabled: bool) {
-    if let Some(Value::Array(disabled)) = llm.get_mut("disabled_providers") {
-        disabled.retain(|v| v.as_str() != Some(key));
-        if !enabled {
-            disabled.push(json!(key));
-        }
-    } else if !enabled {
-        llm.insert("disabled_providers".into(), json!([key]));
-    }
-    if let Some(Value::Array(allow)) = llm.get_mut("enabled_providers") {
-        allow.retain(|v| v.as_str() != Some(key));
-        if enabled {
-            allow.push(json!(key));
-        }
-    }
-}
-
-fn seed_routes(
-    llm: &mut Map<String, Value>,
-    patches: &[(ProviderId, ProviderSettingsPatch)],
-) -> anyhow::Result<()> {
-    if llm
-        .get("routing")
-        .and_then(Value::as_object)
-        .is_some_and(|r| !r.is_empty())
-    {
-        return Ok(());
-    }
-    let Some(pid) = first_authenticated_patched_provider(llm, patches) else {
-        return Ok(());
-    };
-    let routing = ensure_obj(llm, "routing", "llm.routing")?;
-    for task in ["chat", "general"] {
-        routing.insert(
-            task.into(),
-            json!({ "provider": pid.as_route_name(), "model": pid.meta().default_model }),
-        );
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn apply_chat_route_update_sets_chat_and_preserves_an_independent_general_route() {
-        let mut empty = json!({});
-        apply_chat_route_update(
-            empty.as_object_mut().unwrap(),
-            &ModelRouteRequest {
-                provider: "openai".into(),
-                model: "m1".into(),
-                reasoning_effort: None,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            empty["routing"],
-            json!({
-                "chat": { "provider": "openai", "model": "m1" },
-                "general": { "provider": "openai", "model": "m1" },
-            })
-        );
+    fn saving_chat_preserves_an_independent_general_route() {
+        let mut llm = json!({"routing":{"general":{"model":"independent"}}});
+        let route = RouteConfig {
+            model: "a/b".into(),
+            reasoning_effort: None,
+        };
+        apply_chat_route_update(llm.as_object_mut().unwrap(), &route).unwrap();
+        assert_eq!(llm["routing"]["chat"], json!({"model":"a/b"}));
+        assert_eq!(llm["routing"]["general"]["model"], "independent");
+    }
 
-        let mut llm = json!({
-            "routing": {
-                "chat": { "provider": "openai", "model": "old" },
-                "general": { "provider": "anthropic", "model": "claude" }
-            }
-        });
-        apply_chat_route_update(
-            llm.as_object_mut().unwrap(),
-            &ModelRouteRequest {
-                provider: "openai".into(),
-                model: "new-chat".into(),
-                reasoning_effort: None,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            llm["routing"]["chat"],
-            json!({ "provider": "openai", "model": "new-chat" })
-        );
-        assert_eq!(
-            llm["routing"]["general"],
-            json!({ "provider": "anthropic", "model": "claude" })
-        );
+    #[test]
+    fn testing_another_address_reuses_the_key_unless_explicitly_cleared() {
+        let saved = MagpieConfig {
+            api_key: Some("saved".into()),
+            base_url: None,
+        };
+        let mut patch = MagpieOverride {
+            base_url: Some("localhost:7".into()),
+            ..Default::default()
+        };
+        let config = override_config(saved.clone(), &patch).unwrap();
+        assert_eq!(config.api_key, saved.api_key);
+        patch.clear_api_key = true;
+        assert_eq!(override_config(saved, &patch).unwrap().api_key, None);
     }
 }

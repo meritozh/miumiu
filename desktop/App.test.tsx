@@ -10,9 +10,9 @@ interface StubOptions {
   needsSetup: boolean;
   grants?: Record<string, { configDigest: string }>;
   unconfigured?: boolean;
-  authenticatedWithoutRoute?: boolean;
-  bootstrapChatRoute?: { provider: string; model: string; reasoningEffort?: string | null } | null;
-  settingsChatRoute?: { provider: string; model: string; reasoningEffort?: string | null } | null;
+  onlineWithoutRoute?: boolean;
+  bootstrapChatRoute?: { model: string; reasoningEffort?: string | null } | null;
+  settingsChatRoute?: { model: string; reasoningEffort?: string | null } | null;
   /** The daemon refuses the message before admitting it. */
   sendRejected?: boolean;
   extraSessions?: ReturnType<typeof session>[];
@@ -28,23 +28,14 @@ interface StubOptions {
   pending?: string[];
 }
 
-const makeModel = (id: string, name: string, selectable: boolean) => ({
-  info: {
-    id,
-    provider: "openai",
-    name,
-    family: "gpt",
-    limit: { context: 128000, output: 16384 },
-    capabilities: {
-      tools: true,
-      reasoning: false,
-      attachment: true,
-      modalities: { input: ["text"], output: ["text"] },
-    },
-  },
-  source: "Model",
-  selectable,
-});
+const online = {
+  connection: "online", baseUrl: "http://127.0.0.1:1", source: "environment", detail: null,
+  models: ["gpt-4o", "gpt-4.1"].map((id, i) => ({
+    id, owner: "offline", name: i ? "GPT-4.1" : "GPT-4o", wire: "responses",
+    limit: { context: 128000, output: 16384, input: null },
+    reasoning: i ? ["high", "xhigh"] : [],
+  })),
+};
 
 const mode = { runtime: "approval-required", interaction: "default", fallback: false };
 const session = (id: string, title: string, lastActivityMs = 0) => ({
@@ -91,14 +82,13 @@ function createNativeStubs(opts: StubOptions) {
     memory("m3", "knowledge", "inferred", "Rust 2024 edition shipped in 1.85", 1),
   ];
   const authenticated = !opts.unconfigured;
-  const route = opts.unconfigured || opts.authenticatedWithoutRoute ? null : { provider: "openai", model: "gpt-4o" };
+  const route = opts.unconfigured || opts.onlineWithoutRoute ? null : { model: "gpt-4o" };
   const first = session("sess-1", "New Chat", 1);
   first.pending = opts.pending ?? [];
   const bootstrap = {
     ...fixture.bootstrap, features: Object.keys(opts.grants ?? { "knowledge/memory": {} }),
     sessions: [first, ...(opts.extraSessions ?? [])],
-    providers: [{ id: "openai", keySource: authenticated ? "Config" : "None", enabled: true, authenticated, modelCount: 2 }],
-    models: [makeModel("gpt-4o", "GPT-4o", authenticated), makeModel("gpt-4.1", "GPT-4.1", authenticated)],
+    magpie: authenticated ? online : { ...online, connection: "unreachable", models: [] },
     chatRoute: opts.bootstrapChatRoute !== undefined ? opts.bootstrapChatRoute : route,
   };
   const settingsUpdates: Record<string, unknown>[] = [];
@@ -108,20 +98,7 @@ function createNativeStubs(opts: StubOptions) {
     language: opts.language ?? "system",
     workspaceRoot: "/tmp/miumiu-ws",
     chatRoute: opts.settingsChatRoute !== undefined ? opts.settingsChatRoute : route,
-    providers: [
-      {
-        id: "openai",
-        label: "OpenAI",
-        defaultBaseUrl: "https://api.openai.com/v1",
-        defaultModel: "gpt-4o",
-        baseUrl: opts.unconfigured ? null : "https://api.openai.com/v1",
-        hasApiKey: authenticated,
-        apiKeyMasked: authenticated ? "sk-****" : null,
-        enabled: true,
-        authenticated,
-        keySource: authenticated ? "Config" : "None",
-      },
-    ],
+    magpie: { baseUrl: null, apiKeyMasked: authenticated ? "••••" : null },
     dataRoot: "/tmp/miumiu-test",
   };
 
@@ -156,18 +133,15 @@ function createNativeStubs(opts: StubOptions) {
         appearance?: string;
         language?: StubOptions["language"];
         workspaceRoot?: string;
-        chatRoute?: { provider: string; model: string; reasoningEffort?: string | null };
-        providers?: Record<string, { apiKey?: string }>;
+        chatRoute?: { model: string; reasoningEffort?: string | null };
+        magpie?: { apiKey?: string; clearApiKey?: boolean };
       };
       if (req.appearance) settings.appearance = req.appearance;
       if (req.language) settings.language = req.language;
-      if (req.providers?.openai?.apiKey) {
-        Object.assign(settings.providers[0], { hasApiKey: true, authenticated: true, apiKeyMasked: "••••key", keySource: "Config" });
-        Object.assign(bootstrap.providers[0], { authenticated: true, keySource: "Config" });
-        for (const m of bootstrap.models) m.selectable = true;
-        if (!bootstrap.chatRoute && !req.chatRoute) {
-          bootstrap.chatRoute = settings.chatRoute = { provider: "openai", model: "gpt-4o" };
-        }
+      if (req.magpie) {
+        if (req.magpie.apiKey) settings.magpie.apiKeyMasked = "••••";
+        if (req.magpie.clearApiKey) settings.magpie.apiKeyMasked = null;
+        bootstrap.magpie = online;
       }
       if (req.chatRoute) bootstrap.chatRoute = settings.chatRoute = req.chatRoute;
       return JSON.stringify({
@@ -204,7 +178,6 @@ function createNativeStubs(opts: StubOptions) {
             appearance: "system",
             language: settings.language,
             dataRoot: "/tmp/miumiu-test",
-            setupProviders: [{ id: "openai", label: "OpenAI", defaultBaseUrl: "https://api.openai.com/v1", defaultModel: "gpt-4o" }],
           }),
         "MiuMiuNative.applySetup": (payloadJson: string) => {
           submittedSetup = JSON.parse(payloadJson) as Record<string, unknown>;
@@ -224,6 +197,11 @@ function createNativeStubs(opts: StubOptions) {
         "MiuMiuNative.watchSession": (id: string) => {
           loadedSessions.push(id);
           return { ...fixture.snapshot, cursor: 0, data: { head: { ...fixture.snapshot.data.head, id }, entries: [], draft: null } };
+        },
+        "MiuMiuNative.probeMagpie": () => JSON.stringify(online),
+        "MiuMiuNative.refreshModels": () => {
+          bootstrap.magpie = online;
+          return JSON.stringify(online);
         },
         "MiuMiuNative.bootstrap": () => JSON.stringify(bootstrap),
         "MiuMiuNative.settings": () => JSON.stringify(settings),
@@ -346,13 +324,63 @@ test("onboarding submits setup and enters workspace", async () => {
   const { stubs, app } = await openApp({ needsSetup: true });
   await app.waitFor("Welcome to MiuMiu");
   await app.type("id:onboarding-apikey-input", "sk-test-key");
+  await app.press("id:onboarding-refresh");
+  await app.waitFor("id:onboarding-model-gpt-4o");
+  await app.press("id:onboarding-model-gpt-4o");
   await app.press("id:onboarding-submit-btn");
   await app.waitFor("id:new-chat-btn");
 
-  expect(stubs.getSubmittedSetup()?.provider).toBe("openai");
-  expect(stubs.getSubmittedSetup()?.apiKey).toBe("sk-test-key");
+  expect(stubs.getSubmittedSetup()?.model).toBe("gpt-4o");
+  expect(stubs.getSubmittedSetup()?.magpie).toEqual({ apiKey: "sk-test-key" });
   expect(app.texts()).toContain("New Chat");
   expect(app.texts()).toContain("Settings");
+});
+
+test("the picker refreshes Magpie and offers only advertised reasoning levels", async () => {
+  const { app } = await openApp({ needsSetup: false, bootstrapChatRoute: { model: "gpt-4.1" } });
+  await app.waitFor("id:model-picker-btn");
+  await app.press("id:model-picker-btn");
+  await app.press("id:model-refresh");
+  await app.waitFor("id:effort-xhigh");
+  expect(app.shows("id:effort-low")).toBe(false);
+  expect(app.shows("id:effort-max")).toBe(false);
+  await app.press("id:effort-xhigh");
+  await app.waitFor("Extra high");
+});
+
+test("refreshing unchanged gateway settings publishes models for the composer", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false, unconfigured: true });
+  await app.waitFor("id:settings-btn");
+  await app.press("id:settings-btn");
+  await app.press("id:settings-refresh");
+  await app.waitFor("id:settings-model-gpt-4o");
+  await app.press("id:settings-back-btn");
+  await app.press("id:model-picker-btn");
+  await app.waitFor("GPT-4o");
+  expect(stubs.getSettingsUpdates()).toEqual([]);
+});
+
+test("a saved key is not sent again when its masked suffix did not change", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false });
+  await app.waitFor("id:settings-btn");
+  await app.press("id:settings-btn");
+  await app.type("id:settings-apikey-input", "new-key");
+  await app.press("id:save-settings-btn");
+  await app.waitFor("Settings saved.");
+  await app.press("id:save-settings-btn");
+  expect(stubs.getSettingsUpdates()[0].magpie).toEqual({ apiKey: "new-key" });
+  expect(stubs.getSettingsUpdates()[1].magpie === undefined).toBe(true);
+});
+
+test("settings can clear a saved gateway key without disclosing it", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false });
+  await app.waitFor("id:settings-btn");
+  await app.press("id:settings-btn");
+  await app.waitFor("id:magpie-clear-key");
+  await app.press("id:magpie-clear-key");
+  await app.press("id:save-settings-btn");
+  await app.waitFor("Settings saved.");
+  expect(stubs.getSettingsUpdates()[0].magpie).toEqual({ clearApiKey: true });
 });
 
 test("ready workspace renders sidebar, toggles inspector, and opens settings", async () => {
@@ -385,8 +413,8 @@ test("a profile without a memory grant has no Memories entry", async () => {
 test("initializes model selector from live bootstrap chatRoute and preserves it across settings saves", async () => {
   const { app } = await openApp({
     needsSetup: false,
-    bootstrapChatRoute: { provider: "openai", model: "gpt-4.1", reasoningEffort: "high" },
-    settingsChatRoute: { provider: "openai", model: "gpt-4o" },
+    bootstrapChatRoute: { model: "gpt-4.1", reasoningEffort: "high" },
+    settingsChatRoute: { model: "gpt-4o" },
   });
   await app.waitFor("id:model-picker-btn");
   expect(app.texts()).toContain("GPT-4.1");
@@ -403,7 +431,7 @@ test("initializes model selector from live bootstrap chatRoute and preserves it 
   expect(app.texts()).not.toContain("GPT-4o");
 });
 
-test("onboarding skip enters workspace and lets user configure a provider in settings", async () => {
+test("onboarding skip enters workspace and lets user connect Magpie in settings", async () => {
   const { stubs, app } = await openApp({ needsSetup: true, unconfigured: true });
   await app.waitFor("Welcome to MiuMiu");
   await app.press("id:onboarding-skip-btn");
@@ -414,8 +442,11 @@ test("onboarding skip enters workspace and lets user configure a provider in set
   expect(app.texts()).toContain("Open Settings");
 
   await app.press("id:open-settings-cta");
-  await app.waitFor("id:provider-key-openai");
-  await app.type("id:provider-key-openai", "sk-later-key");
+  await app.waitFor("id:settings-apikey-input");
+  await app.type("id:settings-apikey-input", "sk-later-key");
+  await app.press("id:settings-refresh");
+  await app.waitFor("id:settings-model-gpt-4o");
+  await app.press("id:settings-model-gpt-4o");
   await app.press("id:save-settings-btn");
   await app.waitFor("Settings saved.");
 
@@ -425,8 +456,8 @@ test("onboarding skip enters workspace and lets user configure a provider in set
   expect(app.shows("id:open-settings-cta")).toBe(false);
 });
 
-test("blocks message submission without clearing composer when provider is authenticated but chatRoute is absent", async () => {
-  const { stubs, app } = await openApp({ needsSetup: true, authenticatedWithoutRoute: true });
+test("blocks message submission without clearing composer when Magpie is online but chatRoute is absent", async () => {
+  const { stubs, app } = await openApp({ needsSetup: true, onlineWithoutRoute: true });
   await app.waitFor("Welcome to MiuMiu");
   await app.press("id:onboarding-skip-btn");
   await app.waitFor("id:open-settings-cta");
@@ -649,7 +680,7 @@ test("the memories view says when distillation is not running", async () => {
   const unrouted = await openApp({ needsSetup: false, distillation: "unrouted" });
   await unrouted.app.press("id:memories-btn");
   await unrouted.app.waitFor("id:memories-distillation-notice");
-  expect(unrouted.app.texts().some((text) => text.startsWith("Distillation is not running"))).toBe(true);
+  expect(unrouted.app.texts().some((text) => text.includes("llm.memoryInference.trustedOwners"))).toBe(true);
 
   const disabled = await openApp({ needsSetup: false, distillation: "disabled", locale: "zh-CN" });
   await disabled.app.press("id:memories-btn");

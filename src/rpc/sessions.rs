@@ -44,10 +44,7 @@ pub(crate) async fn open(app: &Composition, request: wire::Open) -> Reply<Uuid> 
     };
     let agent = match &options.agent {
         wire::Agent::Builtin => SessionAgent::Builtin,
-        wire::Agent::Pinned { provider, model } => SessionAgent::Pinned {
-            provider: *provider,
-            model,
-        },
+        wire::Agent::Pinned { model } => SessionAgent::Pinned { model },
         wire::Agent::External { profile } => SessionAgent::External(profile),
     };
     let open = app

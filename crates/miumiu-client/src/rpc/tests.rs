@@ -1,9 +1,5 @@
 use super::*;
-use miumiu_core::{
-    llm::{Capabilities, Modalities, ProviderId},
-    model::{KeySource, ModelSource},
-    permission::RuntimeMode,
-};
+use miumiu_core::permission::RuntimeMode;
 use serde::de::DeserializeOwned;
 use std::io::ErrorKind;
 
@@ -28,7 +24,6 @@ fn profile() -> Profile {
 
 fn model_route() -> ModelRoute {
     ModelRoute {
-        provider: "openai".into(),
         model: "local".into(),
         reasoning_effort: None,
     }
@@ -63,13 +58,10 @@ fn all_client_frames_and_commands() {
     round_trip(ClientFrame::Unsubscribe { stream_id });
     let commands = [
         Shutdown,
-        ReloadProviders,
         ResetState { confirm: true },
         SetupStatus,
         ApplySetup(crate::SetupRequest {
-            provider: ProviderId::OpenAi,
-            api_key: String::new(),
-            base_url: String::new(),
+            magpie: Default::default(),
             model: "test".into(),
             add_cua_mcp: true,
             cua_path: Some("/bin/test".into()),
@@ -81,21 +73,15 @@ fn all_client_frames_and_commands() {
             keymap: Some(Some(RawJson(b"[]".to_vec()))),
             language: Some(Language::En),
             workspace_root: Some(None),
-            providers: [(
-                "openai".into(),
-                ProviderPatch {
-                    base_url: Some(None),
-                    ..Default::default()
-                },
-            )]
-            .into(),
+            magpie: Some(crate::MagpieOverride {
+                base_url: Some(String::new()),
+                ..Default::default()
+            }),
             ..Default::default()
         }),
         SetChatRoute(model_route()),
-        ListCatalog { provider: None },
-        RefreshCatalog,
-        DiffCatalog,
-        ResetCatalog,
+        ProbeMagpie(Default::default()),
+        RefreshModels,
         ListProfiles,
         SaveProfile(profile()),
         ListCandidates,
@@ -134,10 +120,7 @@ fn all_client_frames_and_commands() {
                 at: None,
             }),
             options: Some(Options {
-                agent: Agent::Pinned {
-                    provider: ProviderId::OpenAi,
-                    model: "m".into(),
-                },
+                agent: Agent::Pinned { model: "m".into() },
                 ..Default::default()
             }),
         }),
@@ -238,6 +221,12 @@ fn all_client_frames_and_commands() {
     }
 }
 
+fn gateway() -> crate::Gateway {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("../../fixtures/desktop.json")).unwrap();
+    serde_json::from_value(fixture["bootstrap"]["magpie"].clone()).unwrap()
+}
+
 fn settings() -> Settings {
     Settings {
         appearance: "system".into(),
@@ -245,18 +234,10 @@ fn settings() -> Settings {
         keymap: Some(RawJson(b"[]".to_vec())),
         workspace_root: "/".into(),
         chat_route: None,
-        providers: vec![ProviderSettings {
-            id: "openai".into(),
-            label: "provider".into(),
-            default_base_url: String::new(),
-            default_model: String::new(),
+        magpie: crate::MagpieSettingsView {
             base_url: None,
-            has_api_key: false,
             api_key_masked: None,
-            enabled: true,
-            authenticated: false,
-            key_source: KeySource::None,
-        }],
+        },
         data_root: "/root".into(),
     }
 }
@@ -332,7 +313,6 @@ fn all_response_payloads() {
             needs_setup: true,
             appearance: "system".into(),
             language: Language::System,
-            setup_providers: vec![],
         }),
         Response::Setup(crate::SetupResponse {
             saved: true,
@@ -346,16 +326,9 @@ fn all_response_payloads() {
             features: vec![],
             projects: vec![],
             sessions: vec![session()],
-            providers: vec![crate::ProviderSummary {
-                id: ProviderId::OpenAi,
-                key_source: KeySource::Config,
-                enabled: true,
-                authenticated: true,
-                model_count: 1,
-            }],
+            magpie: gateway(),
             mcp: vec![],
             skills: vec![],
-            models: vec![],
             chat_route: None,
         })),
         Response::Settings(settings()),
@@ -365,33 +338,7 @@ fn all_response_payloads() {
             settings: settings(),
         },
         Response::ChatRoute(model_route()),
-        Response::Catalog(vec![Model {
-            id: "m".into(),
-            provider: ProviderId::Anthropic,
-            name: "test".into(),
-            family: None,
-            context: 10,
-            output: 2,
-            input: None,
-            capabilities: Capabilities {
-                tools: true,
-                reasoning: false,
-                attachment: false,
-                modalities: Modalities {
-                    input: vec![],
-                    output: vec![],
-                },
-            },
-            cost: None,
-            source: ModelSource::Catalog,
-            selectable: true,
-        }]),
-        Response::CatalogDiff(crate::CatalogDiff {
-            added: vec![],
-            updated: vec![],
-            removed: vec![],
-            total: 0,
-        }),
+        Response::Gateway(gateway()),
         Response::Profiles(vec![profile()]),
         Response::Candidates(vec![Candidate {
             id: "a".into(),

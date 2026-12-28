@@ -23,7 +23,7 @@ pub(super) fn config(paths: &RuntimePaths) -> anyhow::Result<Arc<AppConfig>> {
     let config = match plugin_config::load_config(paths)? {
         plugin_config::LoadConfigResult::Ok(config) => Arc::new(*config),
         plugin_config::LoadConfigResult::StubWritten { path } => {
-            anyhow::bail!("config stub written at {path}; configure a provider and restart");
+            anyhow::bail!("config stub written at {path}; finish setup and restart");
         }
     };
     for warning in &config.read_warnings {

@@ -1,9 +1,10 @@
-import { cleanup, ErrorBoundary, linkedSignal, mount, Scroll, signal, Text, View } from "nsh";
+import { cleanup, ErrorBoundary, mount, Scroll, signal, Text, View } from "nsh";
 import { Application } from "nsh/desktop";
 import { dispatch, installCommands } from "./src/commands/registry";
 import { Palette } from "./src/commands/Palette";
 import * as adapters from "./src/panels/adapters";
-import { DockArea, Input } from "nsh/base";
+import { MagpieFields, magpieDraft } from "./src/components/MagpieFields";
+import { DockArea } from "nsh/base";
 import { t } from "nsh/i18n";
 import { PANELS, available, type PanelKind } from "./src/panels/registry";
 import type { PanelContext } from "./src/panels/context";
@@ -17,9 +18,6 @@ import {
   Button,
   CenteredErrorView,
   ErrorBanner,
-  Field,
-  INPUT_CLASS,
-  PillOption,
 } from "./src/components/ui";
 import {
   bootError,
@@ -36,7 +34,6 @@ import {
   service,
   shutdownCore,
   phase,
-  setupProviders,
   settingsOpen,
   layout,
   changeLayout,
@@ -45,23 +42,10 @@ import {
 } from "./src/store";
 
 function OnboardingScreen() {
-  const selectedId = linkedSignal(() => setupProviders()[0]?.id ?? "");
-  const currentProvider = () =>
-    setupProviders().find((p) => p.id === selectedId()) ?? setupProviders()[0];
-  const apiKey = signal("");
-  // The chosen provider's defaults; an edit holds until another provider is chosen.
-  const baseUrl = linkedSignal(() => currentProvider()?.defaultBaseUrl ?? "");
-  const model = linkedSignal(() => currentProvider()?.defaultModel ?? "");
-
+  const draft = magpieDraft(() => null);
+  const selected = () => draft.report()?.models.some((m) => m.id === draft.model());
   const handleSubmit = () => {
-    const prov = currentProvider();
-    if (!prov) return;
-    void completeOnboarding({
-      provider: prov.id,
-      apiKey: apiKey().trim(),
-      baseUrl: baseUrl().trim(),
-      model: model().trim() || prov.defaultModel,
-    });
+    if (selected()) void completeOnboarding({ magpie: draft.patch(), model: draft.model() });
   };
 
   return (
@@ -81,51 +65,7 @@ function OnboardingScreen() {
           {(err) => <ErrorBanner message={err()} onDismiss={dismissError} />}
         </If>
 
-        <Field label={t("onboarding.provider")}>
-          <View class="flex-row flex-wrap gap-1.5">
-            <Each of={setupProviders()} key={(p) => p.id}>
-              {(p) => (
-                <PillOption
-                  testID={`onboarding-provider-${p().id}`}
-                  label={p().label}
-                  active={currentProvider()?.id === p().id}
-                  onPress={() => selectedId.set(p().id)}
-                />
-              )}
-            </Each>
-          </View>
-        </Field>
-
-        <Field label={t("onboarding.apiKey")}>
-          <Input
-            testID="onboarding-apikey-input"
-            masked={true}
-            placeholder={t("onboarding.apiKeyPlaceholder")}
-            value={apiKey()}
-            onChange={(e) => apiKey.set(e.value)}
-            class={INPUT_CLASS}
-          />
-        </Field>
-
-        <Field label={t("onboarding.baseUrl")}>
-          <Input
-            testID="onboarding-baseurl-input"
-            placeholder={t("common.urlPlaceholder")}
-            value={baseUrl()}
-            onChange={(e) => baseUrl.set(e.value)}
-            class={INPUT_CLASS}
-          />
-        </Field>
-
-        <Field label={t("onboarding.defaultModel")}>
-          <Input
-            testID="onboarding-model-input"
-            value={model()}
-            onChange={(e) => model.set(e.value)}
-            onSubmit={handleSubmit}
-            class={INPUT_CLASS}
-          />
-        </Field>
+        <MagpieFields draft={draft} prefix="onboarding" />
 
         <View class="flex-row items-center gap-2.5 mt-2">
           <Button
@@ -141,6 +81,7 @@ function OnboardingScreen() {
             accessibilityLabel={t("onboarding.submitA11y")}
             class="flex-1 rounded-xl bg-primary py-2.5 items-center"
             textClass="text-[14px] font-semibold text-white"
+            disabled={!selected() || draft.pending()}
             onPress={handleSubmit}
           />
         </View>

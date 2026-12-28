@@ -91,7 +91,7 @@ impl MiuMiuNative {
         rpc::json(async { current_host().reset().await })
     }
 
-    /// Read ControlStatus, including onboarding choices.
+    /// Read ControlStatus without contacting the gateway.
     pub fn setup_status() -> Later<String> {
         rpc::command(|client| async move { client.setup_status().await })
     }
@@ -101,7 +101,7 @@ impl MiuMiuNative {
         rpc::configure(Some(request_json))
     }
 
-    /// Defer provider setup and return SetupResponse.
+    /// Defer Magpie setup and return SetupResponse.
     pub fn skip_onboarding() -> Later<String> {
         rpc::configure(None)
     }
@@ -111,7 +111,7 @@ impl MiuMiuNative {
         rpc::command(|client| async move { client.bootstrap().await })
     }
 
-    /// Read persisted settings and masked provider details as SettingsSnapshot.
+    /// Read persisted settings and masked Magpie details as SettingsSnapshot.
     pub fn settings() -> Later<String> {
         rpc::command(|client| async move { client.settings().await })
     }
@@ -130,24 +130,16 @@ impl MiuMiuNative {
         })
     }
 
-    /// List ModelSummary records, optionally filtered by provider.
-    pub fn catalog(provider: Option<String>) -> Later<String> {
-        rpc::command(move |client| async move { client.catalog(provider.as_deref()).await })
+    /// Discover models using an unsaved Magpie override.
+    pub fn probe_magpie(request_json: String) -> Later<String> {
+        rpc::request(request_json, |client, body| async move {
+            client.probe_magpie(&body).await
+        })
     }
 
-    /// Refresh the catalog and return CatalogDiff.
-    pub fn refresh_catalog() -> Later<String> {
-        rpc::command(|client| async move { client.refresh_catalog().await })
-    }
-
-    /// Compare the local and remote catalogs without applying the diff.
-    pub fn diff_catalog() -> Later<String> {
-        rpc::command(|client| async move { client.diff_catalog().await })
-    }
-
-    /// Reset the local model catalog.
-    pub fn reset_catalog() -> Later<String> {
-        rpc::command(|client| async move { client.reset_catalog().await })
+    /// Publish the current gateway status and available models.
+    pub fn refresh_models() -> Later<String> {
+        rpc::command(|client| async move { client.refresh_models().await })
     }
 
     /// Read projects with their current revisions.

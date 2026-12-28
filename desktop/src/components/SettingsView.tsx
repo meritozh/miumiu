@@ -1,6 +1,6 @@
 import { dispatch } from "../commands/registry";
 import { linkedSignal, Scroll, signal, Text, View } from "nsh";
-import { Input } from "nsh/base";
+import { MagpieFields, magpieDraft } from "./MagpieFields";
 import { t } from "nsh/i18n";
 import { bridge } from "../bridge";
 import {
@@ -20,12 +20,10 @@ import {
 import type {
   AppearanceMode,
   LanguageSetting,
-  ProviderSettingsPatch,
-  ProviderSettingsView,
   SettingsSnapshot,
   UpdateSettingsRequest,
 } from "../types";
-import { Button, Field, FolderField, INPUT_CLASS, PillOption } from "./ui";
+import { Button, FolderField, PillOption } from "./ui";
 
 const APPEARANCE_MODES: readonly AppearanceMode[] = ["system", "light", "dark"];
 
@@ -41,15 +39,7 @@ function draftOf<T>(fromSaved: (snap: SettingsSnapshot | null) => T) {
 
 export function SettingsView() {
   const wsDraft = draftOf((snap) => snap?.workspaceRoot ?? workspaceRoot());
-  const apiKeyDrafts = draftOf<Record<string, string>>(() => ({}));
-  const baseUrlDrafts = draftOf((snap) => {
-    const urls: Record<string, string> = {};
-    for (const p of snap?.providers ?? []) urls[p.id] = p.baseUrl ?? "";
-    return urls;
-  });
-  const defaultProviderDraft = draftOf((snap) => snap?.chatRoute?.provider ?? "");
-  const defaultModelDraft = draftOf((snap) => snap?.chatRoute?.model ?? "");
-  const routeDirty = draftOf(() => false);
+  const draft = magpieDraft(settingsSnapshot);
   const saving = signal(false);
   const saved = signal(false);
 
@@ -58,62 +48,37 @@ export function SettingsView() {
     if (picked) wsDraft.set(picked);
   };
 
-  const handleSelectDefaultProvider = (p: ProviderSettingsView) => {
-    const prev = (settingsSnapshot()?.providers ?? []).find((x) => x.id === defaultProviderDraft());
-    const curModel = defaultModelDraft().trim();
-    defaultProviderDraft.set(p.id);
-    if (!curModel || curModel === (prev?.defaultModel ?? "")) {
-      defaultModelDraft.set(p.defaultModel ?? "");
-    }
-    routeDirty.set(true);
-  };
-
   const handleSave = async () => {
     if (saving()) return;
     saving.set(true);
     saved.set(false);
     try {
-      const patchProviders: Record<string, ProviderSettingsPatch> = {};
-      const keys = apiKeyDrafts();
-      const urls = baseUrlDrafts();
       const snap = settingsSnapshot();
-      for (const p of snap?.providers ?? []) {
-        const nextKey = keys[p.id]?.trim();
-        const nextUrl = urls[p.id]?.trim() ?? "";
-        const patch: ProviderSettingsPatch = {};
-        if (nextKey) patch.apiKey = nextKey;
-        if (nextUrl !== (p.baseUrl ?? "")) patch.baseUrl = nextUrl || null;
-        if (patch.apiKey !== undefined || patch.baseUrl !== undefined) {
-          patchProviders[p.id] = patch;
-        }
-      }
-
       const nextWs = wsDraft().trim();
-      const chosenProvider = defaultProviderDraft().trim();
-      const chosenModel = defaultModelDraft().trim();
+      const chosenModel = draft.model();
       const savePayload: UpdateSettingsRequest = {
         appearance: appearance(),
         language: language(),
-        providers: patchProviders,
+        ...(draft.changed() ? { magpie: draft.patch() } : {}),
         ...(nextWs && nextWs !== (snap?.workspaceRoot ?? workspaceRoot())
           ? { workspaceRoot: nextWs }
           : {}),
-        ...(routeDirty() && chosenProvider && chosenModel
-          ? { chatRoute: { provider: chosenProvider, model: chosenModel } }
+        ...(chosenModel && chosenModel !== snap?.chatRoute?.model
+          ? { chatRoute: { model: chosenModel } }
           : {}),
       };
 
       const res = await saveSettingsPatch(savePayload);
       if (res) {
-        apiKeyDrafts.set({});
+        // Replacing a key can leave the masked suffix unchanged.
+        draft.apiKey.set("");
+        draft.clear.set(false);
         saved.set(true);
       }
     } finally {
       saving.set(false);
     }
   };
-
-  const smallInputCls = "rounded-lg border border-input bg-card px-2.5 py-1.5 text-[12px] text-foreground";
 
   return (
     <Scroll class="flex-1 bg-background" contentClass="px-8 py-6" scrollbar={true}>
@@ -197,6 +162,11 @@ export function SettingsView() {
             onChange={(v) => wsDraft.set(v)}
             onBrowse={() => void handleBrowseWorkspace()}
           />
+        </View>
+
+        <View class="rounded-2xl border border-border bg-card p-4 gap-3">
+          <Text class="text-[14px] font-semibold text-foreground">{t("magpie.title")}</Text>
+          <MagpieFields draft={draft} prefix="settings" />
           <If
             when={chatRoute()}
             else={<Text class="text-[12px] text-muted-foreground">{t("settings.route.none")}</Text>}
@@ -205,88 +175,13 @@ export function SettingsView() {
               <Text class="text-[12px] text-muted-foreground">
                 {route().reasoningEffort
                   ? t("settings.route.activeWithEffort", {
-                      provider: route().provider,
                       model: route().model,
                       effort: formatReasoningEffort(route().reasoningEffort),
                     })
-                  : t("settings.route.active", { provider: route().provider, model: route().model })}
+                  : t("settings.route.active", { model: route().model })}
               </Text>
             )}
           </If>
-          <Field label={t("settings.route.provider")}>
-            <View class="flex-row flex-wrap gap-1.5">
-              <Each of={settingsSnapshot()?.providers ?? []} key={(p) => p.id}>
-                {(p) => (
-                  <PillOption
-                    testID={`settings-route-provider-${p().id}`}
-                    label={p().label || p().id}
-                    accessibilityLabel={t("settings.route.providerA11y", { name: p().label || p().id })}
-                    active={defaultProviderDraft() === p().id}
-                    onPress={() => handleSelectDefaultProvider(p())}
-                  />
-                )}
-              </Each>
-            </View>
-          </Field>
-          <Field label={t("settings.route.model")}>
-            <Input
-              testID="settings-default-model-input"
-              placeholder={t("settings.route.modelPlaceholder")}
-              value={defaultModelDraft()}
-              onChange={(e) => {
-                defaultModelDraft.set(e.value);
-                routeDirty.set(true);
-              }}
-              class={INPUT_CLASS}
-            />
-          </Field>
-        </View>
-
-        <View class="rounded-2xl border border-border bg-card p-4 gap-3">
-          <Text class="text-[14px] font-semibold text-foreground">{t("settings.providers.title")}</Text>
-          <Each of={settingsSnapshot()?.providers ?? []} key={(p) => p.id}>
-            {(prov) => (
-              <View class="rounded-xl border border-border bg-background p-3 gap-2">
-                <View class="flex-row items-center justify-between">
-                  <Text class="text-[13px] font-semibold text-foreground">
-                    {prov().label || prov().id}
-                  </Text>
-                  <Text class="text-[11px] text-muted-foreground">
-                    {prov().authenticated
-                      ? prov().apiKeyMasked || t("settings.providers.authenticated")
-                      : t("settings.providers.notConfigured")}
-                  </Text>
-                </View>
-                <View class="gap-2">
-                  <View class="gap-1">
-                    <Text class="text-[11px] text-muted-foreground">{t("settings.providers.apiKey")}</Text>
-                    <Input
-                      testID={`provider-key-${prov().id}`}
-                      masked={true}
-                      placeholder={prov().apiKeyMasked || t("settings.providers.apiKeyPlaceholder")}
-                      value={apiKeyDrafts()[prov().id] ?? ""}
-                      onChange={(e) =>
-                        apiKeyDrafts.update((prev) => ({ ...prev, [prov().id]: e.value }))
-                      }
-                      class={smallInputCls}
-                    />
-                  </View>
-                  <View class="gap-1">
-                    <Text class="text-[11px] text-muted-foreground">{t("settings.providers.baseUrl")}</Text>
-                    <Input
-                      testID={`provider-url-${prov().id}`}
-                      placeholder={prov().defaultBaseUrl || t("common.urlPlaceholder")}
-                      value={baseUrlDrafts()[prov().id] ?? ""}
-                      onChange={(e) =>
-                        baseUrlDrafts.update((prev) => ({ ...prev, [prov().id]: e.value }))
-                      }
-                      class={smallInputCls}
-                    />
-                  </View>
-                </View>
-              </View>
-            )}
-          </Each>
         </View>
 
         <View class="flex-row items-center justify-end pb-4">

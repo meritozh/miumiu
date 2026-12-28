@@ -261,7 +261,6 @@ async fn settings_hint_refreshes_the_live_chat_route_without_overwriting_the_sav
     let mut inbox = b.inbox(None);
     let initial = next(&mut inbox).await;
     let route = wire::ModelRouteRequest {
-        provider: "openai".into(),
         model: "fixture".into(),
         reasoning_effort: Some(ReasoningEffort::High),
     };
@@ -614,5 +613,47 @@ async fn project_memories_require_scope_and_stay_out_of_review_when_owner_writte
         ..Default::default()
     };
     assert!(server.b.memories(&query).await.unwrap().memories.is_empty());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_gateway_update_publishes_a_fresh_inventory_and_normalized_default() {
+    let server = Server::start([]).await;
+    let client = &server.a;
+    let patch = wire::MagpieOverride {
+        base_url: Some("localhost:8/".into()),
+        api_key: Some("confidential-test-key".into()),
+        clear_api_key: false,
+    };
+    let preview = client.probe_magpie(&patch).await.unwrap();
+    assert_eq!(preview.base_url.as_deref(), Some("http://localhost:8"));
+    assert_ne!(
+        client.bootstrap().await.unwrap().magpie.base_url,
+        preview.base_url
+    );
+    let update = wire::UpdateSettingsRequest {
+        magpie: Some(patch),
+        chat_route: Some(wire::ModelRouteRequest {
+            model: "fixture".into(),
+            reasoning_effort: Some(crate::llm::types::ReasoningEffort::Max),
+        }),
+        ..Default::default()
+    };
+    let saved = client.update_settings(&update).await.unwrap();
+    assert!(!saved.restart_required);
+    assert_eq!(
+        saved.settings.magpie.api_key_masked.as_deref(),
+        Some("••••-key")
+    );
+    let live = server.b.bootstrap().await.unwrap();
+    assert_eq!(live.magpie.base_url, preview.base_url);
+    assert_eq!(live.magpie.models, preview.models);
+    assert_eq!(
+        live.chat_route.unwrap().reasoning_effort,
+        Some(crate::llm::types::ReasoningEffort::High)
+    );
+    assert!(!serde_json::to_string(&saved)
+        .unwrap()
+        .contains("confidential"));
     server.shutdown().await;
 }

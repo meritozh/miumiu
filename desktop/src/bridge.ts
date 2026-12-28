@@ -5,7 +5,7 @@ import { excerpt, type Entry, type GateCommand, type InboxFrame, type Mode, type
 import type {
   AttachmentRef, DaemonBootstrap, LaunchState, MemoryClass, MemoryDetail, MemoryPage,
   MemoryView, ProjectRecord, RouteConfig, SessionImage, SessionPurgePreview, SettingsSnapshot,
-  SubmitSetupRequest, UpdateSettingsRequest, UpdateSettingsResponse,
+  Gateway, MagpieOverride, SubmitSetupRequest, UpdateSettingsRequest, UpdateSettingsResponse,
 } from "./types";
 
 export type CoreStatus = {
@@ -58,6 +58,8 @@ export const bridge = {
   getLaunchState: () => decode<LaunchState>(api.setupStatus()),
   submitSetup: (input: SubmitSetupRequest) => api.applySetup(JSON.stringify({ ...input, addCuaMcp: false })),
   skipSetup: () => api.skipOnboarding(),
+  probeMagpie: (patch: MagpieOverride) => decode<Gateway>(api.probeMagpie(JSON.stringify(patch))),
+  refreshModels: () => decode<Gateway>(api.refreshModels()),
 
   async connectBootstrap() {
     const [bootstrap, settings] = await Promise.all([

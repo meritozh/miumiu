@@ -14,7 +14,6 @@ common:
   dismissErrorA11y: "关闭错误提示"
   open: "打开 %{name}"
   save: "保存"
-  urlPlaceholder: "https://..."
 
 session:
   untitled: "新对话"
@@ -34,7 +33,6 @@ errors:
   imagePreview: "无法预览这张图片。"
   attachFiles: "无法添加附件。请检查文件是否可读，并确保图片总大小不超过 15.875 MiB。"
   noChatModel: "还没有选择聊天模型。请在下方选择模型，或在设置中设定默认模型。"
-  noProvider: "还没有配置模型供应商。请打开设置配置一个供应商。"
   memoryNotEnabled: "这个 daemon 没有启用记忆（knowledge/memory）。"
   memoryPageRepeated: "daemon 重复返回了同一页记忆"
   memoryChanged: "这条记忆刚刚被改过，已显示最新的内容，请再试一次。"
@@ -73,14 +71,27 @@ app:
     retry: "重试"
     retryA11y: "重新启动"
 
+magpie:
+  title: "Magpie 网关"
+  address: "网关地址"
+  automatic: "留空自动发现"
+  apiKey: "网关 API 密钥"
+  optional: "可选"
+  keep: "保留已保存的密钥"
+  clear: "清除已保存的密钥"
+  model: "默认模型"
+  refresh: "刷新"
+  detecting: "正在连接 Magpie…"
+  probe: "刷新以测试当前设置。"
+  online: "已连接 Magpie"
+  empty: "Magpie 已连接，暂无可用模型。"
+  unreachable: "请启动 Magpie 或检查网关地址，然后刷新。"
+  rejected: "Magpie 拒绝了密钥，请检查网关密钥。"
+  failed: "请检查 Magpie 地址和网关配置。"
+
 onboarding:
   title: "欢迎使用 MiuMiu"
-  intro: "现在配置模型供应商，或者跳过，稍后在设置中配置（%{dataRoot}）。"
-  provider: "供应商"
-  apiKey: "API 密钥"
-  apiKeyPlaceholder: "sk-..."
-  baseUrl: "Base URL（可选）"
-  defaultModel: "默认模型"
+  intro: "选择 Magpie 模型，或暂时跳过设置。数据保存在 %{dataRoot}。"
   skip: "暂时跳过"
   submit: "保存并继续"
   submitA11y: "保存并继续"
@@ -174,7 +185,6 @@ chat:
     sendBelow: "在下方发送一条消息开始。"
     createOrSelect: "新建或选择一个对话。"
     noModel: "还没有选择聊天模型。请在下方选择模型，或在设置中设定默认模型。"
-    noProvider: "还没有配置模型供应商。在设置中配置一个即可开始聊天。"
     openSettings: "打开设置"
   expired:
     title: "会话已过期"
@@ -211,7 +221,6 @@ composer:
   reasoningEffort: "推理强度"
   effortA11y: "推理强度 %{effort}"
   models: "模型"
-  noProviders: "还没有配置模型供应商。"
   configureInSettings: "在设置中配置"
 
 inspector:
@@ -231,7 +240,7 @@ inspector:
 
 settings:
   title: "设置"
-  subtitle: "外观、语言、默认工作区与供应商凭据"
+  subtitle: "外观、语言、工作区与 Magpie"
   saved: "设置已保存。"
   savedRestart: "设置已保存。重启服务后更改才会生效。"
   saving: "正在保存…"
@@ -247,24 +256,13 @@ settings:
     optionA11y: "语言 %{language}"
     system: "跟随系统"
   workspace:
-    title: "工作区与默认模型"
+    title: "工作区"
     folder: "默认工作区文件夹"
     browseA11y: "浏览默认工作区"
   route:
     none: "还没有配置默认模型。"
-    active: "当前路由：%{provider} / %{model}"
-    activeWithEffort: "当前路由：%{provider} / %{model}（%{effort}）"
-    provider: "默认供应商"
-    providerA11y: "默认供应商 %{name}"
-    model: "默认模型"
-    modelPlaceholder: "选择供应商或输入模型 ID…"
-  providers:
-    title: "供应商"
-    authenticated: "已认证"
-    notConfigured: "未配置"
-    apiKey: "API 密钥（留空则保留当前密钥）"
-    apiKeyPlaceholder: "输入 API 密钥…"
-    baseUrl: "Base URL"
+    active: "当前模型 · %{model}"
+    activeWithEffort: "当前模型 · %{model}（%{effort}）"
 
 project:
   new: "新建项目"
@@ -287,7 +285,7 @@ memories:
   subtitle: "请先复核建议的记忆，再决定是否确认。项目记忆仅适用于对应项目。"
   distillation:
     disabled: "记忆提炼已关闭（memory.distill.enabled 为 false），聊天不会再产生新记忆。"
-    unrouted: "记忆提炼没有运行：没有哪条模型路由被允许接收对话内容。把 memory 或 general 路由到聊天所用的 provider，或把该 provider 列入 llm.memoryInference.trustedProviders。"
+    unrouted: "记忆提炼需要可信模型。请让 memory 或 general 使用与聊天模型相同的上游，或将该上游加入 llm.memoryInference.trustedOwners。"
   forgotten: "已清除 %{count} 条待复核记忆。"
   loading: "正在读取记忆…"
   section: "%{label}（%{count}）"

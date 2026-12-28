@@ -1,4 +1,3 @@
-use miumiu_core::llm::ProviderId;
 use miumiu_core::permission::{EffectiveMode, InteractionMode, RuntimeMode};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -58,7 +57,6 @@ pub enum Agent {
     #[default]
     Builtin,
     Pinned {
-        provider: ProviderId,
         model: String,
     },
     External {

@@ -16,11 +16,11 @@ async fn composed(
     peer: Option<ScriptedConnector>,
 ) -> (Composition, Arc<ToolRegistry>) {
     let model = model.clone();
-    let connect: ConnectModel = Arc::new(move |_, _| Ok(Arc::new(model.clone())));
+    let connect: ConnectModel = Arc::new(move |_| Ok(Arc::new(model.clone())));
     let mut registry = None;
     let app = Composition::start_with_alignment(
         paths,
-        [(ProviderId::OpenAi, connect)],
+        fixed(connect),
         Arc::new(crate::memory::FactCard),
         |drivers, tools| {
             registry = Some(tools.clone());

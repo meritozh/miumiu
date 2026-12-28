@@ -36,7 +36,7 @@ fn deserialize_routing<'de, D: Deserializer<'de>>(
         .collect()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
     Low,
@@ -58,260 +58,71 @@ impl ReasoningEffort {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RouteConfig {
-    pub provider: String,
     pub model: String,
-    #[serde(
-        default,
-        rename = "reasoningEffort",
-        alias = "reasoning_effort",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LlmProviderConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key: Option<SecretString>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_url: Option<String>,
-    /// Optional opaque `x-session-id` request header sent by providers that
-    /// require it (e.g. the Custom Responses relay). `None`/empty means the
-    /// header is omitted; there is no production default test value. The
-    /// `MIUMIU_CUSTOM_SESSION_ID` environment variable is a fallback only.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    /// User overrides for catalog models, keyed by model id. Partial — each
-    /// non-`None` field deep-merges onto the matching catalog entry; if no
-    /// catalog entry matches, the partial must be complete enough to stand
-    /// alone (and registers as `ModelSource::UserAdded`).
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub models: HashMap<String, PartialModelInfo>,
-    /// If set, only these model ids are exposed from this provider.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub whitelist: Option<Vec<String>>,
-    /// Model ids to hide from this provider regardless of catalog content.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub blacklist: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LlmConfig {
-    #[serde(default)]
-    pub providers: HashMap<String, LlmProviderConfig>,
     #[serde(default, deserialize_with = "deserialize_routing")]
     pub routing: HashMap<TaskType, RouteConfig>,
-    /// If set, only these providers are exposed regardless of catalog content.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enabled_providers: Option<Vec<ProviderId>>,
-    /// Providers to hide regardless of catalog content.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub disabled_providers: Vec<ProviderId>,
-    /// Provider boundary for memory distillation over conversation content.
-    ///
-    /// The chat route's primary provider is trusted implicitly because it
-    /// already receives the conversation. Any other provider a background
-    /// route uses must be listed explicitly. The
-    /// `memoryInference` name predates the deletion of the Dream/Lawyer pipeline.
-    #[serde(
-        default,
-        rename = "memoryInference",
-        alias = "memory_inference",
-        skip_serializing_if = "MemoryInferenceConfig::is_default"
-    )]
+    #[serde(default, skip_serializing_if = "MemoryInferenceConfig::is_empty")]
     pub memory_inference: MemoryInferenceConfig,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct MemoryInferenceConfig {
-    /// Providers allowed to receive conversation content even when they differ
-    /// from the configured primary chat provider. Empty is the safe default.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub trusted_providers: Vec<ProviderId>,
+    /// Additional upstream owners allowed to receive conversation content.
+    pub trusted_owners: Vec<String>,
 }
 
 impl MemoryInferenceConfig {
-    fn is_default(&self) -> bool {
-        self.trusted_providers.is_empty()
+    fn is_empty(&self) -> bool {
+        self.trusted_owners.is_empty()
     }
-}
-
-// ── Provider id ──────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum ProviderId {
-    #[serde(rename = "anthropic")]
-    Anthropic,
-    #[serde(rename = "openai")]
-    OpenAi,
-}
-
-impl ProviderId {
-    pub const ALL: [ProviderId; 2] = [
-        ProviderId::Anthropic,
-        ProviderId::OpenAi,
-    ];
-
-    /// Canonical string used in `RouteConfig::provider` and on the wire.
-    pub fn as_route_name(self) -> &'static str {
-        match self {
-            Self::Anthropic => "anthropic",
-            Self::OpenAi => "openai",
-        }
-    }
-
-    pub fn from_route_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "anthropic" => Self::Anthropic,
-            "openai" => Self::OpenAi,
-            _ => return None,
-        })
-    }
-
-    /// Environment variable scanned for an API key when no config override is
-    /// present.
-    pub fn api_key_env_var(self) -> Option<&'static str> {
-        Some(match self {
-            Self::Anthropic => "ANTHROPIC_API_KEY",
-            Self::OpenAi => "OPENAI_API_KEY",
-        })
-    }
-
-    pub const fn meta(self) -> ProviderMeta {
-        match self {
-            Self::Anthropic => ProviderMeta { label: "Anthropic", default_base_url: "https://api.anthropic.com", default_model: "claude-sonnet-4-5" },
-            Self::OpenAi => ProviderMeta { label: "OpenAI", default_base_url: "https://api.openai.com/v1", default_model: "gpt-4o" },
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProviderMeta {
-    pub label: &'static str,
-    pub default_base_url: &'static str,
-    pub default_model: &'static str,
-}
-
-impl std::fmt::Display for ProviderId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_route_name())
-    }
-}
-
-// ── Catalog model metadata ───────────────────────────────────────────
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ModelInfo {
-    pub id: String,
-    pub provider: ProviderId,
-    pub name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub family: Option<String>,
-    pub limit: ModelLimit,
-    pub capabilities: Capabilities,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost: Option<Cost>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ModelLimit {
-    /// Maximum total context window (input + output) in tokens.
-    pub context: u32,
-    /// Maximum generated output tokens per request.
-    pub output: u32,
-    /// Maximum input tokens, if separate from `context`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input: Option<u32>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Capabilities {
-    pub tools: bool,
-    pub reasoning: bool,
-    pub attachment: bool,
-    pub modalities: Modalities,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Modalities {
-    pub input: Vec<Modality>,
-    pub output: Vec<Modality>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Modality {
-    Text,
-    Image,
-    Audio,
-    Video,
-    Pdf,
+#[serde(rename_all = "snake_case")]
+pub enum Wire {
+    Messages,
+    Responses,
 }
 
-/// Pricing in USD per million tokens.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Cost {
-    pub input: f64,
-    pub output: f64,
-    #[serde(default)]
-    pub cache_read: f64,
-    #[serde(default)]
-    pub cache_write: f64,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    pub name: String,
+    pub owner: String,
+    pub wire: Wire,
+    pub limit: ModelLimit,
+    pub reasoning: Vec<ReasoningEffort>,
 }
 
-// ── Partial overlays for user overrides ──────────────────────────────
-
-/// Mirror of `ModelInfo` with every field optional. Used in
-/// `LlmProviderConfig::models` so users only specify what they override.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PartialModelInfo {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub family: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limit: Option<PartialModelLimit>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capabilities: Option<PartialCapabilities>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost: Option<Cost>,
+impl ModelInfo {
+    pub fn effort_for(&self, requested: Option<ReasoningEffort>) -> Option<ReasoningEffort> {
+        let requested = requested?;
+        self.reasoning
+            .iter()
+            .copied()
+            .filter(|&e| e <= requested)
+            .max()
+            .or_else(|| self.reasoning.iter().copied().min())
+    }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PartialModelLimit {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelLimit {
+    pub context: u32,
+    /// Zero means that the gateway did not publish an output limit.
+    pub output: u32,
     pub input: Option<u32>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PartialCapabilities {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attachment: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub modalities: Option<PartialModalities>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PartialModalities {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub input: Option<Vec<Modality>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output: Option<Vec<Modality>>,
 }
 
 // ── Chat request / message types ─────────────────────────────────────

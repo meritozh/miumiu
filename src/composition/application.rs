@@ -12,13 +12,7 @@ use super::{
 use crate::{
     agents::acp,
     kernel::{ports::SystemClock, Drivers, Kernel, ModePolicy},
-    llm::{
-        catalog::load_catalog,
-        providers::{self, ConnectModel},
-        registry::Registry,
-        router::LlmRouter,
-        types::ProviderId,
-    },
+    llm::{magpie::Upstream, registry::Registry, router::LlmRouter},
     memory::MemoryUpkeep,
     prompt::SessionPrompts,
     tools::{registry::ToolRegistry, sandbox::Sandbox},
@@ -40,7 +34,7 @@ use tokio_util::{
 pub struct Composition {
     _guard: DropGuard,
     paths: RuntimePaths,
-    settings: tokio::sync::watch::Sender<u64>,
+    settings: Arc<tokio::sync::watch::Sender<u64>>,
     settings_writer: std::sync::Mutex<()>,
     stop: CancellationToken,
     tasks: TaskTracker,
@@ -55,18 +49,15 @@ pub struct Composition {
 }
 
 impl Composition {
-    pub async fn start(paths: &RuntimePaths) -> Result<Self> {
-        Self::start_with_providers(paths, ProviderId::ALL.map(providers::mount)).await
+    #[cfg(test)]
+    pub(crate) async fn start_with(paths: &RuntimePaths, upstream: Upstream) -> Result<Self> {
+        Self::start(paths, upstream).await
     }
 
-    /// No configuration option selects a mock provider.
-    pub(crate) async fn start_with_providers(
-        paths: &RuntimePaths,
-        providers: impl IntoIterator<Item = (ProviderId, ConnectModel)>,
-    ) -> Result<Self> {
+    pub async fn start(paths: &RuntimePaths, upstream: Upstream) -> Result<Self> {
         Self::start_with_alignment(
             paths,
-            providers,
+            upstream,
             Arc::new(crate::memory::FactCard),
             #[cfg(test)]
             |_, _| {},
@@ -75,15 +66,15 @@ impl Composition {
 
     async fn start_with_alignment(
         paths: &RuntimePaths,
-        providers: impl IntoIterator<Item = (ProviderId, ConnectModel)>,
+        upstream: Upstream,
         alignment: Arc<dyn miumiu_core::alignment::AlignmentProvider>,
         #[cfg(test)] configure: impl FnOnce(&mut Drivers, &Arc<ToolRegistry>),
     ) -> Result<Self> {
         paths.bootstrap_directories()?;
         let config = host::config(paths)?;
         let features = config.agents.default_snapshot()?;
-        let registry = Registry::build(load_catalog(paths)?, &config.llm)?;
-        let router = Arc::new(LlmRouter::new(Arc::new(registry), providers));
+        let registry = Registry::new(&config.llm, &config.magpie);
+        let router = Arc::new(LlmRouter::new(Arc::new(registry), upstream));
         let sandbox = host::sandbox(paths, &config).await?;
         let tools = Arc::new(ToolRegistry::new());
         let roots = host::skill_roots(paths, &config);
@@ -102,7 +93,7 @@ impl Composition {
         let app = Self {
             _guard: stop.clone().drop_guard(),
             paths: paths.clone(),
-            settings: tokio::sync::watch::channel(0).0,
+            settings: Arc::new(tokio::sync::watch::channel(0).0),
             settings_writer: std::sync::Mutex::new(()),
             stop,
             tasks: TaskTracker::new(),
@@ -120,6 +111,9 @@ impl Composition {
     }
 
     fn start_background(&self, tools: Arc<ToolRegistry>) {
+        let router = self.router.clone();
+        let revisions = self.settings.clone();
+        self.spawn(move |stop| settings::keep_models(router, revisions, stop));
         let mcp = self.mcp.clone();
         let registry = tools.clone();
         self.spawn(move |stop| async move {

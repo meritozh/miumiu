@@ -188,15 +188,11 @@ async fn a_second_provider_sees_only_eligible_facts_and_cannot_bypass_framing() 
         vec![Mock::text("done")],
     ]);
     let script = model.clone();
-    let connect: ConnectModel = Arc::new(move |_, _| Ok(Arc::new(script.clone())));
-    let app = Composition::start_with_alignment(
-        &paths,
-        [(ProviderId::OpenAi, connect)],
-        Arc::new(Alternative),
-        |_, _| {},
-    )
-    .await
-    .unwrap();
+    let connect: ConnectModel = Arc::new(move |_| Ok(Arc::new(script.clone())));
+    let app =
+        Composition::start_with_alignment(&paths, fixed(connect), Arc::new(Alternative), |_, _| {})
+            .await
+            .unwrap();
     let kernel = app.kernel();
     let open = app.prepare_session(Default::default()).await.unwrap();
     let instructions = open.system.clone();

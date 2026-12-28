@@ -103,7 +103,7 @@ async fn invalid_grants_block_startup_before_the_kernel_store_opens() {
             "other":{"id":"other", "revision":1, "features":[grant]}
         }});
         let paths = fixture(&dir, cfg);
-        let error = Composition::start(&paths)
+        let error = Composition::start_with(&paths, offline())
             .await
             .err()
             .expect("invalid profile");

@@ -1,7 +1,7 @@
 //! Prepare the host-controlled fields for both open and cold fork. A
 //! transport supplies the selected project and agent, never prompt bytes.
 use super::Composition;
-use crate::{kernel::OpenSession, llm::types::ProviderId};
+use crate::kernel::OpenSession;
 use anyhow::{ensure, Result};
 use miumiu_core::{
     agents::BUILTIN,
@@ -17,7 +17,6 @@ pub enum SessionAgent<'a> {
     #[default]
     Builtin,
     Pinned {
-        provider: ProviderId,
         model: &'a str,
     },
     External(&'a str),
@@ -44,7 +43,10 @@ impl Composition {
             SessionAgent::External(id) => Some(id),
             _ => None,
         };
-        let mode = self.kernel.modes().resolve(profile, &features, options.mode)?;
+        let mode = self
+            .kernel
+            .modes()
+            .resolve(profile, &features, options.mode)?;
         let project = options.project.map(|p| p.id.clone());
         let pinned = match options.agent {
             SessionAgent::External(profile) => {
@@ -67,7 +69,7 @@ impl Composition {
                 });
             }
             SessionAgent::Builtin => None,
-            SessionAgent::Pinned { provider, model } => Some((provider, model)),
+            SessionAgent::Pinned { model } => Some(model),
         };
         let (model, trusted) = self.router.session_binding(pinned)?;
         let disclose_memory = trusted && features.contains_feature_id(KNOWLEDGE_MEMORY);
@@ -97,7 +99,11 @@ impl Composition {
 
     pub fn candidates(&self) -> impl Iterator<Item = (&str, DriverModes)> {
         let policy = self.kernel.modes();
-        std::iter::once((BUILTIN, policy.builtin))
-            .chain(policy.external.iter().map(|(id, modes)| (id.as_str(), *modes)))
+        std::iter::once((BUILTIN, policy.builtin)).chain(
+            policy
+                .external
+                .iter()
+                .map(|(id, modes)| (id.as_str(), *modes)),
+        )
     }
 }

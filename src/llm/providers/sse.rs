@@ -164,6 +164,7 @@ pub(crate) fn sse_events(
 
 pub(crate) fn build_http_client() -> Result<reqwest::Client, ModelError> {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15))
         .build()
         .map_err(|error| ModelError::Transport(format!("failed to build HTTP client: {error}")))

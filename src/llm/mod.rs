@@ -1,4 +1,4 @@
-pub mod catalog;
+pub mod magpie;
 pub mod providers;
 pub mod registry;
 pub mod router;

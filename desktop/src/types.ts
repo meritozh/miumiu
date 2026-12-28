@@ -5,11 +5,18 @@ export type LanguageSetting = "system" | "zh" | "en";
 
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
 
-export interface SetupProviderOption {
-  id: string;
-  label: string;
-  defaultBaseUrl: string;
-  defaultModel: string;
+export interface MagpieOverride {
+  baseUrl?: string;
+  apiKey?: string;
+  clearApiKey?: boolean;
+}
+
+export interface Gateway {
+  baseUrl: string | null;
+  source: "configured" | "environment" | "gatewayFile" | "default" | null;
+  connection: "detecting" | "online" | "unreachable" | "rejected" | "failed";
+  detail: string | null;
+  models: ModelInfo[];
 }
 
 export interface LaunchState {
@@ -17,13 +24,10 @@ export interface LaunchState {
   appearance: AppearanceMode;
   language: LanguageSetting;
   dataRoot: string;
-  setupProviders: SetupProviderOption[];
 }
 
 export interface SubmitSetupRequest {
-  provider: string;
-  apiKey: string;
-  baseUrl: string;
+  magpie: MagpieOverride;
   model: string;
 }
 
@@ -37,36 +41,16 @@ export interface ProjectRecord {
   updatedAtTs: number;
 }
 
-export type KeySource = "None" | "Config" | { Env: string };
-
-export interface ProviderSummary {
+export interface ModelInfo {
   id: string;
-  keySource: KeySource;
-  enabled: boolean;
-  authenticated: boolean;
-  modelCount: number;
-}
-
-export interface ModelSummary {
-  info: {
-    id: string;
-    provider: string;
-    name: string;
-    family?: string | null;
-    limit: { context: number; output: number; input?: number | null };
-    capabilities: {
-      tools: boolean;
-      reasoning: boolean;
-      attachment: boolean;
-      modalities: { input: string[]; output: string[] };
-    };
-  };
-  source: unknown;
-  selectable: boolean;
+  name: string;
+  owner: string;
+  wire: "messages" | "responses";
+  limit: { context: number; output: number; input: number | null };
+  reasoning: ReasoningEffort[];
 }
 
 export interface RouteConfig {
-  provider: string;
   model: string;
   reasoningEffort?: ReasoningEffort | null;
 }
@@ -78,22 +62,8 @@ export interface DaemonBootstrap {
   workspaceRoot: string;
   projects: ProjectRecord[];
   sessions: import("./watch").Session[];
-  providers: ProviderSummary[];
-  models: ModelSummary[];
+  magpie: Gateway;
   chatRoute: RouteConfig | null;
-}
-
-export interface ProviderSettingsView {
-  id: string;
-  label?: string;
-  defaultBaseUrl?: string;
-  defaultModel?: string;
-  baseUrl?: string | null;
-  hasApiKey: boolean;
-  apiKeyMasked?: string | null;
-  enabled: boolean;
-  authenticated: boolean;
-  keySource: KeySource;
 }
 
 export interface SettingsSnapshot {
@@ -102,13 +72,8 @@ export interface SettingsSnapshot {
   language: LanguageSetting;
   workspaceRoot: string;
   chatRoute?: RouteConfig | null;
-  providers: ProviderSettingsView[];
+  magpie: { baseUrl: string | null; apiKeyMasked: string | null };
   dataRoot: string;
-}
-
-export interface ProviderSettingsPatch {
-  apiKey?: string;
-  baseUrl?: string | null;
 }
 
 export interface UpdateSettingsRequest {
@@ -116,12 +81,8 @@ export interface UpdateSettingsRequest {
   appearance?: AppearanceMode;
   language?: LanguageSetting;
   workspaceRoot?: string | null;
-  chatRoute?: {
-    provider: string;
-    model: string;
-    reasoningEffort?: ReasoningEffort | null;
-  };
-  providers?: Record<string, ProviderSettingsPatch>;
+  chatRoute?: RouteConfig;
+  magpie?: MagpieOverride;
 }
 
 export interface UpdateSettingsResponse {

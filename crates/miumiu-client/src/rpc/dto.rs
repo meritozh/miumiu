@@ -2,13 +2,11 @@
 //! their serialization is positional and independent of the JSON view.
 use miumiu_core::{
     extensions::SkillPackage,
-    llm::{Capabilities, Cost, ProviderId, ReasoningEffort},
+    llm::ReasoningEffort,
     mcp::McpConnectionStatus,
-    model::{KeySource, ModelSource},
     permission::{EffectiveMode, RuntimeMode},
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::BTreeMap;
 use uuid::Uuid;
 
 /// Open JSON, including tool arguments/schemas inside entry content.
@@ -41,7 +39,6 @@ pub struct SetupStatus {
     pub needs_setup: bool,
     pub appearance: String,
     pub language: Language,
-    pub setup_providers: Vec<crate::SetupProviderOption>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -53,47 +50,16 @@ pub struct Bootstrap {
     pub features: Vec<String>,
     pub projects: Vec<Project>,
     pub sessions: Vec<Session>,
-    pub providers: Vec<crate::ProviderSummary>,
+    pub magpie: crate::Gateway,
     pub mcp: Vec<McpConnectionStatus>,
     pub skills: Vec<SkillPackage>,
-    pub models: Vec<Model>,
     pub chat_route: Option<ModelRoute>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ModelRoute {
-    pub provider: String,
     pub model: String,
     pub reasoning_effort: Option<ReasoningEffort>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Model {
-    pub id: String,
-    pub provider: ProviderId,
-    pub name: String,
-    pub family: Option<String>,
-    pub context: u32,
-    pub output: u32,
-    pub input: Option<u32>,
-    pub capabilities: Capabilities,
-    pub cost: Option<Cost>,
-    pub source: ModelSource,
-    pub selectable: bool,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ProviderSettings {
-    pub id: String,
-    pub label: String,
-    pub default_base_url: String,
-    pub default_model: String,
-    pub base_url: Option<String>,
-    pub has_api_key: bool,
-    pub api_key_masked: Option<String>,
-    pub enabled: bool,
-    pub authenticated: bool,
-    pub key_source: KeySource,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -103,16 +69,8 @@ pub struct Settings {
     pub keymap: Option<RawJson>,
     pub workspace_root: String,
     pub chat_route: Option<ModelRoute>,
-    pub providers: Vec<ProviderSettings>,
+    pub magpie: crate::MagpieSettingsView,
     pub data_root: String,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-pub struct ProviderPatch {
-    pub api_key: Option<String>,
-    pub clear_api_key: bool,
-    pub base_url: Option<Option<String>>,
-    pub enabled: Option<bool>,
 }
 
 /// Outer None leaves a setting unchanged. Some(None) clears it.
@@ -123,7 +81,7 @@ pub struct SettingsPatch {
     pub keymap: Option<Option<RawJson>>,
     pub workspace_root: Option<Option<String>>,
     pub chat_route: Option<ModelRoute>,
-    pub providers: BTreeMap<String, ProviderPatch>,
+    pub magpie: Option<crate::MagpieOverride>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -211,7 +169,6 @@ pub enum Agent {
     #[default]
     Builtin,
     Pinned {
-        provider: ProviderId,
         model: String,
     },
     External {

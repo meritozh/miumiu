@@ -229,7 +229,7 @@ mod tests {
             ("LC_ALL", "C"),
             ("LCX", "not a locale"),
             ("AWS_SECRET_ACCESS_KEY", "aws-secret"),
-            ("OPENAI_API_KEY", "sk-secret"),
+            ("PRIVATE_API_KEY", "sk-secret"),
             ("GITHUB_TOKEN", "passed-on"),
         ]
         .map(|(name, value)| (OsString::from(name), OsString::from(value)));

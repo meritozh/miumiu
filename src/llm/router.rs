@@ -1,29 +1,28 @@
-//! Provider selection for frozen sessions and trusted maintenance calls.
-//! Only the kernel advances a turn. A failed request is never replayed here.
+//! The kernel advances a turn. A failed request is never replayed here.
 mod session;
-
 use super::{
-    providers::ConnectModel,
-    registry::{Registry, RoutedModel},
-    types::{AssistantMessage, ChatRequest, ProviderId, TaskType},
+    magpie::{GatewayReport, Upstream},
+    registry::Registry,
+    types::{AssistantMessage, ChatRequest},
 };
-use anyhow::Context;
-use miumiu_core::model::{ModelClient, ModelRequest};
-use std::{collections::HashMap, sync::Arc};
+use miumiu_core::model::ModelRequest;
+use std::sync::Arc;
 
 pub struct LlmRouter {
     registry: Arc<Registry>,
-    providers: HashMap<ProviderId, ConnectModel>,
+    upstream: Upstream,
+    // Keep a periodic tick from superseding an explicit refresh mid-flight.
+    refresh: tokio::sync::Mutex<()>,
 }
 
 impl LlmRouter {
-    pub fn new(
-        registry: Arc<Registry>,
-        providers: impl IntoIterator<Item = (ProviderId, ConnectModel)>,
-    ) -> Self {
+    pub fn new(registry: Arc<Registry>, upstream: Upstream) -> Self {
+        #[cfg(test)]
+        upstream.seed(&registry);
         Self {
             registry,
-            providers: providers.into_iter().collect(),
+            upstream,
+            refresh: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -31,54 +30,30 @@ impl LlmRouter {
         &self.registry
     }
 
-    pub fn has_provider(&self, provider: ProviderId) -> bool {
-        self.providers.contains_key(&provider)
+    pub async fn probe(&self, config: &plugin_config::MagpieConfig) -> GatewayReport {
+        self.upstream.probe(config).await
     }
 
-    fn connect(&self, route: &RoutedModel, task: TaskType) -> anyhow::Result<Arc<dyn ModelClient>> {
-        let connect = self
-            .providers
-            .get(&route.provider.id)
-            .context("model adapter unavailable")?;
-        connect(route, extract_api_key(route, task)?)
+    pub async fn refresh_models(&self) -> (GatewayReport, bool) {
+        let _refresh = self.refresh.lock().await;
+        let (epoch, config) = self.registry.begin_refresh();
+        let report = self.probe(&config).await;
+        let changed = self.registry.publish(epoch, report);
+        (self.registry.status(), changed)
     }
 
-    /// Resolve the destination and its trust together. Upkeep owns backoff
-    /// and will resolve fresh settings on its next tick.
     pub(crate) async fn trusted_completion(
         &self,
         request: ChatRequest,
     ) -> anyhow::Result<Option<AssistantMessage>> {
-        let task = request.task_type;
-        let (route, trusted) = self.registry.resolve_with_trust(task, None)?;
+        let (route, trusted) = self.registry.resolve(request.task_type)?;
         if !trusted {
             return Ok(None);
         }
-        let client = self.connect(&route, task)?;
-        let request = ModelRequest::from_chat_request(&request, &route)?;
+        let client = self.upstream.connect(&route)?;
+        let request = ModelRequest::from_chat_request(&request, &route.model, &route.route)?;
         Ok(Some(
             client.complete(request).await?.into_assistant_message(),
         ))
     }
-}
-
-fn extract_api_key(routed: &RoutedModel, task: TaskType) -> anyhow::Result<&str> {
-    Ok(routed
-        .provider
-        .api_key
-        .as_ref()
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "provider {} has no API key for task {task:?} — set providers.{}.apiKey \
-                 in config or export {}",
-                routed.provider.id,
-                routed.provider.id.as_route_name(),
-                routed
-                    .provider
-                    .id
-                    .api_key_env_var()
-                    .unwrap_or("the provider API key"),
-            )
-        })?
-        .expose())
 }

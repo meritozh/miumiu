@@ -83,7 +83,14 @@ pub fn run_helper(fd: OwnedFd) -> Result<i32> {
             }
             signal_stop.cancel();
         });
-        server::serve(stream, &paths, &lease, stop, Core::start(&paths)).await
+        server::serve(
+            stream,
+            &paths,
+            &lease,
+            stop,
+            Core::start(&paths, crate::llm::magpie::Upstream::magpie()),
+        )
+        .await
     })?;
     Ok(0)
 }

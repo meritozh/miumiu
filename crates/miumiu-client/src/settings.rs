@@ -1,26 +1,41 @@
-use miumiu_core::{
-    llm::{ModelInfo, ProviderId, ReasoningEffort, RouteConfig},
-    model::{KeySource, ModelSource},
-};
-use plugin_config::DesktopLanguage;
+use miumiu_core::llm::{ModelInfo, ReasoningEffort, RouteConfig, SecretString};
+use plugin_config::{DesktopLanguage, GatewaySource};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MagpieOverride {
+    /// Omitted keeps the saved URL. An empty string restores automatic discovery.
+    pub base_url: Option<String>,
+    pub api_key: Option<SecretString>,
+    #[serde(default)]
+    pub clear_api_key: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SetupProviderOption {
-    pub id: String,
-    pub label: String,
-    pub default_base_url: String,
-    pub default_model: String,
+pub enum Connection {
+    Detecting,
+    Online,
+    Unreachable,
+    Rejected,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Gateway {
+    pub base_url: Option<String>,
+    pub source: Option<GatewaySource>,
+    pub connection: Connection,
+    pub detail: Option<String>,
+    pub models: Vec<ModelInfo>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetupRequest {
-    pub provider: ProviderId,
-    pub api_key: String,
-    pub base_url: String,
+    pub magpie: MagpieOverride,
     pub model: String,
     pub add_cua_mcp: bool,
     pub cua_path: Option<std::path::PathBuf>,
@@ -36,22 +51,9 @@ pub struct SetupResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
-pub struct ProviderSettingsView {
-    pub id: String,
-    #[serde(default)]
-    pub label: String,
-    #[serde(default)]
-    pub default_base_url: String,
-    #[serde(default)]
-    pub default_model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+pub struct MagpieSettingsView {
     pub base_url: Option<String>,
-    pub has_api_key: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_masked: Option<String>,
-    pub enabled: bool,
-    pub authenticated: bool,
-    pub key_source: KeySource,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,25 +66,8 @@ pub struct SettingsSnapshot {
     pub workspace_root: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_route: Option<RouteConfig>,
-    pub providers: Vec<ProviderSettingsView>,
+    pub magpie: MagpieSettingsView,
     pub data_root: String,
-}
-
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ProviderSettingsPatch {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub clear_api_key: bool,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "deserialize_double_option"
-    )]
-    pub base_url: Option<Option<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -106,8 +91,8 @@ pub struct UpdateSettingsRequest {
     pub workspace_root: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_route: Option<ModelRouteRequest>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub providers: HashMap<String, ProviderSettingsPatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magpie: Option<MagpieOverride>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,26 +113,6 @@ pub struct ControlStatus {
     pub appearance: String,
     #[serde(default)]
     pub language: DesktopLanguage,
-    #[serde(default)]
-    pub setup_providers: Vec<SetupProviderOption>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ProviderSummary {
-    pub id: ProviderId,
-    pub key_source: KeySource,
-    pub enabled: bool,
-    pub authenticated: bool,
-    pub model_count: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ModelSummary {
-    pub info: ModelInfo,
-    pub source: ModelSource,
-    pub selectable: bool,
 }
 
 pub fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -201,9 +166,8 @@ pub struct WorkspaceFilesQuery {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModelRouteRequest {
-    pub provider: String,
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
