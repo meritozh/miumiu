@@ -426,3 +426,95 @@ async fn confirmation_pins_the_revision_and_exposes_only_scoped_owner_facts() {
 }
 
 mod upkeep;
+#[tokio::test]
+async fn purge_withdraws_shared_cards_from_live_and_reopened_heads_without_resetting_plan() {
+    use miumiu_core::permission::InteractionMode;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    let model = MockModel::from_stream_turns((0..4).map(|_| vec![Mock::text("ok")]));
+    let kernel = Kernel::start(
+        mmdb::Store::create(&path).unwrap(),
+        drivers(dir.path(), model.clone()),
+    )
+    .unwrap();
+    let source = kernel.open(chat(dir.path())).await.unwrap();
+    let through = results::submit(&kernel, source, "source of the fact", 1)
+        .await
+        .last()
+        .unwrap()
+        .seq;
+    let marker = "withdraw-this-card";
+    let proposal = kernel
+        .distill(Distillation {
+            session: source,
+            from: 0,
+            through,
+            changes: vec![DistilledChange::Add {
+                class: Personal,
+                text: marker.into(),
+                sources: vec![1],
+            }],
+        })
+        .await
+        .unwrap();
+    let fact = proposal.changed[0];
+    kernel.confirm(Uuid::now_v7(), fact, 1, None).await.unwrap();
+
+    let mut open = chat(dir.path());
+    open.disclose_memory = true;
+    let live = kernel.open(open).await.unwrap();
+    let fork = kernel.fork(live, 0).await.unwrap();
+    let mut plan = chat(dir.path()).mode;
+    plan.interaction = InteractionMode::Plan;
+    kernel.change_mode(live, ask_mode(plan)).await.unwrap();
+    results::submit(&kernel, live, "before", 1).await;
+    let before = kernel.head(live).await.unwrap().head;
+    let blob = before.owner_card.unwrap();
+    assert!(before.card_facts.contains(&fact));
+    assert!(model.requests()[1]
+        .system
+        .as_deref()
+        .unwrap()
+        .contains("[confirmed]"));
+    assert!(model.requests()[1]
+        .system
+        .as_deref()
+        .unwrap()
+        .contains(marker));
+    assert_eq!(
+        kernel
+            .reader
+            .read(move |db| Ok(db.blob_refcount(blob)?))
+            .await
+            .unwrap(),
+        2
+    );
+
+    let preview = kernel.purge(source, None).await.unwrap();
+    kernel.purge(source, Some(preview.digest)).await.unwrap();
+    for id in [live, fork] {
+        let head = kernel.head(id).await.unwrap().head;
+        assert_eq!(head.spec.epoch, before.spec.epoch);
+        assert_eq!(head.owner_card, None);
+    }
+    assert!(kernel
+        .reader
+        .read(move |db| Ok(db.blob(blob)?.is_none()))
+        .await
+        .unwrap());
+    results::submit(&kernel, live, "after", 2).await;
+    let kernel = kernel.reopen(path).await.unwrap();
+    assert_eq!(
+        kernel.head(live).await.unwrap().mode.interaction,
+        InteractionMode::Plan
+    );
+    results::submit(&kernel, fork, "after reopen", 1).await;
+    for request in &model.requests()[2..] {
+        assert_eq!(request.system.as_deref(), Some("Test instructions"));
+        assert!(request
+            .messages
+            .iter()
+            .all(|m| !m.text_estimate().contains(marker)));
+    }
+    kernel.shutdown().await.unwrap();
+}

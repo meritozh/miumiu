@@ -33,6 +33,7 @@ use uuid::Uuid;
 pub(super) struct Worker {
     pub turn: Turn,
     pub head: Arc<SessionHead>,
+    pub visibility: tokio::sync::watch::Receiver<mmdb::CommitCursor>,
     pub session: SessionSpec,
     pub mailbox: Mailbox,
     pub drivers: Drivers,
@@ -63,6 +64,7 @@ impl Worker {
 
     async fn run_steps(&self, usage: &mut Option<Usage>) -> Result<Outcome> {
         loop {
+            let visibility = *self.visibility.borrow();
             let plan = match self.mailbox.generate(self.turn, true).await? {
                 Generation::Reply(plan) => plan,
                 Generation::Summarize(job) => {
@@ -74,7 +76,14 @@ impl Worker {
                     plan
                 }
             };
-            let request = model_request(plan, &self.head.spec().model, &self.reader).await?;
+            let mut request = model_request(plan, &self.head.spec().model, &self.reader).await?;
+            // Media loading can yield after rendering. Recheck a racing purge
+            // before handing a prepared request to the provider.
+            if self.head.record().owner_card.is_some() && visibility != *self.visibility.borrow() {
+                let id = self.session.id;
+                let head = self.reader.read(move |db| db.head(id)?.ok_or(Error::NotFound)).await?;
+                request.system = Some(head.system());
+            }
             let response = tokio::select! {
                 biased;
                 _ = self.stop.cancelled() => return Err(Error::Stopped),

@@ -243,7 +243,7 @@ impl ReadView {
         tx: &mut Tx<'_>,
         sessions: &BTreeSet<SessionId>,
         cursor: CommitCursor,
-    ) -> Result<bool> {
+    ) -> Result<BTreeSet<Uuid>> {
         let spaces = &self.storage.spaces;
         let mut ids = BTreeSet::new();
         for &session in sessions {
@@ -253,7 +253,7 @@ impl ReadView {
             }
         }
         let mut events = Vec::with_capacity(ids.len());
-        for id in ids {
+        for &id in &ids {
             let fact: Fact = get(tx, &spaces.facts, id.as_bytes())?
                 .ok_or(StoreError::Corrupt("missing sourced fact"))?;
             self.storage.unindex(tx, &fact);
@@ -267,7 +267,7 @@ impl ReadView {
             }
         }
         spaces.append_events(tx, cursor, &events)?;
-        Ok(!events.is_empty())
+        Ok(ids)
     }
 }
 

@@ -590,6 +590,7 @@ impl Session {
             session: self.view.effective_spec(),
             turn: turn.id,
             head: self.head.clone(),
+            visibility: self.writer.visibility.clone(),
             mailbox: self.mailbox.clone(),
             drivers: self.drivers.clone(),
             reader: self.reader.clone(),
@@ -665,6 +666,12 @@ impl Session {
             event: Event::ReserveModel { metered: true },
         })
         .await?;
+        if self.head.record().owner_card.is_some() && self.writer.visibility.borrow_and_update().has_changed() {
+            let id = self.head.spec().id;
+            let head = self.reader.read(move |db| db.head(id)?.ok_or(Error::NotFound)).await?;
+            self.view.head = head.record().clone();
+            self.head = Arc::new(head);
+        }
         let plan = render(&self.head, &self.view.window);
         let remaining = self.view.active().ok_or(Rejection::NotRunning)?.budget;
         compaction::prepare(

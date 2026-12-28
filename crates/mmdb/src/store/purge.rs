@@ -69,10 +69,15 @@ impl Store {
                 return Err(StoreError::Invalid("unreleased resource claim"));
             }
         }
-        refs.apply(&mut tx, &spaces.blobs, &Default::default())?;
         let cursor = spaces.reserve_cursor(&mut tx)?;
         let memory_changed = match retirement {
-            Retirement::Purge => view.purge_memories(&mut tx, &ids, cursor)?,
+            Retirement::Purge => {
+                let facts = view.purge_memories(&mut tx, &ids, cursor)?;
+                if !facts.is_empty() {
+                    view.withdraw_cards(&mut tx, &ids, &facts, &mut refs)?;
+                }
+                !facts.is_empty()
+            }
             Retirement::Expire(_) => {
                 // Source availability changed even though facts remain.
                 let mut sourced = false;
@@ -86,6 +91,7 @@ impl Store {
                 sourced
             }
         };
+        refs.apply(&mut tx, &spaces.blobs, &Default::default())?;
         spaces.update_hints(&mut tx, |h| {
             h.sessions = cursor;
             if memory_changed {
@@ -101,6 +107,35 @@ impl Store {
 }
 
 impl ReadView {
+    /// A single card can combine several facts. Withdraw the entire blob
+    /// without changing prompt lineage, mode, log entries or turn versions.
+    fn withdraw_cards(
+        &self,
+        tx: &mut Tx<'_>,
+        retired: &BTreeSet<SessionId>,
+        facts: &BTreeSet<miumiu_core::alignment::FactId>,
+        refs: &mut References,
+    ) -> Result<()> {
+        let sessions = &self.storage.spaces.sessions;
+        for head in self.sessions() {
+            let head = head?;
+            let id = head.spec.id;
+            if retired.contains(&id) || head.owner_card.is_none() || head.card_facts.is_disjoint(facts) {
+                continue;
+            }
+            let mut row = self.row(id)?.ok_or(StoreError::Stale)?;
+            // Expiry already released all blob references.
+            if row.expired_at_ms.is_some() {
+                continue;
+            }
+            refs.session(&row, -1);
+            row.head.owner_card = None;
+            refs.session(&row, 1);
+            tx.insert(sessions, id.0.as_bytes(), serde_json::to_vec(&row)?);
+        }
+        Ok(())
+    }
+
     fn retire(
         &self,
         tx: &mut Tx<'_>,
