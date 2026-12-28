@@ -57,6 +57,33 @@ impl Kernel {
             .await
     }
 
+    /// One snapshot, with distilled and forgotten items excluded before
+    /// taking a bounded set of recent Owner statements. An arbitrary number
+    /// of newer inferences must not crowd the Owner out of this view.
+    pub async fn owner_statements(&self) -> Result<std::collections::BTreeMap<Uuid, String>> {
+        self.reader
+            .read(|db| {
+                let mut after = None;
+                let mut statements = std::collections::BTreeMap::new();
+                loop {
+                    let page = db.memories(Some(MemoryClass::Personal), after, 100)?;
+                    let remaining = 100 - statements.len();
+                    statements.extend(
+                        page.memories
+                            .into_iter()
+                            .filter(|item| item.origin == Origin::Owner)
+                            .take(remaining)
+                            .map(|item| (item.id, item.text)),
+                    );
+                    if statements.len() == 100 || page.next.is_none() {
+                        return Ok(statements);
+                    }
+                    after = page.next;
+                }
+            })
+            .await
+    }
+
     pub async fn memory(&self, id: Uuid) -> Result<Memory> {
         self.reader
             .read(move |db| db.memory(id)?.ok_or(Error::NotFound))
