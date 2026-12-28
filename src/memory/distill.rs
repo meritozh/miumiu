@@ -4,32 +4,52 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use mmdb::context::{
-    MemoryClass, MemoryOrigin, MemoryRecord, RecordPin, MAX_MEMORY_SOURCES, MAX_MEMORY_TEXT_BYTES,
-};
+use crate::kernel::memory::{MAX_MEMORY_SOURCES, MAX_MEMORY_TEXT_BYTES};
 use serde::{Deserialize, Serialize};
 
 use crate::llm::registry::Registry;
 use crate::llm::router::{LlmRouter, LlmRouterTrait};
 use crate::llm::types::{ChatMessage, ChatRequest, TaskType};
-use crate::runtime::context::{DistillRecord, DistillSource, DistilledChange};
 
 /// The most changes one round writes.
 pub(crate) const MAX_CHANGES: usize = 16;
 const MAX_REPLY_TOKENS: u32 = 4096;
 
+/// Who a record the distiller reads speaks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DistillSource {
+    /// The owner's own message.
+    User,
+    /// An answer the assistant gave: context, never a source.
+    Assistant,
+    /// The result of a tool registered as distillable.
+    Tool { name: String },
+}
+
+pub(crate) struct DistillRecord {
+    pub source: DistillSource,
+    pub text: String,
+}
+
+pub(crate) struct KnownMemory {
+    pub class: Class,
+    pub owner: bool,
+    pub text: String,
+}
+
 /// What the distiller is shown: the window's records, numbered from 1 in
 /// order, and the memories they may change, named `m1`, `m2`, … in order.
 pub(crate) struct DistillInput {
     pub records: Vec<DistillRecord>,
-    pub memories: Vec<MemoryRecord>,
+    pub memories: Vec<KnownMemory>,
 }
 
-impl DistillInput {
-    fn memory(&self, name: &str) -> Option<&MemoryRecord> {
-        let index: usize = name.strip_prefix('m')?.parse().ok()?;
-        self.memories.get(index.checked_sub(1)?)
-    }
+/// Zero-based positions in the exact input provided to the model. Only
+/// the host resolves these to durable identities and expected revisions.
+pub(crate) enum Change {
+    Add { class: Class, text: String, sources: Vec<usize> },
+    Update { memory: usize, text: String, sources: Vec<usize> },
+    Forget { memory: usize },
 }
 
 /// A change as the model proposed it, by record number and memory name.
@@ -46,15 +66,6 @@ pub(crate) enum ProposedChange {
 pub(crate) enum Class {
     Personal,
     Knowledge,
-}
-
-impl From<Class> for MemoryClass {
-    fn from(class: Class) -> Self {
-        match class {
-            Class::Personal => MemoryClass::Personal,
-            Class::Knowledge => MemoryClass::Knowledge,
-        }
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -130,15 +141,9 @@ pub(crate) fn render(input: &DistillInput) -> String {
         .enumerate()
         .map(|(index, memory)| ShownMemory {
             id: format!("m{}", index + 1),
-            class: match memory.body.class {
-                MemoryClass::Personal => Class::Personal,
-                MemoryClass::Knowledge => Class::Knowledge,
-            },
-            origin: match memory.body.origin {
-                MemoryOrigin::Distilled => "distilled",
-                MemoryOrigin::Owner => "owner",
-            },
-            text: &memory.body.text,
+            class: memory.class,
+            origin: if memory.owner { "owner" } else { "distilled" },
+            text: &memory.text,
         })
         .collect();
     let records: Vec<ShownRecord> = input
@@ -238,12 +243,12 @@ pub(crate) enum Dropped {
     AlreadyKnown,
 }
 
-/// The proposals that may be written, resolved to records and revisions,
+/// The proposals that may be written, resolved to input positions,
 /// and the reason each other one was dropped (with its position).
 pub(crate) fn validate(
     input: &DistillInput,
     proposed: Vec<ProposedChange>,
-) -> (Vec<DistilledChange>, Vec<(usize, Dropped)>) {
+) -> (Vec<Change>, Vec<(usize, Dropped)>) {
     let mut changes = Vec::new();
     let mut dropped = Vec::new();
     let mut targeted = Vec::new();
@@ -263,32 +268,30 @@ pub(crate) fn validate(
 fn resolve(
     input: &DistillInput,
     proposal: ProposedChange,
-    targeted: &mut Vec<mmdb::context::ContextRef>,
-) -> Result<DistilledChange, Dropped> {
+    targeted: &mut Vec<usize>,
+) -> Result<Change, Dropped> {
     match proposal {
         ProposedChange::Add { class, text, sources } => {
-            let class = MemoryClass::from(class);
             let text = memory_text(text)?;
-            if input.memories.iter().any(|m| m.body.class == class && m.body.text.trim() == text) {
+            if input.memories.iter().any(|m| m.class == class && m.text.trim() == text) {
                 return Err(Dropped::AlreadyKnown);
             }
             let sources = sources_of(input, class, &sources)?;
-            Ok(DistilledChange::Add { class, text, sources })
+            Ok(Change::Add { class, text, sources })
         }
         ProposedChange::Update { memory, text, sources } => {
             let target = distilled_target(input, &memory, targeted)?;
             let text = memory_text(text)?;
-            let sources = sources_of(input, target.body.class, &sources)?;
-            Ok(DistilledChange::Update {
-                memory: target.pin.record.clone(),
-                expected_revision: target.pin.revision,
+            let sources = sources_of(input, input.memories[target].class, &sources)?;
+            Ok(Change::Update {
+                memory: target,
                 text,
                 sources,
             })
         }
         ProposedChange::Forget { memory } => {
             let target = distilled_target(input, &memory, targeted)?;
-            Ok(DistilledChange::Forget { memory: target.pin.record.clone(), expected_revision: target.pin.revision })
+            Ok(Change::Forget { memory: target })
         }
     }
 }
@@ -303,38 +306,40 @@ fn memory_text(text: String) -> Result<String, Dropped> {
 
 /// A memory shown in the input that the distiller may change: one it
 /// distilled, not already changed by an earlier proposal.
-fn distilled_target<'a>(
-    input: &'a DistillInput,
+fn distilled_target(
+    input: &DistillInput,
     name: &str,
-    targeted: &mut Vec<mmdb::context::ContextRef>,
-) -> Result<&'a MemoryRecord, Dropped> {
-    let target = input.memory(name).ok_or(Dropped::UnknownMemory)?;
-    if target.body.origin != MemoryOrigin::Distilled {
+    targeted: &mut Vec<usize>,
+) -> Result<usize, Dropped> {
+    let index = name.strip_prefix('m')
+        .and_then(|n| n.parse::<usize>().ok())
+        .and_then(|n| n.checked_sub(1))
+        .ok_or(Dropped::UnknownMemory)?;
+    let target = input.memories.get(index).ok_or(Dropped::UnknownMemory)?;
+    if target.owner {
         return Err(Dropped::OwnerMemory);
     }
-    if targeted.contains(&target.pin.record) {
+    if targeted.contains(&index) {
         return Err(Dropped::SameMemoryTwice);
     }
-    targeted.push(target.pin.record.clone());
-    Ok(target)
+    targeted.push(index);
+    Ok(index)
 }
 
 /// The records a memory of `class` rests on: 1 to 8 distinct ones, never the
 /// assistant's, and for a personal memory only the owner's messages.
-fn sources_of(input: &DistillInput, class: MemoryClass, numbers: &[usize]) -> Result<Vec<RecordPin>, Dropped> {
-    let mut sources: Vec<RecordPin> = Vec::new();
+fn sources_of(input: &DistillInput, class: Class, numbers: &[usize]) -> Result<Vec<usize>, Dropped> {
+    let mut sources: Vec<usize> = Vec::new();
     for number in numbers {
-        let record = number
-            .checked_sub(1)
-            .and_then(|index| input.records.get(index))
-            .ok_or(Dropped::UnknownRecord)?;
+        let index = number.checked_sub(1).ok_or(Dropped::UnknownRecord)?;
+        let record = input.records.get(index).ok_or(Dropped::UnknownRecord)?;
         match (&record.source, class) {
             (DistillSource::Assistant, _) => return Err(Dropped::AssistantSource),
-            (DistillSource::Tool { .. }, MemoryClass::Personal) => return Err(Dropped::PersonalFromTool),
+            (DistillSource::Tool { .. }, Class::Personal) => return Err(Dropped::PersonalFromTool),
             _ => {}
         }
-        if !sources.contains(&record.pin) {
-            sources.push(record.pin.clone());
+        if !sources.contains(&index) {
+            sources.push(index);
         }
     }
     match sources.len() {
@@ -373,16 +378,7 @@ mod tests {
     }
 
     fn record(source: DistillSource, text: &str) -> DistillRecord {
-        let pin = RecordPin {
-            record: mmdb::context::ContextRef {
-                era: mmdb::EraId::new(),
-                owner: "local-user".into(),
-                kind: mmdb::context::RecordKind::History,
-                id: ulid::Ulid::generate(),
-            },
-            revision: 1,
-        };
-        DistillRecord { pin, source, text: text.into() }
+        DistillRecord { source, text: text.into() }
     }
 
     /// The model sees the prompt and the numbered records once, on the

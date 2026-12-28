@@ -18,8 +18,9 @@ use mmdb::StateMutation;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::memory::distill::{validate, DistillError, DistillInput, MemoryDistiller};
-use crate::runtime::config::MemoryConfig;
+use crate::memory::distill::{self, validate, Change, Class, KnownMemory, DistillError, DistillInput, MemoryDistiller};
+use plugin_config::MemoryConfig;
+use mmdb::context::{MemoryClass, MemoryOrigin};
 use crate::runtime::context::{
     operation_id, ContextCoordinator, DistillRecord, DistillSource, DistilledChange, DistilledWrite,
 };
@@ -335,6 +336,16 @@ impl MemoryUpkeep {
             .distill_memories(&query.join("\n"), PERSONAL_SHOWN_BYTES, KNOWLEDGE_SHOWN_BYTES)
             .await?;
         memories.extend(knowledge);
+        let (pins, records): (Vec<_>, _) = records.into_iter()
+            .map(|r| (r.pin, distill::DistillRecord { source: r.source, text: r.text }))
+            .unzip();
+        let (targets, memories): (Vec<_>, _) = memories.into_iter().map(|m| {
+            let class = match m.body.class {
+                MemoryClass::Personal => Class::Personal,
+                MemoryClass::Knowledge => Class::Knowledge,
+            };
+            (m.pin, KnownMemory { class, owner: m.body.origin == MemoryOrigin::Owner, text: m.body.text })
+        }).unzip();
         let input = DistillInput { records, memories };
         let proposed = match self.distiller.propose(&input).await {
             Ok(proposed) => proposed,
@@ -344,6 +355,27 @@ impl MemoryUpkeep {
         for (index, reason) in dropped {
             tracing::info!(session = %session, change = index, ?reason, "dropped a proposed memory change");
         }
+        let resolve = |indices: Vec<usize>| indices.into_iter().map(|i| pins[i].clone()).collect();
+        let changes = changes.into_iter().map(|change| match change {
+            Change::Add { class, text, sources } => DistilledChange::Add {
+                class: match class {
+                    Class::Personal => MemoryClass::Personal,
+                    Class::Knowledge => MemoryClass::Knowledge,
+                },
+                text,
+                sources: resolve(sources),
+            },
+            Change::Update { memory, text, sources } => DistilledChange::Update {
+                memory: targets[memory].record.clone(),
+                expected_revision: targets[memory].revision,
+                text,
+                sources: resolve(sources),
+            },
+            Change::Forget { memory } => DistilledChange::Forget {
+                memory: targets[memory].record.clone(),
+                expected_revision: targets[memory].revision,
+            },
+        }).collect();
         Ok(Ok(changes))
     }
 

@@ -24,16 +24,7 @@ pub(crate) struct DistillActivity {
     pub last_record_ms: Option<i64>,
 }
 
-/// Who a record the distiller reads speaks for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum DistillSource {
-    /// The owner's own message.
-    User,
-    /// An answer the assistant gave: context, never a source.
-    Assistant,
-    /// The result of a tool registered as distillable.
-    Tool { name: String },
-}
+pub(crate) use crate::memory::distill::DistillSource;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DistillRecord {

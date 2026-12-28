@@ -46,7 +46,7 @@ impl MemoryDistiller for Scripted {
         }
         self.shown.lock().unwrap().push(Shown {
             records: input.records.iter().map(|r| (r.source.clone(), r.text.clone())).collect(),
-            memories: input.memories.iter().map(|m| m.body.text.clone()).collect(),
+            memories: input.memories.iter().map(|m| m.text.clone()).collect(),
         });
         self.replies.lock().unwrap().pop_front().unwrap_or(Ok(Vec::new()))
     }
@@ -338,7 +338,7 @@ async fn only_distillable_tool_results_reach_the_distiller_and_invalid_changes_a
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sessions_distill_once_idle_or_after_enough_turns() {
     let f = Fixture::new().await;
-    let config = MemoryConfig { distill: crate::runtime::config::DistillConfig { enabled: true, idle_minutes: 10, turns: 3 }, ..Default::default() };
+    let config = MemoryConfig { distill: plugin_config::DistillConfig { enabled: true, idle_minutes: 10, turns: 3 }, ..Default::default() };
     f.turn("quiet", "I run every morning", None, "Nice").await;
     for i in 0..3 {
         f.turn("busy", &format!("message {i}"), None, "ok").await;
@@ -356,7 +356,7 @@ async fn sessions_distill_once_idle_or_after_enough_turns() {
     assert_eq!((upkeep.watermark("quiet").unwrap(), upkeep.watermark("short").unwrap()), (f.position("quiet"), f.position("short")));
     // Disabled, nothing distills.
     f.turn("later", "I play the cello", None, "Lovely").await;
-    let off = MemoryConfig { distill: crate::runtime::config::DistillConfig { enabled: false, ..Default::default() }, ..Default::default() };
+    let off = MemoryConfig { distill: plugin_config::DistillConfig { enabled: false, ..Default::default() }, ..Default::default() };
     let idle = Scripted::replying([]);
     f.upkeep(idle.clone(), off).run_once(now_ms() + 60 * MINUTE).await;
     assert!(idle.shown().is_empty());
@@ -455,7 +455,7 @@ async fn with_distillation_off_a_decayed_session_expires_and_is_shown_expired() 
     let client = &server.client;
     let before = client.session("old").await.unwrap();
     assert!(!before.conversations.is_empty() && before.expired_at_ts.is_none());
-    let off = MemoryConfig { distill: crate::runtime::config::DistillConfig { enabled: false, ..Default::default() }, ..Default::default() };
+    let off = MemoryConfig { distill: plugin_config::DistillConfig { enabled: false, ..Default::default() }, ..Default::default() };
     let distiller = Scripted::replying([]);
     let mut events = f.runtime.control_events().subscribe();
     f.upkeep(distiller.clone(), off).run_once(later).await;
