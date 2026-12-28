@@ -123,6 +123,9 @@ fn owner_edits_replay_check_revisions_and_page_the_latest_active_facts() {
         tail[1].events,
         [MemoryEvent::Invalidated {
             fact: first.id,
+            class: Personal,
+            tier: Tier::OwnerStated,
+            scope: Scope::Global,
             why: Why::OwnerForgot
         }]
     );
@@ -344,6 +347,9 @@ fn purging_any_source_withdraws_revised_and_owner_edited_facts_and_postings() {
         purge.events,
         [MemoryEvent::Invalidated {
             fact: id,
+            class: Knowledge,
+            tier: Tier::OwnerStated,
+            scope: Scope::Global,
             why: Why::SourcePurged
         }]
     );
@@ -535,6 +541,9 @@ fn clear_and_retraction_record_distinct_reasons_without_fencing() {
         clear.events,
         [MemoryEvent::Invalidated {
             fact: first.id,
+            class: Personal,
+            tier: Tier::Observed,
+            scope: Scope::Global,
             why: Why::Cleared
         }]
     );
@@ -556,6 +565,9 @@ fn clear_and_retraction_record_distinct_reasons_without_fencing() {
         batch.events[0],
         MemoryEvent::Invalidated {
             fact: second.id,
+            class: Personal,
+            tier: Tier::Observed,
+            scope: Scope::Global,
             why: Why::Retracted
         }
     );

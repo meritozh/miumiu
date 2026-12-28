@@ -34,6 +34,18 @@ pub struct Memory {
     pub revised_at_ms: u64,
 }
 
+impl Memory {
+    fn invalidation(&self, why: Why) -> MemoryEvent {
+        MemoryEvent::Invalidated {
+            fact: self.id,
+            tier: self.tier,
+            class: self.class,
+            scope: self.scope.clone(),
+            why,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Fact {
     item: Memory,
@@ -258,10 +270,7 @@ impl ReadView {
                 .ok_or(StoreError::Corrupt("missing sourced fact"))?;
             self.storage.unindex(tx, &fact);
             tx.remove(&spaces.facts, id.as_bytes());
-            events.push(MemoryEvent::Invalidated {
-                fact: id,
-                why: Why::SourcePurged,
-            });
+            events.push(fact.item.invalidation(Why::SourcePurged));
             for session in fact.lineage {
                 tx.remove(&spaces.meta, source_key(session, id));
             }
@@ -641,10 +650,7 @@ impl Writer<'_> {
             );
         }
         fact.item.forgotten = true;
-        self.events.push(MemoryEvent::Invalidated {
-            fact: fact.item.id,
-            why,
-        });
+        self.events.push(fact.item.invalidation(why));
         self.persist(tx, fact)
     }
 

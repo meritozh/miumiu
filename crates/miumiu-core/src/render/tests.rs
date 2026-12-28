@@ -179,8 +179,8 @@ fn compaction_replaces_only_the_prefix_and_history_includes_the_summary() {
                 text: "short".into(),
                 provider_item: item
             },
-            message(&input("keep")).unwrap(),
-            message(&input("steer")).unwrap(),
+            message(&input("keep"), head.spec()).unwrap(),
+            message(&input("steer"), head.spec()).unwrap(),
         ]
     );
     let next = head
@@ -188,7 +188,10 @@ fn compaction_replaces_only_the_prefix_and_history_includes_the_summary() {
         .unwrap();
     let cold = render(&next, &log);
     assert_ne!(cold.cache_scope, plan.cache_scope);
-    assert_eq!(cold.messages, [message(&input("steer")).unwrap()]);
+    assert_eq!(
+        cold.messages,
+        [message(&input("steer"), next.spec()).unwrap()]
+    );
 }
 
 #[test]
@@ -306,4 +309,31 @@ fn revoking_a_prefix_also_revokes_its_later_summary_and_opaque_item() {
         }]
     );
     assert_eq!(plan.history_len, 0);
+}
+
+#[test]
+fn memory_delta_projects_only_framed_lines_to_a_disclosed_head() {
+    use crate::alignment::CARD_HEADER;
+    let head = test_head();
+    let text = MemoryDelta::encode(913, vec!["first\nline".into()]);
+    assert_eq!(MemoryDelta::decode(&text).unwrap().through(), 913);
+    let log = [record(
+        1,
+        1,
+        Entry::Context {
+            kind: ContextKind::MemoryDelta,
+            text,
+        },
+    )];
+    assert_eq!(
+        render(&head, &log).messages,
+        [Message::Context {
+            kind: ContextKind::MemoryDelta,
+            text: format!("{CARD_HEADER}\nfirst line"),
+        }]
+    );
+    let mut spec = head.spec().clone();
+    spec.disclose_memory = false;
+    let restricted = SessionHead::freeze(spec, String::new(), vec![], None).unwrap();
+    assert!(render(&restricted, &log).messages.is_empty());
 }

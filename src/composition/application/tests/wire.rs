@@ -78,6 +78,26 @@ async fn m1_frozen_card_and_file_results_survive_edits_and_reopen_on_both_wires(
 
     let app = start(&paths, &model).await;
     turn(app.kernel(), id, second, "再读一次。").await;
+    let records = app.kernel().watch(id, None).next().await.unwrap().records;
+    let deltas: Vec<_> = records
+        .iter()
+        .filter_map(|r| match &r.entry {
+            Entry::Context {
+                kind: miumiu_core::entry::ContextKind::MemoryDelta,
+                text,
+            } => {
+                assert_eq!(r.turn, 2);
+                Some(
+                    miumiu_core::alignment::MemoryDelta::decode(text)
+                        .unwrap()
+                        .text(),
+                )
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deltas.len(), 1);
+    assert!(deltas[0].contains("updated preference"));
     let next = app.prepare_session(Default::default()).await.unwrap();
     let original = app.kernel().head(id).await.unwrap().head;
     let warm = app.kernel().fork(id, None).await.unwrap();
@@ -93,6 +113,17 @@ async fn m1_frozen_card_and_file_results_survive_edits_and_reopen_on_both_wires(
 
     let requests = model.requests();
     assert_eq!(requests.len(), 5);
+    for (index, request) in requests.iter().enumerate() {
+        assert_eq!(request.system, requests[0].system);
+        assert_eq!(
+            request
+                .messages
+                .iter()
+                .filter(|m| m.text_estimate() == deltas[0])
+                .count(),
+            usize::from(index >= 2)
+        );
+    }
     assert_eq!(requests[0].history_len, 0);
     assert_eq!(requests[1].history_len, 0);
     assert!(requests[2].history_len > 0);
@@ -183,6 +214,15 @@ async fn a_second_provider_sees_only_eligible_facts_and_cannot_bypass_framing() 
             .unwrap();
     }
     let id = kernel.open(open).await.unwrap();
+    kernel
+        .remember(
+            Uuid::now_v7(),
+            FactClass::Feedback,
+            Scope::Global,
+            "new".into(),
+        )
+        .await
+        .unwrap();
     turn(kernel, id, 0, "check").await;
     let requests = model.requests();
     assert_eq!(requests.len(), 3);
@@ -191,6 +231,14 @@ async fn a_second_provider_sees_only_eligible_facts_and_cannot_bypass_framing() 
     assert_eq!(requests[0].system, requests[2].system);
     let child = requests[1].system.as_deref().unwrap();
     assert_eq!(child, instructions);
+    assert_eq!(
+        requests[0].messages.last().unwrap().text_estimate(),
+        format!("{CARD_HEADER}\ncustom change")
+    );
+    assert!(requests[1]
+        .messages
+        .iter()
+        .all(|m| !m.text_estimate().contains("custom change")));
     assert!(requests[1]
         .tools
         .iter()

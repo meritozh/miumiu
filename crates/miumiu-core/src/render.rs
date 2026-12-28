@@ -1,6 +1,6 @@
 //! Project a committed, ordered window into a provider-independent request.
 //! No step edits a previous message. Providers place their own breakpoints.
-use crate::{entry::*, session::*};
+use crate::{alignment::MemoryDelta, entry::*, session::*};
 use serde::Serialize;
 
 pub type Window<'a> = &'a [Record];
@@ -45,7 +45,7 @@ pub enum Message {
 pub fn render(head: &SessionHead, window: Window<'_>) -> RequestPlan {
     let spec = head.spec();
     let visible = &window[window.partition_point(|r| r.seq < spec.visible_from)..];
-    let (messages, history_len) = project(visible, spec.epoch);
+    let (messages, history_len) = project(visible, spec);
     let features = &spec.features;
     let mut scope = blake3::Hasher::new();
     serde_json::to_writer(
@@ -104,12 +104,16 @@ impl Compaction {
         {
             return None;
         }
-        let (before, _) = project(visible, spec.epoch);
+        let (before, _) = project(visible, spec);
         let mut after = vec![Message::Summary {
             text: self.summary.clone(),
             provider_item: self.provider_item,
         }];
-        after.extend(visible[cut..].iter().filter_map(|r| message(&r.entry)));
+        after.extend(
+            visible[cut..]
+                .iter()
+                .filter_map(|r| message(&r.entry, spec)),
+        );
         if serde_json::to_vec(&after).ok()?.len() >= serde_json::to_vec(&before).ok()?.len() {
             return None;
         }
@@ -134,10 +138,10 @@ fn checkpoint(window: Window<'_>, current: HeadEpoch) -> Option<(&str, Seq, Opti
     })
 }
 
-fn project(window: Window<'_>, current: HeadEpoch) -> (Vec<Message>, usize) {
+fn project(window: Window<'_>, spec: &SessionSpec) -> (Vec<Message>, usize) {
     let mut messages = Vec::new();
     let mut retained = window;
-    if let Some((summary, first_kept, provider_item)) = checkpoint(window, current) {
+    if let Some((summary, first_kept, provider_item)) = checkpoint(window, spec.epoch) {
         messages.push(Message::Summary {
             text: summary.to_owned(),
             provider_item,
@@ -148,7 +152,7 @@ fn project(window: Window<'_>, current: HeadEpoch) -> (Vec<Message>, usize) {
     let mut history_len = messages.len();
     let mut turn = None;
     for record in retained {
-        let Some(message) = message(&record.entry) else {
+        let Some(message) = message(&record.entry, spec) else {
             continue;
         };
         if turn != Some(record.turn) {
@@ -160,12 +164,24 @@ fn project(window: Window<'_>, current: HeadEpoch) -> (Vec<Message>, usize) {
     (messages, history_len)
 }
 
-fn message(entry: &Entry) -> Option<Message> {
+fn message(entry: &Entry, spec: &SessionSpec) -> Option<Message> {
     Some(match entry {
         Entry::Input { author, parts, .. } => Message::Input {
             author: *author,
             parts: parts.clone(),
         },
+        Entry::Context {
+            kind: ContextKind::MemoryDelta,
+            text,
+        } => {
+            if !spec.disclose_memory {
+                return None;
+            }
+            Message::Context {
+                kind: ContextKind::MemoryDelta,
+                text: MemoryDelta::decode(text).ok()?.text(),
+            }
+        }
         Entry::Context { kind, text } => Message::Context {
             kind: *kind,
             text: text.clone(),

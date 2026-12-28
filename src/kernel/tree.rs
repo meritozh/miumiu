@@ -2,6 +2,7 @@
 //! mailbox. A worker drives a turn through typed requests to that mailbox.
 mod children;
 mod control;
+mod memory;
 use super::compaction::{self, Generation};
 use super::supervisor::SessionTasks;
 use super::{
@@ -52,6 +53,7 @@ enum Action {
     Submit(Submission, Media, Reply<Receipt>),
     Withdraw(ReceiptId, Reply<()>),
     Resolve(GateId, String, Resolution, Reply<()>),
+    MemoryDelta(Turn, Reply<()>),
     Generate(Turn, bool, Reply<Generation>),
     Dispatch(Turn, CallId, Reply<Next>),
     Prepare(
@@ -129,6 +131,10 @@ impl Mailbox {
     ) -> Result<()> {
         self.request(|reply| Action::Resolve(gate, evidence, resolution, reply))
             .await
+    }
+
+    pub async fn memory_delta(&self, turn: Turn) -> Result<()> {
+        self.request(|reply| Action::MemoryDelta(turn, reply)).await
     }
 
     pub async fn generate(&self, turn: Turn, maintain: bool) -> Result<Generation> {
@@ -319,6 +325,10 @@ impl Tree {
                 Action::Resolve(gate, evidence, resolution, reply) => {
                     let _ = reply.send(self.resolve(id, gate, evidence, resolution).await);
                 }
+                Action::MemoryDelta(turn, reply) => {
+                    let session = self.sessions.get_mut(&id).unwrap();
+                    let _ = reply.send(session.memory_delta(turn).await);
+                }
                 Action::Generate(turn, maintain, reply) => {
                     let s = self.sessions.get_mut(&id).unwrap();
                     let _ = reply.send(s.generate(turn, maintain).await);
@@ -385,7 +395,8 @@ impl Action {
                 let _ = tx.send(Err(error));
             }
             Self::Expire(..) => {}
-            Self::Stop(tx)
+            Self::MemoryDelta(_, tx)
+            | Self::Stop(tx)
             | Self::ExpireSession(_, tx)
             | Self::ChangeMode(_, tx)
             | Self::Answer(_, _, _, tx)

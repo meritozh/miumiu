@@ -419,6 +419,9 @@ async fn confirmation_pins_the_revision_and_exposes_only_scoped_owner_facts() {
         kernel.events_after(next).await.unwrap()[0].events,
         [MemoryEvent::Invalidated {
             fact: pending.id,
+            tier: Tier::OwnerConfirmed,
+            class: Project,
+            scope: pending.scope,
             why: Why::SourcePurged
         }]
     );
@@ -516,5 +519,119 @@ async fn purge_withdraws_shared_cards_from_live_and_reopened_heads_without_reset
             .iter()
             .all(|m| !m.text_estimate().contains(marker)));
     }
+    kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn memory_delta_waits_for_the_next_owner_turn_and_never_repeats_a_withdrawn_statement() {
+    use miumiu_core::{
+        alignment::{MemoryDelta, MAX_MEMORY_DELTA_BYTES},
+        entry::{Author, ContextKind},
+    };
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let echo = Arc::new(Echo::read());
+    let model = MockModel::from_stream_turns([
+        vec![Mock::tool_call("a", "echo", json!({"text":"block"}))],
+        vec![Mock::text("first")],
+        vec![Mock::text("quoted")],
+        vec![Mock::text("next")],
+        vec![Mock::text("withdrawn")],
+    ]);
+    let kernel = Kernel::start(
+        mmdb::Store::create(dir.path().join("store")).unwrap(),
+        Drivers {
+            tools: echo.clone(),
+            ..drivers(dir.path(), model.clone())
+        },
+    )
+    .unwrap();
+    let mut open = chat(dir.path());
+    open.disclose_memory = true;
+    let id = kernel.open(open).await.unwrap();
+    kernel
+        .submit(id, input("first", WhenBusy::Reject))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), echo.entered.notified())
+        .await
+        .unwrap();
+    let fact = kernel
+        .remember(Uuid::now_v7(), Personal, Scope::Global, "obsolete".into())
+        .await
+        .unwrap();
+    kernel
+        .revise(
+            Uuid::now_v7(),
+            fact.id,
+            Some(1),
+            "current preference".into(),
+        )
+        .await
+        .unwrap();
+    kernel
+        .remember(
+            Uuid::now_v7(),
+            Personal,
+            Scope::Project("elsewhere".into()),
+            "wrong scope".into(),
+        )
+        .await
+        .unwrap();
+    kernel
+        .remember(
+            Uuid::now_v7(),
+            Knowledge,
+            Scope::Global,
+            "no knowledge".into(),
+        )
+        .await
+        .unwrap();
+    echo.release.notify_one();
+    through_turn(&mut kernel.watch(id, None), 1).await;
+    let mut quote = input("excerpt", WhenBusy::Reject);
+    quote.author = Author::Quote;
+    kernel.submit(id, quote).await.unwrap();
+    through_turn(&mut kernel.watch(id, None), 2).await;
+    let rows = results::submit(&kernel, id, "next owner", 3).await;
+    let delta = |row: &Record| match &row.entry {
+        Entry::Context {
+            kind: ContextKind::MemoryDelta,
+            text,
+        } => Some(MemoryDelta::decode(text).unwrap()),
+        _ => None,
+    };
+    let first = delta(&rows[1]).unwrap();
+    assert_eq!(
+        first.through(),
+        kernel.inbox(None).next().await.unwrap().hints.memory.0
+    );
+    assert!(first.text().len() <= MAX_MEMORY_DELTA_BYTES);
+    assert!(first.text().contains("current preference"));
+    for hidden in ["obsolete", "wrong scope", "no knowledge"] {
+        assert!(!first.text().contains(hidden));
+    }
+    let requests = model.requests();
+    for request in &requests[..3] {
+        assert!(request
+            .messages
+            .iter()
+            .all(|m| !m.text_estimate().contains("current preference")));
+    }
+    assert_eq!(
+        requests[3].messages.last().unwrap().text_estimate(),
+        first.text()
+    );
+    kernel
+        .forget(Uuid::now_v7(), fact.id, Some(2))
+        .await
+        .unwrap();
+    let rows = results::submit(&kernel, id, "after forget", 4).await;
+    let removed = delta(&rows[1]).unwrap();
+    assert!(removed
+        .text()
+        .contains(&format!("Withdrawn ({:08x})", fact.id.as_u128() as u32)));
+    assert!(!removed.text().contains("current preference"));
+    assert!(removed.through() > first.through());
     kernel.shutdown().await.unwrap();
 }

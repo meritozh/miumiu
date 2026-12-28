@@ -2,7 +2,9 @@
 //! Only host code can submit a validated distillation round. No model or
 //! tool receives the store, an unbounded query, or the writer handle.
 use super::{Error, Kernel, Result, SessionId};
-use miumiu_core::alignment::{CardFact, CardScope, FactClass, Scope};
+use miumiu_core::alignment::{
+    AlignmentProvider, CardChange, CardFact, CardScope, FactClass, MemoryDelta, MemoryEvent, Scope,
+};
 use mmdb::store::memory::{Applied, Mutation, OwnerEdit};
 use uuid::Uuid;
 
@@ -186,20 +188,73 @@ pub(super) fn card_facts(db: &mmdb::ReadView, scope: &CardScope) -> Result<(Vec<
     let mut after = None;
     loop {
         let page = db.memories(None, after, 100)?;
-        facts.extend(page.memories.into_iter().filter_map(|item| {
-            let tier = item.tier.owner()?;
-            scope.includes(item.class, &item.scope).then_some(CardFact {
-                id: item.id,
-                class: item.class,
-                tier,
-                scope: item.scope,
-                statement: item.text,
-                since_ms: item.revised_at_ms,
-            })
-        }));
+        facts.extend(
+            page.memories
+                .into_iter()
+                .filter_map(|item| card_fact(item, scope)),
+        );
         let Some(next) = page.next else { break };
         after = Some(next);
     }
     facts.sort_unstable_by_key(|f| (f.class, f.id));
     Ok((facts, db.change_hints()?.memory.0))
+}
+
+fn card_fact(item: Memory, scope: &CardScope) -> Option<CardFact> {
+    let tier = item.tier.owner()?;
+    if item.forgotten || !scope.includes(item.class, &item.scope) {
+        return None;
+    }
+    Some(CardFact {
+        id: item.id,
+        class: item.class,
+        tier,
+        scope: item.scope,
+        statement: item.text,
+        since_ms: item.revised_at_ms,
+    })
+}
+
+/// Coalesce edits to the last event per identity. Read the corresponding
+/// row from this same snapshot, never an earlier statement from the log.
+pub(super) fn delta(
+    db: &mmdb::ReadView,
+    scope: &CardScope,
+    after: u64,
+    provider: &dyn AlignmentProvider,
+) -> Result<Option<String>> {
+    let mut latest = std::collections::BTreeMap::new();
+    let mut through = after;
+    for batch in db.events_after(mmdb::CommitCursor(after)) {
+        let batch = batch?;
+        through = batch.cursor.0;
+        for event in batch.events {
+            latest.insert(event.fact(), (through, event));
+        }
+    }
+    let mut ordered: Vec<_> = latest.into_values().collect();
+    ordered.sort_by_key(|(cursor, _)| *cursor);
+    let mut changes = Vec::new();
+    for (_, event) in ordered {
+        if let MemoryEvent::Invalidated {
+            fact,
+            class,
+            tier,
+            scope: origin,
+            ..
+        } = event
+        {
+            if tier.owner().is_some() && scope.includes(class, &origin) {
+                changes.push(CardChange::Withdrawn(fact));
+            }
+            continue;
+        }
+        let item = db
+            .memory(event.fact())?
+            .ok_or(mmdb::StoreError::Corrupt("missing asserted fact"))?;
+        if let Some(fact) = card_fact(item, scope) {
+            changes.push(CardChange::Upsert(fact));
+        }
+    }
+    Ok((!changes.is_empty()).then(|| MemoryDelta::encode(through, provider.delta(&changes))))
 }

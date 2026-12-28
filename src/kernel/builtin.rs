@@ -63,6 +63,9 @@ impl Worker {
     }
 
     async fn run_steps(&self, usage: &mut Option<Usage>) -> Result<Outcome> {
+        if self.session.disclose_memory {
+            self.mailbox.memory_delta(self.turn).await?;
+        }
         loop {
             let visibility = *self.visibility.borrow();
             let plan = match self.mailbox.generate(self.turn, true).await? {

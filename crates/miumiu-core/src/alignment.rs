@@ -133,6 +133,11 @@ pub enum MemoryEvent {
     },
     Invalidated {
         fact: FactId,
+        // A purge deletes the row. Retain just enough provenance to
+        // scope a later withdrawal without consulting any statement.
+        class: FactClass,
+        tier: Tier,
+        scope: Scope,
         why: Why,
     },
 }
@@ -218,6 +223,36 @@ impl OwnerCard {
 
     pub fn basis(&self) -> u64 {
         self.basis
+    }
+}
+
+/// Persist the cursor with the framed text so a restart or warm fork can
+/// resume from the last published change, independent of compaction.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MemoryDelta {
+    through: u64,
+    lines: Vec<String>,
+}
+
+impl MemoryDelta {
+    pub fn encode(through: u64, lines: Vec<String>) -> String {
+        let delta = Self {
+            through,
+            lines: delta_lines(lines),
+        };
+        serde_json::to_string(&delta).expect("memory delta contains only text and a cursor")
+    }
+
+    pub fn decode(text: &str) -> serde_json::Result<Self> {
+        serde_json::from_str(text)
+    }
+
+    pub fn through(&self) -> u64 {
+        self.through
+    }
+
+    pub fn text(&self) -> String {
+        self.lines.join("\n")
     }
 }
 
