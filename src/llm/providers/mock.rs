@@ -1,4 +1,4 @@
-//! Test double implementing `ModelClient` for agent loop and context tests.
+//! Scripted `ModelClient` for provider, kernel and composition tests.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};

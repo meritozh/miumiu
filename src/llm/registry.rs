@@ -275,13 +275,6 @@ impl Registry {
             .cloned()
     }
 
-    /// Resolve an arbitrary (provider, model) pair into a `RoutedModel`,
-    /// without looking at the per-task routing table. Used for fallback
-    /// routes that aren't the primary configured task route.
-    pub fn resolve_provider_model(&self, pid: ProviderId, model_id: &str) -> Result<RoutedModel> {
-        Ok(self.resolve_with_trust(TaskType::Chat, Some((pid, model_id)))?.0)
-    }
-
     /// Current route for a task, if configured. Clones out from under the
     /// read lock.
     pub fn route_for(&self, task: TaskType) -> Option<RouteConfig> {
@@ -313,12 +306,6 @@ impl Registry {
             .routing
             .get(&task)
             .is_some_and(|route| chain_trusted(&state, route))
-    }
-
-    /// [`Self::route_trusted`] for a route that is no task's, such as the
-    /// model a harness profile pins.
-    pub fn chain_trusted(&self, route: &RouteConfig) -> bool {
-        chain_trusted(&self.state.read().expect("registry lock poisoned"), route)
     }
 }
 
