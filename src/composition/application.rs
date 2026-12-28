@@ -190,11 +190,15 @@ fn bindings(
         home: dirs::home_dir(),
     };
     let reach = Reach::of(features);
+    let turn_limits = config.agents.run_budget.to_runtime();
     let mut external_modes = BTreeMap::new();
     let mut external = BTreeMap::new();
     for (id, driver) in acp::configured_drivers(&config.harnesses, &env, sandbox) {
         let traits = driver.traits();
-        if !features.contains_feature_id(WORKSPACE_READ) || (traits.needs_shell && !reach.shell) {
+        if !Drivers::permits_external(&turn_limits)
+            || !features.contains_feature_id(WORKSPACE_READ)
+            || (traits.needs_shell && !reach.shell)
+        {
             continue;
         }
         external_modes.insert(id.clone(), traits.modes);
@@ -206,7 +210,7 @@ fn bindings(
         tools: Arc::new(tool_host),
         model: router.clone(),
         clock: Arc::new(SystemClock),
-        turn_limits: config.agents.run_budget.to_runtime(),
+        turn_limits,
         input_tokens: Arc::new(move |model| windows.input_tokens(model)),
     };
 

@@ -347,8 +347,28 @@ async fn configured_turn_limits_apply_without_changing_receipt_identity() {
             serde_json::to_value(plugin_config::AgentProfilesConfig::default()).unwrap();
         agents["runBudget"] = json!({"maxModelIterations":1,"maxDurationSecs":60});
         config["agents"] = agents;
+        config["harnesses"] = json!({
+            "review":{"kind":"acp","command":"unused","modes":{"plan":"plan"}}
+        });
     })
     .await;
+    assert_eq!(server.a.profiles().await.unwrap()[0].id, "review");
+    let candidates = server.b.candidates().await.unwrap();
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].id, "builtin");
+    let unmetered = wire::Open {
+        options: Some(wire::Options {
+            agent: wire::Agent::External {
+                profile: "review".into(),
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(matches!(
+        server.b.open(&unmetered).await,
+        Err(wire::Error::Http { status: 400, .. })
+    ));
     let id = server.a.open(&wire::Open::default()).await.unwrap();
     let message = input("read");
     let receipt = server.a.input(id, &message).await.unwrap();

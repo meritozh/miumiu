@@ -105,6 +105,14 @@ pub struct Drivers {
     pub input_tokens: Arc<dyn Fn(&Model) -> anyhow::Result<usize> + Send + Sync>,
 }
 
+impl Drivers {
+    /// The host can stop an external agent on a deadline but cannot count
+    /// its private model requests or enforce its token limit.
+    pub(crate) fn permits_external(limits: &miumiu_contracts::llm::AgentRunBudget) -> bool {
+        limits.max_model_iterations.is_none() && limits.max_total_tokens.is_none()
+    }
+}
+
 pub struct Kernel {
     _guard: DropGuard,
     supervisor: Supervisor,

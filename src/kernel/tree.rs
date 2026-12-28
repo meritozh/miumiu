@@ -509,8 +509,7 @@ impl Session {
                 if !self.drivers.external.contains_key(profile)
                     || input.author != miumiu_core::entry::Author::Owner
                     || input.budget.tokens.is_some()
-                    || self.drivers.turn_limits.max_total_tokens.is_some()
-                    || self.drivers.turn_limits.max_model_iterations.is_some()
+                    || !Drivers::permits_external(&self.drivers.turn_limits)
                 {
                     return Err(Rejection::Denied.into());
                 }
