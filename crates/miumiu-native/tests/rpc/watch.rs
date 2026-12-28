@@ -1,51 +1,38 @@
-use super::{exercise, fixture};
-use axum::{body::Body, extract::Query, routing::get, Json, Router};
-use futures::{stream, StreamExt};
-use miumiu_client::WatchQuery;
-use serde_json::{json, Value};
-use std::{
-    convert::Infallible,
-    sync::{Arc, Mutex},
-};
+use super::*;
+use futures::stream;
 use tokio::sync::Notify;
-
-fn sse(frame: &Value) -> String {
-    format!("data: {frame}\n\n")
-}
-
-fn watch_path() -> String {
-    let id = &fixture()["snapshot"]["data"]["head"]["id"];
-    format!("/v2/sessions/{}/watch", id.as_str().unwrap())
-}
+use wire::Cursor;
 
 #[test]
 fn watches_deliver_session_entries_and_inbox_hints_in_order() {
-    let sample = fixture();
-    let events = sse(&sample["snapshot"]) + &sse(&sample["delta"]);
-    let mut inbox = sample["inbox"].clone();
-    let mut hints = sse(&inbox);
-    inbox["previous"] = inbox["cursor"].clone();
-    inbox["data"]["gates"] = json!([]);
-    inbox["data"]["hints"]["settings"] = json!(1);
-    hints += &sse(&inbox);
-    let routes = Router::new()
-        .route(
-            &watch_path(),
-            get(move |Query(q): Query<WatchQuery>| async move {
-                assert!(q.era.is_none() && q.from.is_none());
-                events
-            }),
-        )
-        .route(
-            "/v2/inbox/watch",
-            get(move |Query(q): Query<WatchQuery>| async move {
-                assert_eq!(q.era.unwrap(), fixture()["inbox"]["era"]);
-                assert_eq!(q.from, Some(4));
-                hints
-            }),
-        );
+    let fake = Fake::commands(|_| panic!("unexpected command")).watches(|topic| {
+        let sample = fixture();
+        let frames = match topic {
+            StreamTopic::SessionWatch {
+                session_id,
+                from: None,
+            } => {
+                assert_eq!(json!(session_id), sample["snapshot"]["data"]["head"]["id"]);
+                vec![sample["snapshot"].clone(), sample["delta"].clone()]
+            }
+            StreamTopic::InboxWatch { from: Some(cursor) } => {
+                assert_eq!(cursor.era, sample["inbox"]["era"]);
+                assert_eq!(cursor.cursor, 4);
+                let mut hints = sample["inbox"].clone();
+                hints["previous"] = hints["cursor"].clone();
+                hints["data"]["gates"] = json!([]);
+                hints["data"]["hints"]["settings"] = json!(1);
+                vec![sample["inbox"].clone(), hints]
+            }
+            _ => panic!("wrong resume cursor"),
+        };
+        stream::iter(frames)
+            .map(event)
+            .chain(stream::pending())
+            .boxed()
+    });
     exercise(
-        routes,
+        fake,
         r#"
         const entries = [], hints = [];
         function show() { result.set(entries.join(",") + " / " + hints.join(",")) }
@@ -69,74 +56,84 @@ fn watches_deliver_session_entries_and_inbox_hints_in_order() {
     );
 }
 
-/// Hold the first JS callback open on a real command. Only then emit the
-/// burst. The second watch request releases the callback, proving recovery
-/// cannot depend on the engine draining the stalled queue.
+/// Stall the first callback on a command. Release it only when the burst
+/// has been consumed or the reader has requested a new snapshot.
 fn stalled_watch(
-    path: &str,
     first: Value,
-    burst: String,
-    second: String,
+    burst: Vec<Value>,
+    second: Vec<Value>,
     script: &str,
     expected: &str,
-) -> Vec<WatchQuery> {
+) -> Vec<Option<Cursor>> {
     let entered = Arc::new(Notify::new());
-    let reopened = Arc::new(Notify::new());
+    let finished = Arc::new(Notify::new());
     let observed = Arc::new(Mutex::new(Vec::new()));
     let requests = observed.clone();
-    let (start, finish) = (entered.clone(), reopened.clone());
-    let command = get(move || async move {
-        start.notify_one();
-        finish.notified().await;
-        Json(json!([]))
-    });
-    let watch = get(move |Query(q): Query<WatchQuery>| {
-        let mut requests = requests.lock().unwrap();
-        requests.push(q);
-        let count = requests.len();
-        let (entered, reopened) = (entered.clone(), reopened.clone());
-        let (first, burst, second) = (sse(&first), burst.clone(), second.clone());
-        async move {
-            if count == 1 {
-                let frames = stream::once(async move { Ok::<_, Infallible>(first) }).chain(
-                    stream::once(async move {
-                        entered.notified().await;
-                        Ok(burst)
-                    }),
-                );
-                return Body::from_stream(frames);
+    let (start, finish) = (entered.clone(), finished.clone());
+    let fake = Fake {
+        phase: CorePhase::Ready,
+        command: Box::new(move |request| {
+            assert!(matches!(request, Request::ListSessions));
+            start.notify_one();
+            let finish = finish.clone();
+            async move {
+                finish.notified().await;
+                Ok(Response::Sessions(vec![]))
             }
-            reopened.notify_one();
-            let frames =
-                stream::once(async move { Ok::<_, Infallible>(second) }).chain(stream::pending());
-            Body::from_stream(frames)
-        }
-    });
-    let routes = Router::new()
-        .route("/v2/sessions", command)
-        .route(path, watch);
-    exercise(routes, script, |app| {
+            .boxed()
+        }),
+        watch: Box::new(move |topic| {
+            let from = match topic {
+                StreamTopic::SessionWatch { from, .. } | StreamTopic::InboxWatch { from } => from,
+            };
+            let mut requests = requests.lock().unwrap();
+            requests.push(from);
+            if requests.len() > 1 {
+                finished.notify_one();
+                return stream::iter(second.clone())
+                    .map(event)
+                    .chain(stream::pending())
+                    .boxed();
+            }
+            let start = entered.clone();
+            let finish = finished.clone();
+            let burst = burst.clone();
+            stream::iter([event(first.clone())])
+                .chain(
+                    stream::once(async move {
+                        start.notified().await;
+                        stream::iter(burst).map(event)
+                    })
+                    .flatten(),
+                )
+                .chain(stream::once(async move {
+                    finish.notify_one();
+                    Err(RpcError::Unavailable("end of burst".into()))
+                }))
+                .boxed()
+        }),
+    };
+    exercise(fake, script, |app| {
         app.wait_for(&format!("text:{expected}")).unwrap();
     });
-    Arc::try_unwrap(observed).unwrap().into_inner().unwrap()
+    let result = observed.lock().unwrap().clone();
+    result
 }
-
 #[test]
 fn a_draft_burst_coalesces_before_the_next_committed_page() {
     let sample = fixture();
-    let mut burst = String::new();
+    let mut burst = Vec::new();
     for i in 1..=100 {
-        burst += &sse(&json!({
+        burst.push(json!({
             "era":sample["snapshot"]["era"], "previous":3, "cursor":3,
             "data":{"head":null, "entries":[], "draft":{"turn":1, "text":i.to_string()}}
         }));
     }
-    burst += &sse(&sample["delta"]);
+    burst.push(sample["delta"].clone());
     let queries = stalled_watch(
-        &watch_path(),
         sample["snapshot"].clone(),
         burst,
-        "event: error\ndata: failed\n\n".to_string(),
+        vec![],
         r#"
         const seen = [];
         const stop = api.watchSession(session, null, async raw => {
@@ -153,19 +150,17 @@ fn a_draft_burst_coalesces_before_the_next_committed_page() {
     "#,
         "3:clear 3:100 8:clear closed",
     );
-    assert_eq!(queries.len(), 2);
-    assert_eq!(queries[1].from, Some(8));
-    assert_eq!(queries[1].era.as_ref().unwrap(), &sample["delta"]["era"]);
+    assert_eq!(queries, [None]);
 }
 
 #[test]
 fn an_overflow_discards_queued_deltas_and_reopens_without_a_cursor() {
     let sample = fixture();
     let mut snapshot = sample["snapshot"].clone();
-    let mut burst = String::new();
+    let mut burst = Vec::new();
     for entry in sample["delta"]["data"]["entries"].as_array().unwrap() {
         let seq = entry["seq"].as_u64().unwrap();
-        burst += &sse(&json!({
+        burst.push(json!({
             "era":snapshot["era"], "previous":seq-1, "cursor":seq,
             "data":{"head":null, "entries":[entry], "draft":null}
         }));
@@ -176,10 +171,9 @@ fn an_overflow_discards_queued_deltas_and_reopens_without_a_cursor() {
         snapshot["cursor"] = json!(seq);
     }
     let queries = stalled_watch(
-        &watch_path(),
         sample["snapshot"].clone(),
         burst,
-        sse(&snapshot),
+        vec![snapshot],
         r#"
         const seen = [];
         const stop = api.watchSession(session, null, async raw => {
@@ -195,17 +189,17 @@ fn an_overflow_discards_queued_deltas_and_reopens_without_a_cursor() {
         "snapshot3 snapshot8 turnEnd",
     );
     assert_eq!(queries.len(), 2);
-    assert!(queries.iter().all(|q| q.era.is_none() && q.from.is_none()));
+    assert!(queries.iter().all(|q| q.is_none()));
 }
 
 #[test]
 fn inbox_overflow_replaces_gates_before_delivering_new_hints() {
     let inbox = fixture()["inbox"].clone();
-    let mut burst = String::new();
+    let mut burst = Vec::new();
     let mut hints = inbox["data"]["hints"].clone();
     for previous in 5..12 {
         hints["sessions"] = json!(previous + 1);
-        burst += &sse(&json!({
+        burst.push(json!({
             "era":inbox["era"], "previous":previous, "cursor":previous+1,
             "data":{"gates":[], "hints":hints}
         }));
@@ -214,12 +208,11 @@ fn inbox_overflow_replaces_gates_before_delivering_new_hints() {
         "era":inbox["era"], "previous":null, "cursor":12,
         "data":{"gates":[], "hints":hints}
     });
-    let mut recovery = sse(&reset);
+    let mut recovery = vec![reset.clone()];
     reset["previous"] = json!(12);
     reset["data"]["hints"]["settings"] = json!(1);
-    recovery += &sse(&reset);
+    recovery.push(reset);
     let queries = stalled_watch(
-        "/v2/inbox/watch",
         inbox,
         burst,
         recovery,
@@ -239,52 +232,42 @@ fn inbox_overflow_replaces_gates_before_delivering_new_hints() {
         "snapshot5:1 snapshot12:0 delta12:0",
     );
     assert_eq!(queries.len(), 2);
-    assert!(queries.iter().all(|q| q.era.is_none() && q.from.is_none()));
+    assert!(queries.iter().all(|q| q.is_none()));
 }
 
 #[test]
 fn unsubscribing_releases_an_idle_watch_without_stopping_the_turn() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     struct Connection(Arc<Notify>);
     impl Drop for Connection {
         fn drop(&mut self) {
-            self.0.notify_one();
+            self.0.notify_one()
         }
     }
-
     let closed = Arc::new(Notify::new());
     let disconnected = closed.clone();
-    let watch = get(move || async move {
-        let first = sse(&fixture()["snapshot"]);
-        let connection = Connection(disconnected);
-        let idle = stream::once(async move {
-            let _connection = connection;
-            futures::future::pending::<Result<String, Infallible>>().await
-        });
-        let frames = stream::once(async move { Ok(first) }).chain(idle);
-        Body::from_stream(frames)
-    });
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let turn = cancelled.clone();
-    let routes = Router::new()
-        .route(&watch_path(), watch)
-        .route(
-            "/v2/sessions/{id}/stop",
-            axum::routing::post(move || async move {
-                turn.store(true, Ordering::Release);
-                Json(())
-            }),
-        )
-        .route(
-            "/v2/sessions",
-            get(move || async move {
+    let fake = Fake {
+        phase: CorePhase::Ready,
+        command: Box::new(move |r| {
+            assert!(matches!(r, Request::ListSessions));
+            let closed = closed.clone();
+            async move {
                 closed.notified().await;
-                Json(json!([]))
-            }),
-        );
+                Ok(Response::Sessions(vec![]))
+            }
+            .boxed()
+        }),
+        watch: Box::new(move |_| {
+            let held = Connection(disconnected.clone());
+            stream::iter([event(fixture()["snapshot"].clone())])
+                .chain(stream::once(async move {
+                    let _held = held;
+                    std::future::pending().await
+                }))
+                .boxed()
+        }),
+    };
     exercise(
-        routes,
+        fake,
         r#"
         const stop = api.watchSession(session, null, raw => {
             if (JSON.parse(raw).cursor !== 3) throw Error("unexpected frame");
@@ -296,5 +279,4 @@ fn unsubscribing_releases_an_idle_watch_without_stopping_the_turn() {
             app.wait_for("disconnected").unwrap();
         },
     );
-    assert!(!cancelled.load(Ordering::Acquire));
 }

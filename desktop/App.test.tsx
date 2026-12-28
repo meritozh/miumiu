@@ -10,7 +10,7 @@ interface StubOptions {
   authenticatedWithoutRoute?: boolean;
   bootstrapChatRoute?: { provider: string; model: string; reasoningEffort?: string | null } | null;
   settingsChatRoute?: { provider: string; model: string; reasoningEffort?: string | null } | null;
-  /** The daemon refuses the message before admitting it (e.g. HTTP 503). */
+  /** The daemon refuses the message before admitting it. */
   sendRejected?: boolean;
   extraSessions?: ReturnType<typeof session>[];
   purgeBlockers?: string[];
@@ -122,7 +122,7 @@ function createNativeStubs(opts: StubOptions) {
 
   const layout = (method: string, body = "{}") => {
     const data = JSON.parse(body);
-    if (!opts.layoutRequest) throw new Error("HTTP 404: layout absent");
+    if (!opts.layoutRequest) throw new Error(JSON.stringify({ message: "layout absent", code: "NotFound" }));
     return opts.layoutRequest(method, String(data.expectedRevision), data);
   };
   const writeMemory = (method: string, id: string, raw: string) => {
@@ -134,7 +134,7 @@ function createNativeStubs(opts: StubOptions) {
       return JSON.stringify(added);
     }
     const target = memories.find(m => m.id === id)!;
-    if (target.revision !== body.expectedRevision) throw new Error("HTTP 409: stale");
+    if (target.revision !== body.expectedRevision) throw new Error(JSON.stringify({ message: "stale", code: "Conflict" }));
     if (method === "PATCH") Object.assign(target, { text: body.text, revision: target.revision + 1, tier: "owner_stated" });
     else if (method === "confirm") Object.assign(target, { text: body.text ?? target.text, revision: target.revision + 1, tier: "owner_confirmed" });
     else target.forgotten = true;
@@ -241,7 +241,7 @@ function createNativeStubs(opts: StubOptions) {
         }),
         "MiuMiuNative.purgeSession": (_id: string, digest: string) => {
           purgeDigests.push(digest);
-          if (opts.changedPurge && purgeDigests.length === 1) throw new Error("HTTP 409: stale");
+          if (opts.changedPurge && purgeDigests.length === 1) throw new Error(JSON.stringify({ message: "stale", code: "Conflict" }));
           bootstrap.sessions = [session("sess-2", "Fresh chat")];
           return "null";
         },
@@ -267,7 +267,7 @@ function createNativeStubs(opts: StubOptions) {
         "MiuMiuNative.sendInput": (sessionId: string, raw: string) => {
           const { receiptId, parts, whenBusy } = JSON.parse(raw);
           sentMessages.push({ sessionId, text: parts[0].text, receiptId, whenBusy });
-          if (opts.sendRejected) throw new Error("daemon returned HTTP 503 Service Unavailable");
+          if (opts.sendRejected) throw new Error("Service Unavailable");
           if (opts.queueInput) first.pending.push(receiptId);
           return JSON.stringify(opts.queueInput ? { status: "pending" } : { status: "accepted", seq: 1 });
         },
@@ -282,7 +282,7 @@ function createNativeStubs(opts: StubOptions) {
           answers.push({ id, ...command });
           if (opts.gateConflict) {
             waiting = [commandRequest("new-gate", "sess-1", "Another request")];
-            throw new Error("HTTP 409: stale gate");
+            throw new Error(JSON.stringify({ message: "stale gate", code: "Conflict" }));
           }
           return "null";
         },
@@ -429,7 +429,7 @@ test("a message the daemon refuses before admission stays in the composer", asyn
   await app.waitFor("id:composer-input");
   await app.type("id:composer-input", "Keep this draft");
   await app.press("id:send-btn");
-  await app.waitFor("daemon returned HTTP 503 Service Unavailable");
+  await app.waitFor("Service Unavailable");
   expect(stubs.getSentMessages().length).toBe(1);
   await app.waitFor("Keep this draft");
 });
@@ -943,7 +943,7 @@ test("reset overrides a null binding, drops user shortcuts and preserves a waiti
   const { app, stubs } = await openApp({
     needsSetup: false,
     layoutRequest(method, path) {
-      if (method === "GET") throw new Error("HTTP 404: absent");
+      if (method === "GET") throw new Error(JSON.stringify({ message: "absent", code: "NotFound" }));
       if (method === "DELETE") deletes.push(path);
       return JSON.stringify({ revision: method === "PUT" ? 1 : 2 });
     },
@@ -994,7 +994,7 @@ test("the approval strip selects chat behind the memories tab", async () => {
   await app.waitFor("id:memories-back-btn");
 });
 
-test("layout 404 stays unwritten, restart restores the edit, and conflict adopts the server", async () => {
+test("an absent layout stays unwritten, restart restores the edit, and conflict adopts the server", async () => {
   let record: Record<string, unknown> | null = null;
   const reviseElsewhere = () => { record = { ...record, revision: 2 }; };
   const requests: string[] = [];
@@ -1003,7 +1003,7 @@ test("layout 404 stays unwritten, restart restores the edit, and conflict adopts
     layoutRequest(method, path, body) {
       requests.push(method);
       if (method === "GET") {
-        if (!record) throw new Error("HTTP 404: absent");
+        if (!record) throw new Error(JSON.stringify({ message: "absent", code: "NotFound" }));
         return JSON.stringify(record);
       }
       if (method === "DELETE") {
@@ -1011,7 +1011,7 @@ test("layout 404 stays unwritten, restart restores the edit, and conflict adopts
         record = null;
         return JSON.stringify({ revision: 3 });
       }
-      if (body.expectedRevision !== (record?.revision ?? 0)) throw new Error("HTTP 409: stale");
+      if (body.expectedRevision !== (record?.revision ?? 0)) throw new Error(JSON.stringify({ message: "stale", code: "Conflict" }));
       expect(body.format).toBe("miumiu.desktop.layout.v1");
       record = { format: body.format, value: body.value, revision: 1 };
       return JSON.stringify({ revision: 1 });
@@ -1051,7 +1051,7 @@ test("failed reads inhibit writes and a future format waits for an edit", async 
       needsSetup: false,
       layoutRequest(method, _path, body) {
         requests.push(method);
-        if (failed) throw new Error("HTTP 503: offline");
+        if (failed) throw new Error(JSON.stringify({ message: "offline", code: "Unavailable" }));
         if (method === "GET") return JSON.stringify({ revision: 9, format: "future", value: {} });
         expect(body.expectedRevision).toBe(9);
         return JSON.stringify({ revision: 10 });
@@ -1069,6 +1069,6 @@ test("failed reads inhibit writes and a future format waits for an edit", async 
 test("a failed picker shows a localized message without the selected path", async () => {
   const { app } = await openApp({ needsSetup: false, language: "zh" });
   await app.press("id:attach-btn");
-  await app.waitFor("无法添加附件。请检查文件是否可读，并确保图片总大小不超过 32 MiB。");
+  await app.waitFor("无法添加附件。请检查文件是否可读，并确保图片总大小不超过 15.875 MiB。");
   expect(app.texts().some(text => text.includes("private.png"))).toBe(false);
 });

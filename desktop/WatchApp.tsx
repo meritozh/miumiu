@@ -24,3 +24,21 @@ function subscription<T>(name: string, listener: Listener<T>, session?: string) 
 
 bridge.watchInbox = listener => subscription<InboxFrame>("inbox", listener);
 bridge.watchSession = (id, listener) => subscription<SessionFrame>(`watch-${id}`, listener, id);
+
+// Module stand-ins send only an error message. Restore the structured fields
+// that the real JsError carries, without parsing server text in production.
+for (const name of ["readLayout", "putLayout", "deleteLayout", "submitGate", "purgeSession",
+  "editMemory", "confirmMemory", "forgetMemory"] as const) {
+  const call = bridge[name] as (...args: unknown[]) => Promise<unknown>;
+  Object.assign(bridge, {
+    [name]: async (...args: unknown[]) => {
+      try {
+        return await call(...args);
+      } catch (err) {
+        if (!(err instanceof Error) || !err.message.startsWith("{")) throw err;
+        const { message, code } = JSON.parse(err.message);
+        throw Object.assign(new Error(message), { code });
+      }
+    },
+  });
+}

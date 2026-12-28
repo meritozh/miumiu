@@ -1,5 +1,5 @@
 use base64::Engine;
-use miumiu_client::{AttachmentRef, MAX_MEDIA_BYTES};
+use miumiu_client::{rpc::MAX_MEDIA_BYTES, AttachmentRef};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 

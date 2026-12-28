@@ -3,7 +3,7 @@ import { defaultLayout, openPanel, togglePanel, visible, type LayoutDoc } from "
 import { batch, computed, locale, setColorScheme, signal } from "nsh";
 import { setLocale, t } from "nsh/i18n";
 import { bridge } from "./bridge";
-import { httpStatus } from "./daemonError";
+import { rpcCode } from "./daemonError";
 import {
   displayTurns, openGates, type Entry, type Gate, type GateCommand, type Hints, type InboxFrame,
   type Mode, type Session, type SessionFrame,
@@ -534,8 +534,8 @@ export async function submitGate(gate: Gate, command: GateCommand) {
   try {
     await bridge.submitGate(gate.id, command);
   } catch (error) {
-    const status = httpStatus(error);
-    if (status !== 404 && status !== 409) return showError(error);
+    const status = rpcCode(error);
+    if (status !== "NotFound" && status !== "Conflict") return showError(error);
     showError(t("inbox.changed"));
     // A different owner won. Ask for a new authoritative snapshot, never
     // retry the old choice against a new revision.
@@ -714,7 +714,7 @@ export function closePurgeConfirmation(): void {
 
 /**
  * Purges the session with the digest of the preview shown. The daemon refuses
- * (409) once the session or its memories changed since: the preview is fetched
+ * once the session or its memories changed since: the preview is fetched
  * again for the owner to look over. The list then chooses a surviving chat.
  */
 export async function confirmPurge(): Promise<void> {
@@ -725,7 +725,7 @@ export async function confirmPurge(): Promise<void> {
   try {
     await bridge.purgeSession(sessionId, preview.digest);
   } catch (err) {
-    if (httpStatus(err) !== 409) {
+    if (rpcCode(err) !== "Conflict") {
       updatePurgeConfirmation(sessionId, { busy: false });
       showError(err);
       return;
@@ -775,7 +775,7 @@ export async function loadMemories(): Promise<void> {
   } catch (err) {
     if (read !== memoryRead) return;
     memoryListError.set(
-      httpStatus(err) === 503
+      rpcCode(err) === "Unavailable"
         ? { kind: "disabled" }
         : { kind: "failed", message: err instanceof Error ? err.message : String(err) },
     );
@@ -784,12 +784,12 @@ export async function loadMemories(): Promise<void> {
   }
 }
 
-/** Runs a change to one memory; a 409 means it changed meanwhile, so the list is fetched again. */
+/** Runs a change to one memory; a conflict means it changed meanwhile, so the list is fetched again. */
 async function changeMemory(change: () => Promise<unknown>): Promise<boolean> {
   try {
     await change();
   } catch (err) {
-    if (httpStatus(err) === 409) {
+    if (rpcCode(err) === "Conflict") {
       await loadMemories();
       showError(t("errors.memoryChanged"));
     } else {
@@ -883,7 +883,7 @@ export async function withdrawQueued(receipt: string) {
     queuedDrafts.delete(receipt);
     if (draft) restoreToComposer(draft.text, draft.attachments);
   } catch (err) {
-    showError([404, 409].includes(httpStatus(err) ?? 0) ? t("queued.noLongerQueued") : err);
+    showError(["NotFound", "Conflict"].includes(rpcCode(err) ?? "") ? t("queued.noLongerQueued") : err);
   }
   await withErrorToast(refreshSessions);
 }

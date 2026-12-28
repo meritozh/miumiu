@@ -1,5 +1,5 @@
 import type { bridge as daemon } from "../bridge";
-import { httpStatus } from "../daemonError";
+import { rpcCode } from "../daemonError";
 import { defaultLayout, sanitize, type LayoutDoc } from "./doc";
 
 export function layoutPersistence(
@@ -44,7 +44,7 @@ export function layoutPersistence(
       readiness = "ready";
     } catch (error) {
       if (current !== generation) return;
-      readiness = httpStatus(error) === 404 ? "ready" : "failed";
+      readiness = rpcCode(error) === "NotFound" ? "ready" : "failed";
       if (readiness === "failed") {
         report(error);
         // Only startup needs a fallback. A refresh must preserve local edits.
@@ -88,8 +88,8 @@ export function layoutPersistence(
       if (current !== generation) return;
       writing = false;
       cancelPending();
-      const status = httpStatus(error);
-      if (status !== 409 && !(reset && status === 404)) report(error);
+      const status = rpcCode(error);
+      if (status !== "Conflict" && !(reset && status === "NotFound")) report(error);
       // A timeout may have committed. Never replay against an uncertain revision.
       readiness = "loading";
       await read();

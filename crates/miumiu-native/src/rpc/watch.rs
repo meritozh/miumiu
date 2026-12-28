@@ -1,9 +1,13 @@
 //! One bounded queue per subscription. Only a session's draft-only tail
 //! can be overwritten. An inbox hint can change even at the same cursor.
-use super::{client, id};
+use super::id;
 use crate::tokio_rt;
+use crate::{current_host, host::Connection};
 use futures::{stream::BoxStream, TryStreamExt};
-use miumiu_client::{Cursor, Error, Frame, Result};
+use miumiu_client::{
+    rpc::{Reply as Result, RpcError as Error},
+    Cursor, Frame,
+};
 use nsh_core::element::{CallCx, Callback, Stop};
 use serde::Serialize;
 use serde_json::json;
@@ -85,8 +89,8 @@ impl Batch {
         let snapshot = stream
             .try_next()
             .await?
-            .ok_or(Error::Protocol("missing recovery snapshot"))?;
-        let json = serde_json::to_string(&snapshot)?;
+            .ok_or(Error::InvalidInput("missing recovery snapshot".into()))?;
+        let json = encode(&snapshot)?;
         drop(snapshot);
         let (ack, delivered) = oneshot::channel();
         let recovery = Queued {
@@ -111,7 +115,7 @@ async fn read<T: Serialize + Send>(
     let mut batch = Batch::default();
     while let Some(frame) = stream.try_next().await? {
         let draft = preview(&frame);
-        let json = serde_json::to_string(&frame)?;
+        let json = encode(&frame)?;
         drop(frame);
         let Some(item) = batch.next(json, draft).await else {
             continue;
@@ -129,10 +133,15 @@ async fn read<T: Serialize + Send>(
         stream = subscribe(None);
         batch.recover(tx, &mut stream).await?;
     }
-    Err(Error::Protocol("watch ended unexpectedly"))
+    Err(Error::InvalidInput("watch ended unexpectedly".into()))
+}
+
+fn encode<T: Serialize>(value: &T) -> Result<String> {
+    serde_json::to_string(value).map_err(|e| Error::Internal(e.to_string()))
 }
 
 async fn produce(
+    connection: Arc<Connection>,
     tx: &mpsc::Sender<Queued>,
     session: Option<String>,
     from: Option<String>,
@@ -141,9 +150,9 @@ async fn produce(
         .as_deref()
         .map(serde_json::from_str)
         .transpose()
-        .map_err(|_| Error::Protocol("invalid watch cursor"))?;
+        .map_err(|_| Error::InvalidInput("invalid watch cursor".into()))?;
     let session = session.as_deref().map(id).transpose()?;
-    let client = client().await?;
+    let client = &connection.client;
     match session {
         Some(session) => {
             read(
@@ -159,28 +168,43 @@ async fn produce(
 }
 
 async fn listen(
+    pending: impl std::future::Future<Output = Result<Connection>>,
     session: Option<String>,
     from: Option<String>,
     callback: Callback<String>,
 ) -> std::result::Result<(), String> {
+    let connection = match pending.await {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            return callback
+                .call_async(json!({"type":"stream_error","message":e.to_string()}).to_string())
+                .await
+        }
+    };
+    let source = connection.clone();
     let (tx, mut rx) = mpsc::channel(QUEUE_SIZE);
     let reader = tokio_rt().spawn(async move {
         tokio::select! {
             biased;
             _ = tx.closed() => Ok(()),
-            result = produce(&tx, session, from) => result,
+            result = produce(source,&tx, session, from) => result,
         }
     });
     while let Some(item) = rx.recv().await {
+        if !connection.current() {
+            return Ok(());
+        }
         item.deliver(&callback).await?;
     }
-    // A terminal failure follows any queued good frames. Transient transport
-    // errors, gaps and era changes are already handled by miumiu-client.
+    // A terminal failure follows queued frames only for the current generation.
     let error = match reader.await {
         Ok(Ok(())) => return Ok(()),
         Ok(Err(error)) => error.to_string(),
         Err(error) => error.to_string(),
     };
+    if !connection.current() {
+        return Ok(());
+    }
     callback
         .call_async(json!({"type":"stream_error","message":error}).to_string())
         .await
@@ -192,12 +216,22 @@ pub(crate) fn start(
     callback: Callback<String>,
     cx: CallCx<'_>,
 ) -> Stop {
+    listen_until_stopped(
+        cx,
+        listen(current_host().connection(), session, from, callback),
+    )
+}
+
+pub(crate) fn listen_until_stopped(
+    cx: CallCx<'_>,
+    work: impl std::future::Future<Output = std::result::Result<(), String>> + 'static,
+) -> Stop {
     let (stop, stopped) = oneshot::channel();
     cx.start(async move {
         tokio::select! {
             biased;
             _ = stopped => {}
-            result = listen(session, from, callback) => {
+            result = work => {
                 if let Err(error) = result {
                     tracing::warn!(%error, "desktop watch callback failed");
                 }

@@ -3,7 +3,7 @@ name = "miumiu-native"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "MiuMiu NSH TSX native module bridge and local daemon host"
+description = "MiuMiu NSH TSX native module bridge and core supervisor"
 
 [dependencies]
 anyhow.workspace = true
@@ -19,8 +19,7 @@ tracing.workspace = true
 uuid = "1"
 
 [dev-dependencies]
-# tests/desktop_mvp.rs drives the compiled desktop/App.tsx headless against a fake daemon.
-axum = "0.8"
+# tests/desktop_mvp.rs drives the compiled desktop/App.tsx headless against a duplex RPC peer.
 nsh-base.workspace = true
 # tests/desktop_locales.rs reads locales/ with the build's own reader and checks.
 nsh-bundler = { workspace = true, features = ["bundle"] }

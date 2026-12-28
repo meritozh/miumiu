@@ -36,12 +36,12 @@ test("a failed PUT and refresh keep the workspace and pause writes until recover
   let reads = 0;
   const sync = layoutPersistence({
     async readLayout() {
-      if (++reads === 2) throw new Error("HTTP 503: offline");
+      if (++reads === 2) throw Object.assign(new Error("offline"), { code: "Unavailable" });
       return { format: LAYOUT_FORMAT, revision: reads, value: remote };
     },
     async putLayout(revision) {
       writes.push(revision);
-      if (writes.length === 1) throw new Error("HTTP 503: offline");
+      if (writes.length === 1) throw Object.assign(new Error("offline"), { code: "Unavailable" });
       return { revision: revision + 1 };
     },
     async deleteLayout() { throw new Error("unexpected DELETE"); },

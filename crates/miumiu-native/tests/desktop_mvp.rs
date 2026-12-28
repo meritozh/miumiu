@@ -1,30 +1,22 @@
 #![cfg(target_os = "macos")]
 //! Run the production TSX bundle through the real NSH bindings and client.
-//! The loopback peer checks the handshake and all authenticated requests.
-mod v2;
+//! The duplex peer uses the real handshake, typed requests and stream credits.
+mod rpc;
 
-use axum::{
-    extract::{Path as Id, Query, RawQuery, State},
-    http::StatusCode,
-    response::{sse::Event, IntoResponse, Response, Sse},
-    routing::{get, post},
-    Json, Router,
-};
 use futures::{stream, StreamExt};
-use miumiu_client::{Forget, WorkspaceFilesQuery};
+use miumiu_client::{self as wire, rpc::*};
 use nsh_core::geometry::{size, Edges, Points};
 use nsh_core::platform::{Environment, Idiom, Os};
 use nsh_engine::{Bundle, EngineConfig};
 use nsh_testing::Headless;
+use rpc::fixture;
 use serde_json::{json, Value};
 use std::{
-    convert::Infallible,
     path::Path,
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 use tokio::sync::broadcast;
-use v2::fixture;
 
 const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -77,7 +69,7 @@ struct Peer {
     watch: Value,
     inbox_tx: broadcast::Sender<Value>,
     watch_tx: broadcast::Sender<Value>,
-    watch_queries: Vec<Option<String>>,
+    watch_queries: Vec<Option<wire::Cursor>>,
     requests: Vec<(String, Value)>,
     memory: Vec<Value>,
     layout: Option<Value>,
@@ -150,299 +142,250 @@ impl Peer {
     }
 }
 
-fn events(start: Value, rx: broadcast::Receiver<Value>) -> Response {
-    let live = stream::unfold(rx, |mut rx| async move {
-        let frame = rx.recv().await.ok()?;
-        Some((frame, rx))
-    });
-    let all = stream::once(async { start })
-        .chain(live)
-        .map(|frame| Ok::<_, Infallible>(Event::default().data(frame.to_string())));
-    Sse::new(all).into_response()
+fn routes(peer: Shared) -> rpc::Fake {
+    let state = peer.clone();
+    let mut fake = rpc::Fake::commands(move |request| state.lock().unwrap().dispatch(request));
+    if peer.lock().unwrap().setup {
+        fake.phase = CorePhase::Setup {
+            reason: "setup".into(),
+        };
+    }
+    fake.watches(move |topic| {
+        let mut p = peer.lock().unwrap();
+        let (start, rx) = match topic {
+            StreamTopic::InboxWatch { .. } => (p.inbox.clone(), p.inbox_tx.subscribe()),
+            StreamTopic::SessionWatch { session_id, from } => {
+                p.watch_queries.push(from);
+                let mut start = p.watch.clone();
+                if session_id.to_string() == FORK {
+                    let branch = &p.bootstrap["sessions"][1];
+                    start["data"]["head"] = branch["head"].clone();
+                    start["cursor"] = branch["through"].clone();
+                    start["data"]["entries"]
+                        .as_array_mut()
+                        .unwrap()
+                        .truncate(branch["through"].as_u64().unwrap() as usize);
+                    start["data"]["draft"] = Value::Null;
+                }
+                (start, p.watch_tx.subscribe())
+            }
+        };
+        let live = stream::unfold(rx, |mut rx| async move {
+            let frame = rx.recv().await.ok()?;
+            Some((frame, rx))
+        });
+        stream::iter([start]).chain(live).map(rpc::event).boxed()
+    })
 }
 
-async fn watch(
-    State(peer): State<Shared>,
-    Id(id): Id<String>,
-    RawQuery(query): RawQuery,
-) -> Response {
-    let mut p = peer.lock().unwrap();
-    p.watch_queries.push(query);
-    let mut start = p.watch.clone();
-    if id == FORK {
-        let branch = &p.bootstrap["sessions"][1];
-        start["data"]["head"] = branch["head"].clone();
-        start["cursor"] = branch["through"].clone();
-        start["data"]["entries"]
+fn decode<T: serde::de::DeserializeOwned>(v: &Value) -> T {
+    serde_json::from_value(v.clone()).unwrap()
+}
+
+impl Peer {
+    fn dispatch(&mut self, request: Request) -> Reply<Response> {
+        use base64::Engine;
+        Ok(match request {
+            Request::SetupStatus => Response::SetupStatus(SetupStatus {
+                data_root: self.bootstrap["dataRoot"].as_str().unwrap().into(),
+                needs_setup: self.setup,
+                language: Language::System,
+                appearance: "system".into(),
+                setup_providers: decode(
+                    &json!([{"id":"openai","label":"Offline","usesSubscription":false,
+                    "defaultBaseUrl":"http://127.0.0.1","defaultModel":"fixture"}]),
+                ),
+            }),
+            Request::ApplySetup(body) => {
+                self.record("setup", json!(body));
+                self.setup = false;
+                Response::Setup(wire::SetupResponse {
+                    saved: true,
+                    restart_required: false,
+                })
+            }
+            Request::Bootstrap => {
+                Response::Bootstrap(Box::new(convert::bootstrap(decode(&self.bootstrap))))
+            }
+            Request::GetSettings => Response::Settings(convert::settings(decode(&self.settings))?),
+            Request::UpdateSettings(patch) => {
+                let body = json!(convert::patch(patch)?);
+                for (k, v) in body.as_object().unwrap() {
+                    self.settings[k] = v.clone();
+                }
+                self.record("settings", body);
+                Response::SettingsUpdated {
+                    saved: true,
+                    settings: convert::settings(decode(&self.settings))?,
+                    restart_required: false,
+                }
+            }
+            Request::SetChatRoute(primary) => {
+                self.record(
+                    "route",
+                    json!(convert::route_request(ModelRoute {
+                        provider: primary.provider.clone(),
+                        model: primary.model.clone(),
+                        reasoning_effort: primary.reasoning_effort
+                    })),
+                );
+                Response::ChatRoute(Route {
+                    primary,
+                    fallbacks: vec![],
+                })
+            }
+            Request::ListSessions => Response::Sessions(
+                decode::<Vec<wire::Session>>(&self.bootstrap["sessions"])
+                    .into_iter()
+                    .map(convert::session)
+                    .collect(),
+            ),
+            Request::OpenSession(body) => self.open(json!(convert::open(body))),
+            Request::GetSession { session_id } => {
+                let row = self.bootstrap["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|s| s["head"]["id"] == json!(session_id))
+                    .unwrap();
+                Response::Session(convert::session(decode(row)))
+            }
+            Request::ReadSessionBlob { session_id, key } => {
+                self.record("blob", json!([session_id, key]));
+                Response::Blob(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(PNG)
+                        .unwrap(),
+                )
+            }
+            Request::SubmitGate { id, command } => {
+                self.gate(id.to_string(), rpc::answer(command))?
+            }
+            Request::ChangeMode { mode, .. } => {
+                self.bootstrap["sessions"][0]["mode"]["interaction"] = json!(mode.interaction);
+                self.record("mode", json!(mode));
+                Response::ModeChange(ModeChange::Applied)
+            }
+            Request::StopTurn { session_id } => {
+                self.record("stop", json!(session_id));
+                self.stopped();
+                Response::Unit
+            }
+            Request::SendInput { input, .. } => {
+                self.bootstrap["sessions"][0]["pending"] = json!([input.receipt_id]);
+                self.record("input", rpc::input(input));
+                Response::Receipt(Receipt::Pending)
+            }
+            Request::WithdrawInput { receipt_id, .. } => {
+                self.record("withdraw", json!({"receiptId":receipt_id}));
+                self.bootstrap["sessions"][0]["pending"] = json!([]);
+                Response::Unit
+            }
+            Request::ListProjects => Response::Projects(
+                decode::<Vec<wire::Project>>(&self.bootstrap["projects"])
+                    .into_iter()
+                    .map(convert::project)
+                    .collect(),
+            ),
+            Request::CreateProject(body) => {
+                let project = json!({"id":"trip","name":body.name,"revision":1,"createdAtTs":7,"updatedAtTs":7});
+                self.bootstrap["projects"] = json!([project]);
+                Response::Project(convert::project(decode(&project)))
+            }
+            Request::WorkspaceFiles(q) => {
+                let files = ["notes.md", "guide.pdf"]
+                    .into_iter()
+                    .filter(|f| f.contains(q.query.as_deref().unwrap_or("")))
+                    .map(String::from)
+                    .collect();
+                Response::WorkspaceFiles(wire::WorkspaceFiles { files })
+            }
+            Request::ListMemories(_) => Response::Memories(decode(
+                &json!({"memories":self.memory,"next":null,"distillation":"active"}),
+            )),
+            Request::ForgetMemory { body, .. } => {
+                self.record("forget", json!(body));
+                Response::Memory(decode(&self.memory.remove(0)))
+            }
+            Request::ReadLayout => {
+                let layout: wire::DesktopLayout = decode(
+                    self.layout
+                        .as_ref()
+                        .ok_or_else(|| RpcError::NotFound("layout absent".into()))?,
+                );
+                Response::Layout {
+                    format: layout.format,
+                    revision: layout.revision,
+                    value: convert::json(&layout.value)?,
+                }
+            }
+            Request::PutLayout {
+                format,
+                expected_revision,
+                value,
+            } => {
+                self.record("layout",json!({"format":format,"expectedRevision":expected_revision,"value":serde_json::from_slice::<Value>(&value.0).unwrap()}));
+                Response::Revision(8)
+            }
+            _ => panic!("unexpected desktop command"),
+        })
+    }
+
+    fn open(&mut self, body: Value) -> Response {
+        let mut fork = self.bootstrap["sessions"][0].clone();
+        fork["head"]["id"] = json!(FORK);
+        fork["head"]["forkedFrom"] = body["fork"].clone();
+        if body["fork"].is_object() && body["fork"]["at"].is_null() {
+            fork["head"]["forkedFrom"]["at"] = json!(0);
+        }
+        if !body["options"].is_null() {
+            fork["head"]["projectId"] = body["options"]["projectId"].clone();
+        }
+        fork["through"] = json!(body["fork"]["at"].as_u64().unwrap_or(0));
+        if fork["through"] == 0 {
+            fork["lastTurn"] = json!(0);
+            fork["state"] = Value::Null;
+        }
+        fork["root"] = json!(FORK);
+        fork["title"] = json!("Branch");
+        self.record("open", body);
+        self.bootstrap["sessions"] = json!([self.bootstrap["sessions"][0], fork]);
+        Response::SessionOpened(FORK.parse().unwrap())
+    }
+    fn gate(&mut self, id: String, body: Value) -> Reply<Response> {
+        self.record(&id, body.clone());
+        let mut gate = self.inbox["data"]["gates"][0].clone();
+        if body["kind"] == "answer" && body["revision"] != gate["revision"] {
+            return Err(RpcError::Conflict {
+                message: "stale".into(),
+                revision: gate["revision"].as_u64(),
+            });
+        }
+        gate["closed"] = json!(true);
+        let mut frame = self.inbox.clone();
+        frame["previous"] = frame["cursor"].clone();
+        frame["cursor"] = json!(frame["cursor"].as_u64().unwrap() + 1);
+        frame["data"]["gates"] = json!([gate]);
+        self.inbox["cursor"] = frame["cursor"].clone();
+        self.inbox["data"]["gates"] = json!([]);
+        self.inbox_tx.send(frame).unwrap();
+        let delta = fixture()["delta"].clone();
+        self.watch["data"]["entries"]
             .as_array_mut()
             .unwrap()
-            .truncate(branch["through"].as_u64().unwrap() as usize);
-        start["data"]["draft"] = Value::Null;
+            .extend_from_slice(delta["data"]["entries"].as_array().unwrap());
+        self.watch["cursor"] = delta["cursor"].clone();
+        self.bootstrap["sessions"][0]["through"] = delta["cursor"].clone();
+        self.watch_tx.send(delta).unwrap();
+        self.stopped();
+        Ok(Response::Unit)
     }
-    events(start, p.watch_tx.subscribe())
-}
-
-async fn inbox(State(peer): State<Shared>) -> Response {
-    let p = peer.lock().unwrap();
-    events(p.inbox.clone(), p.inbox_tx.subscribe())
-}
-
-async fn setup(State(peer): State<Shared>, Json(body): Json<Value>) -> Json<Value> {
-    let mut p = peer.lock().unwrap();
-    p.record("setup", body);
-    p.setup = false;
-    Json(json!({"saved":true}))
-}
-
-async fn open(State(peer): State<Shared>, Json(body): Json<Value>) -> Json<Value> {
-    let mut p = peer.lock().unwrap();
-    let mut fork = p.bootstrap["sessions"][0].clone();
-    fork["head"]["id"] = json!(FORK);
-    fork["head"]["forkedFrom"] = body["fork"].clone();
-    if body["fork"].is_object() && body["fork"]["at"].is_null() {
-        fork["head"]["forkedFrom"]["at"] = json!(0);
-    }
-    if !body["options"].is_null() {
-        fork["head"]["projectId"] = body["options"]["projectId"].clone();
-    }
-    fork["through"] = json!(body["fork"]["at"].as_u64().unwrap_or(0));
-    if fork["through"] == 0 {
-        fork["lastTurn"] = json!(0);
-        fork["state"] = Value::Null;
-    }
-    fork["root"] = json!(FORK);
-    fork["title"] = json!("Branch");
-    p.record("open", body);
-    p.bootstrap["sessions"] = json!([p.bootstrap["sessions"][0], fork]);
-    Json(json!(FORK))
-}
-
-async fn settings(State(peer): State<Shared>, Json(body): Json<Value>) -> Json<Value> {
-    let mut p = peer.lock().unwrap();
-    for (k, v) in body.as_object().unwrap() {
-        p.settings[k] = v.clone();
-    }
-    p.record("settings", body);
-    Json(json!({"saved":true,"settings":p.settings,"restartRequired":false}))
-}
-
-async fn gate(State(peer): State<Shared>, Id(id): Id<String>, Json(body): Json<Value>) -> Response {
-    let mut p = peer.lock().unwrap();
-    p.record(&id, body.clone());
-    let mut gate = p.inbox["data"]["gates"][0].clone();
-    if body["kind"] == "answer" && body["revision"] != gate["revision"] {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({"error":"stale","revision":gate["revision"]})),
-        )
-            .into_response();
-    }
-    gate["closed"] = json!(true);
-    let mut frame = p.inbox.clone();
-    frame["previous"] = frame["cursor"].clone();
-    frame["cursor"] = json!(frame["cursor"].as_u64().unwrap() + 1);
-    frame["data"]["gates"] = json!([gate]);
-    p.inbox["cursor"] = frame["cursor"].clone();
-    p.inbox["data"]["gates"] = json!([]);
-    p.inbox_tx.send(frame).unwrap();
-    let delta = fixture()["delta"].clone();
-    p.watch["data"]["entries"]
-        .as_array_mut()
-        .unwrap()
-        .extend_from_slice(delta["data"]["entries"].as_array().unwrap());
-    p.watch["cursor"] = delta["cursor"].clone();
-    p.bootstrap["sessions"][0]["through"] = delta["cursor"].clone();
-    p.watch_tx.send(delta).unwrap();
-    p.stopped();
-    Json(Value::Null).into_response()
-}
-
-async fn setup_status(State(peer): State<Shared>) -> Json<Value> {
-    let p = peer.lock().unwrap();
-    Json(json!({
-        "apiVersion": miumiu_client::API_VERSION,
-        "dataRoot": p.bootstrap["dataRoot"],
-        "needsSetup": p.setup,
-        "setupProviders": [{
-            "id": "openai", "label": "Offline", "usesSubscription": false,
-            "defaultBaseUrl": "http://127.0.0.1", "defaultModel": "fixture"
-        }]
-    }))
-}
-
-fn control_routes() -> Router<Shared> {
-    Router::new()
-        .route(
-            "/v2/bootstrap",
-            get(|State(p): State<Shared>| async move { Json(p.lock().unwrap().bootstrap.clone()) }),
-        )
-        .route("/v2/setup/status", get(setup_status))
-        .route("/v2/setup", post(setup))
-        .route(
-            "/v2/settings",
-            get(|State(p): State<Shared>| async move { Json(p.lock().unwrap().settings.clone()) })
-                .post(settings),
-        )
-        .route(
-            "/v2/settings/chat-route",
-            post(
-                |State(p): State<Shared>, Json(body): Json<Value>| async move {
-                    p.lock().unwrap().record("route", body.clone());
-                    Json(body)
-                },
-            ),
-        )
-}
-
-fn session_routes() -> Router<Shared> {
-    Router::new()
-        .route(
-            "/v2/sessions",
-            get(|State(p): State<Shared>| async move {
-                Json(p.lock().unwrap().bootstrap["sessions"].clone())
-            })
-            .post(open),
-        )
-        .route(
-            "/v2/sessions/{id}",
-            get(|State(p): State<Shared>, Id(id): Id<String>| async move {
-                let p = p.lock().unwrap();
-                Json(
-                    p.bootstrap["sessions"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .find(|s| s["head"]["id"] == id)
-                        .unwrap()
-                        .clone(),
-                )
-            }),
-        )
-        .route(
-            "/v2/sessions/{id}/blobs/{key}",
-            get(|State(p): State<Shared>, Id((id, key)): Id<(String, String)>| async move {
-                use base64::Engine;
-                p.lock().unwrap().record("blob", json!([id, key]));
-                base64::engine::general_purpose::STANDARD.decode(PNG).unwrap()
-            }),
-        )
-        .route("/v2/sessions/{id}/watch", get(watch))
-        .route("/v2/inbox/watch", get(inbox))
-        .route("/v2/gates/{id}", post(gate))
-}
-
-fn turn_routes() -> Router<Shared> {
-    Router::new()
-        .route(
-            "/v2/sessions/{id}/mode",
-            post(
-                |State(p): State<Shared>, Json(body): Json<Value>| async move {
-                    let mut peer = p.lock().unwrap();
-                    peer.bootstrap["sessions"][0]["mode"]["interaction"] =
-                        body["interaction"].clone();
-                    peer.record("mode", body);
-                    Json(json!({"kind":"applied"}))
-                },
-            ),
-        )
-        .route(
-            "/v2/sessions/{id}/stop",
-            post(|State(p): State<Shared>, Id(id): Id<String>| async move {
-                let mut peer = p.lock().unwrap();
-                peer.record("stop", json!(id));
-                peer.stopped();
-                Json(Value::Null)
-            }),
-        )
-        .route(
-            "/v2/sessions/{id}/input",
-            post(
-                |State(p): State<Shared>, Json(body): Json<Value>| async move {
-                    let mut peer = p.lock().unwrap();
-                    peer.record("input", body.clone());
-                    peer.bootstrap["sessions"][0]["pending"] = json!([body["receiptId"]]);
-                    Json(json!({"status":"pending"}))
-                },
-            ),
-        )
-        .route(
-            "/v2/sessions/{id}/withdraw",
-            post(
-                |State(p): State<Shared>, Json(body): Json<Value>| async move {
-                    let mut peer = p.lock().unwrap();
-                    peer.record("withdraw", body);
-                    peer.bootstrap["sessions"][0]["pending"] = json!([]);
-                    Json(Value::Null)
-                },
-            ),
-        )
-}
-
-async fn create_project(State(peer): State<Shared>, Json(body): Json<Value>) -> Json<Value> {
-    let project = json!({
-        "id": "trip", "name": body["name"], "revision": 1,
-        "createdAtTs": 7, "updatedAtTs": 7
-    });
-    peer.lock().unwrap().bootstrap["projects"] = json!([project]);
-    Json(project)
-}
-
-async fn workspace_files(Query(q): Query<WorkspaceFilesQuery>) -> Json<Value> {
-    let files: Vec<_> = ["notes.md", "guide.pdf"]
-        .into_iter()
-        .filter(|f| f.contains(q.query.as_deref().unwrap_or("")))
-        .collect();
-    Json(json!({ "files": files }))
-}
-
-async fn memories(State(peer): State<Shared>) -> Json<Value> {
-    let p = peer.lock().unwrap();
-    Json(json!({ "memories": p.memory, "next": null, "distillation": "active" }))
-}
-
-async fn forget(State(peer): State<Shared>, Query(q): Query<Forget>) -> Json<Value> {
-    let mut p = peer.lock().unwrap();
-    p.record("forget", json!(q));
-    Json(p.memory.remove(0))
-}
-
-async fn read_layout(State(peer): State<Shared>) -> Result<Json<Value>, StatusCode> {
-    peer.lock()
-        .unwrap()
-        .layout
-        .clone()
-        .map(Json)
-        .ok_or(StatusCode::NOT_FOUND)
-}
-
-async fn put_layout(State(peer): State<Shared>, Json(body): Json<Value>) -> Json<Value> {
-    peer.lock().unwrap().record("layout", body);
-    Json(json!({ "revision": 8 }))
-}
-
-fn routes(peer: Shared) -> Router {
-    Router::new()
-        .merge(control_routes())
-        .merge(session_routes())
-        .merge(turn_routes())
-        .route(
-            "/v2/projects",
-            get(|State(p): State<Shared>| async move {
-                Json(p.lock().unwrap().bootstrap["projects"].clone())
-            })
-            .post(create_project),
-        )
-        .route("/v2/workspace/files", get(workspace_files))
-        .route("/v2/memory", get(memories))
-        .route("/v2/memory/{id}", axum::routing::delete(forget))
-        .route("/v2/ui/layout", get(read_layout).put(put_layout))
-        .with_state(peer)
 }
 
 fn run(configure: impl FnOnce(&mut Peer), check: impl FnOnce(&mut Headless, Shared)) {
     let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut peer = None;
-    let (_temp, _runtime) = v2::serve(|paths| {
+    let (_temp, _runtime) = rpc::serve(|paths| {
         let mut data = Peer::new(&paths.root);
         configure(&mut data);
         std::fs::write(Path::new(&paths.root).join("note.txt"), "hi").unwrap();
@@ -699,15 +642,27 @@ fn picking_a_screenshot_outside_the_workspace_freezes_only_selected_bytes() {
             let desktop = tempfile::tempdir().unwrap();
             let screenshot = desktop.path().join("screenshot.png");
             use base64::Engine;
-            std::fs::write(&screenshot, base64::engine::general_purpose::STANDARD.decode(PNG).unwrap()).unwrap();
+            std::fs::write(
+                &screenshot,
+                base64::engine::general_purpose::STANDARD
+                    .decode(PNG)
+                    .unwrap(),
+            )
+            .unwrap();
             app.on_open_dialog(vec![screenshot.clone()]).unwrap();
             app.wait_press("id:attach-btn");
-            app.wait_for("id:pending-attachment-screenshot.png").unwrap();
+            app.wait_for("id:pending-attachment-screenshot.png")
+                .unwrap();
             std::fs::write(&screenshot, "replacement").unwrap();
             app.wait_press("id:send-btn");
             app.wait_for("id:queued-input-withdraw").unwrap();
             let p = peer.lock().unwrap();
-            let input = &p.requests.iter().find(|(name, _)| name == "input").unwrap().1;
+            let input = &p
+                .requests
+                .iter()
+                .find(|(name, _)| name == "input")
+                .unwrap()
+                .1;
             assert_eq!(input["parts"], json!([{"kind":"image","base64":PNG}]));
         },
     );
@@ -724,13 +679,17 @@ fn sent_images_use_the_session_blob_and_show_a_localized_decode_failure() {
         },
         |app, peer| {
             app.wait_for(&format!("id:sent-image-{blob}")).unwrap();
-            assert_eq!(peer.lock().unwrap().requests, [("blob".into(), json!([SID, blob]))]);
+            assert_eq!(
+                peer.lock().unwrap().requests,
+                [("blob".into(), json!([SID, blob]))]
+            );
             // Headless only fails the exact source named here. This also
             // checks the MIME type and bytes mounted on the image view.
             let source = nsh_core::ImageSource {
                 uri: format!("data:image/png;base64,{PNG}").into(),
                 ..Default::default()
-            }.inline();
+            }
+            .inline();
             app.fail_images(&source.uri).unwrap();
             app.wait_for("Image preview unavailable.").unwrap();
             assert!(app.screen().file_requests().is_empty());

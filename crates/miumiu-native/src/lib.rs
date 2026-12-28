@@ -1,8 +1,8 @@
-//! NSH desktop bindings for the shared daemon client and local file dialogs.
+//! NSH desktop bindings for the private RPC client and local file dialogs.
 
 mod files;
 mod host;
-mod v2;
+mod rpc;
 
 use files::{attachments_from_paths, read_image_data_url, resolve_confined_open_path};
 pub use host::LocalDaemonHost;
@@ -49,96 +49,129 @@ pub fn native(registry: &mut Registry) {
     registry.module::<MiuMiuNative>();
 }
 
-/// Native daemon & desktop helpers exposed to MiuMiu TSX (`import { MiuMiuNative } from "miumiu/native"`).
-/// API 4 command results are JSON strings. HTTP rejections expose status and revision.
+/// Native core & desktop helpers exposed to MiuMiu TSX (`import { MiuMiuNative } from "miumiu/native"`).
+/// Command results are JSON strings. RPC rejections expose code and revision.
 #[module]
 pub struct MiuMiuNative;
 
 #[module]
 impl MiuMiuNative {
-    /// Connect to API 4 and read ControlStatus, including onboarding choices.
+    /// Start once and return the current generation and phase.
+    pub fn core_status() -> Later<String> {
+        rpc::json(async { current_host().start(false).await })
+    }
+
+    /// Observe the initial state and subsequent transitions until stopped.
+    pub fn watch_core(on_event: Callback<String>, cx: CallCx<'_>) -> Stop {
+        let host = current_host();
+        rpc::watch::listen_until_stopped(cx, async move {
+            use futures::StreamExt;
+            let mut statuses = std::pin::pin!(host.statuses());
+            while let Some(status) = statuses.next().await {
+                on_event
+                    .call_async(serde_json::to_string(&status).map_err(|e| e.to_string())?)
+                    .await?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Drain and reap this generation before launching the next one.
+    pub fn restart_core() -> Later<String> {
+        rpc::json(async { current_host().start(true).await })
+    }
+
+    /// Resolve only after shutdown or reject at the native deadline.
+    pub fn shutdown_core() -> Later<String> {
+        rpc::json(async { current_host().shutdown().await })
+    }
+
+    /// Only invoked after explicit confirmation in Recovery.
+    pub fn reset_state() -> Later<String> {
+        rpc::json(async { current_host().reset().await })
+    }
+
+    /// Read ControlStatus, including onboarding choices.
     pub fn setup_status() -> Later<String> {
-        v2::command(async { v2::client().await?.setup_status().await })
+        rpc::command(|client| async move { client.setup_status().await })
     }
 
     /// Save a SetupRequest and return SetupResponse with the restart requirement.
     pub fn apply_setup(request_json: String) -> Later<String> {
-        v2::request(request_json, |client, body| async move {
-            client.setup(&body).await
-        })
+        rpc::configure(Some(request_json))
     }
 
     /// Defer provider setup and return SetupResponse.
     pub fn skip_onboarding() -> Later<String> {
-        v2::command(async { v2::client().await?.skip_setup().await })
+        rpc::configure(None)
     }
 
     /// Read the active route, workspace, projects, sessions and available models as Bootstrap.
     pub fn bootstrap() -> Later<String> {
-        v2::command(async { v2::client().await?.bootstrap().await })
+        rpc::command(|client| async move { client.bootstrap().await })
     }
 
     /// Read persisted settings and masked provider details as SettingsSnapshot.
     pub fn settings() -> Later<String> {
-        v2::command(async { v2::client().await?.settings().await })
+        rpc::command(|client| async move { client.settings().await })
     }
 
     /// Apply an UpdateSettingsRequest and return UpdateSettingsResponse.
     pub fn update_settings(request_json: String) -> Later<String> {
-        v2::request(request_json, |client, body| async move {
+        rpc::request(request_json, |client, body| async move {
             client.update_settings(&body).await
         })
     }
 
     /// Select the live chat route with ModelRouteRequest. Returns RouteConfig.
     pub fn set_chat_route(request_json: String) -> Later<String> {
-        v2::request(request_json, |client, body| async move {
+        rpc::request(request_json, |client, body| async move {
             client.set_chat_route(&body).await
         })
     }
 
     /// List ModelSummary records, optionally filtered by provider.
     pub fn catalog(provider: Option<String>) -> Later<String> {
-        v2::command(async move { v2::client().await?.catalog(provider.as_deref()).await })
+        rpc::command(move |client| async move { client.catalog(provider.as_deref()).await })
     }
 
     /// Refresh the catalog and return CatalogDiff.
     pub fn refresh_catalog() -> Later<String> {
-        v2::command(async { v2::client().await?.refresh_catalog().await })
+        rpc::command(|client| async move { client.refresh_catalog().await })
     }
 
     /// Compare the local and remote catalogs without applying the diff.
     pub fn diff_catalog() -> Later<String> {
-        v2::command(async { v2::client().await?.diff_catalog().await })
+        rpc::command(|client| async move { client.diff_catalog().await })
     }
 
     /// Reset the local model catalog.
     pub fn reset_catalog() -> Later<String> {
-        v2::command(async { v2::client().await?.reset_catalog().await })
+        rpc::command(|client| async move { client.reset_catalog().await })
     }
 
     /// Read projects with their current revisions.
     pub fn list_projects() -> Later<String> {
-        v2::command(async { v2::client().await?.projects().await })
+        rpc::command(|client| async move { client.projects().await })
     }
 
     /// Create a Project from CreateProjectRequest.
     pub fn create_project(request_json: String) -> Later<String> {
-        v2::request(request_json, |client, body| async move {
+        rpc::request(request_json, |client, body| async move {
             client.create_project(&body).await
         })
     }
 
     /// Apply PatchProject with its expectedRevision and return the saved Project.
     pub fn update_project(project_id: String, patch_json: String) -> Later<String> {
-        v2::request(patch_json, move |client, patch| async move {
+        rpc::request(patch_json, move |client, patch| async move {
             client.update_project(&project_id, &patch).await
         })
     }
 
     /// Delete the project with Expected JSON {expectedRevision} and return Revision.
     pub fn delete_project(project_id: String, expected_json: String) -> Later<String> {
-        v2::request(
+        rpc::request(
             expected_json,
             move |client, body: miumiu_client::Expected| async move {
                 client
@@ -150,19 +183,19 @@ impl MiuMiuNative {
 
     /// Read the saved DesktopLayout including its format and revision.
     pub fn read_layout() -> Later<String> {
-        v2::command(async { v2::client().await?.layout().await })
+        rpc::command(|client| async move { client.layout().await })
     }
 
     /// Save PutDesktopLayout against its expectedRevision and return Revision.
     pub fn put_layout(request_json: String) -> Later<String> {
-        v2::request(request_json, |client, body| async move {
+        rpc::request(request_json, |client, body| async move {
             client.put_layout(&body).await
         })
     }
 
     /// Clear the layout with Expected JSON {expectedRevision} and return Revision.
     pub fn delete_layout(expected_json: String) -> Later<String> {
-        v2::request(
+        rpc::request(
             expected_json,
             |client, body: miumiu_client::Expected| async move {
                 client.delete_layout(body.expected_revision).await
@@ -172,99 +205,99 @@ impl MiuMiuNative {
 
     /// List WorkspaceFiles scoped by WorkspaceFilesQuery.
     pub fn workspace_files(query_json: String) -> Later<String> {
-        v2::request(query_json, |client, query| async move {
+        rpc::request(query_json, |client, query| async move {
             client.workspace_files(&query).await
         })
     }
 
     /// List saved external agent profiles, including those awaiting restart.
     pub fn list_profiles() -> Later<String> {
-        v2::command(async { v2::client().await?.profiles().await })
+        rpc::command(|client| async move { client.profiles().await })
     }
 
     /// Persist a Profile and return SetupResponse with the restart requirement.
     pub fn save_profile(profile_json: String) -> Later<String> {
-        v2::request(profile_json, |client, profile| async move {
+        rpc::request(profile_json, |client, profile| async move {
             client.save_profile(&profile).await
         })
     }
 
     /// List eligible agents and the modes they support.
     pub fn list_candidates() -> Later<String> {
-        v2::command(async { v2::client().await?.candidates().await })
+        rpc::command(|client| async move { client.candidates().await })
     }
 
     /// Read a MemoryPage using MemoryQuery filters and pagination.
     pub fn list_memories(query_json: String) -> Later<String> {
-        v2::request(query_json, |client, query| async move {
+        rpc::request(query_json, |client, query| async move {
             client.memories(&query).await
         })
     }
 
     /// Read MemoryDetail with the available evidence for a memory.
     pub fn memory(memory_id: String) -> Later<String> {
-        v2::command(async move {
-            let id = v2::id(&memory_id)?;
-            v2::client().await?.memory(id).await
+        rpc::command(move |client| async move {
+            let id = rpc::id(&memory_id)?;
+            client.memory(id).await
         })
     }
 
     /// Save an owner memory using Remember with a unique operation UUID.
     pub fn remember(request_json: String) -> Later<String> {
-        v2::request(request_json, |client, body| async move {
+        rpc::request(request_json, |client, body| async move {
             client.remember(&body).await
         })
     }
 
     /// Confirm the displayed proposal, optionally replacing its text.
     pub fn confirm_memory(memory_id: String, request_json: String) -> Later<String> {
-        v2::request_by_id(memory_id, request_json, |client, id, body| async move {
+        rpc::request_by_id(memory_id, request_json, |client, id, body| async move {
             client.confirm_memory(id, &body).await
         })
     }
 
     /// Apply Revise with operation and expectedRevision and return the saved Memory.
     pub fn revise_memory(memory_id: String, request_json: String) -> Later<String> {
-        v2::request_by_id(memory_id, request_json, |client, id, body| async move {
+        rpc::request_by_id(memory_id, request_json, |client, id, body| async move {
             client.revise(id, &body).await
         })
     }
 
     /// Apply Forget with operation and expectedRevision and return the retired Memory.
     pub fn forget_memory(memory_id: String, request_json: String) -> Later<String> {
-        v2::request_by_id(memory_id, request_json, |client, id, body| async move {
+        rpc::request_by_id(memory_id, request_json, |client, id, body| async move {
             client.forget(id, &body).await
         })
     }
 
     /// Clear distilled memories and return the count. Owner entries remain.
     pub fn clear_memory() -> Later<String> {
-        v2::command(async { v2::client().await?.clear_memory().await })
+        rpc::command(|client| async move { client.clear_memory().await })
     }
 
     /// List current Session summaries across projects.
     pub fn list_sessions() -> Later<String> {
-        v2::command(async { v2::client().await?.sessions().await })
+        rpc::command(|client| async move { client.sessions().await })
     }
 
     /// Open or fork at a visible entry using the client's Open contract.
     pub fn open_session(request_json: String) -> Later<String> {
-        v2::request(request_json, |client, body| async move {
+        rpc::request(request_json, |client, body| async move {
             client.open(&body).await
         })
     }
 
     /// Read a Session with its frozen head and current turn state.
     pub fn session(session_id: String) -> Later<String> {
-        v2::command(async move {
-            let id = v2::id(&session_id)?;
-            v2::client().await?.session(id).await
+        rpc::command(move |client| async move {
+            let id = rpc::id(&session_id)?;
+            client.session(id).await
         })
     }
 
     /// Apply Title JSON. Only an explicit null title clears the current title.
     pub fn set_session_title(session_id: String, title_json: String) -> Later<String> {
-        v2::request_by_id(
+        rpc::request_by_id(
             session_id,
             title_json,
             |client, id, body: miumiu_client::Title| async move {
@@ -275,71 +308,71 @@ impl MiuMiuNative {
 
     /// Read a History page using HistoryQuery with an exclusive before sequence.
     pub fn session_history(session_id: String, query_json: String) -> Later<String> {
-        v2::request_by_id(session_id, query_json, |client, id, query| async move {
+        rpc::request_by_id(session_id, query_json, |client, id, query| async move {
             client.history(id, &query).await
         })
     }
 
     /// A single receipt response. Turn progress belongs to watchSession.
     pub fn send_input(session_id: String, input_json: String) -> Later<String> {
-        v2::request_by_id(session_id, input_json, |client, id, input| async move {
-            client.input(id, &input).await
+        rpc::request_by_id(session_id, input_json, |client, id, input| async move {
+            client.input(id, rpc::input(input)?).await
         })
     }
 
     /// Withdraw a queued input by its receipt UUID.
     pub fn withdraw_input(session_id: String, receipt_id: String) -> Later<String> {
-        v2::command(async move {
-            let session = v2::id(&session_id)?;
-            let receipt = v2::id(&receipt_id)?;
-            v2::client().await?.withdraw(session, receipt).await
+        rpc::command(move |client| async move {
+            let session = rpc::id(&session_id)?;
+            let receipt = rpc::id(&receipt_id)?;
+            client.withdraw(session, receipt).await
         })
     }
 
     /// Request cancellation of the active turn in this session.
     pub fn stop_turn(session_id: String) -> Later<String> {
-        v2::command(async move {
-            let id = v2::id(&session_id)?;
-            v2::client().await?.stop(id).await
+        rpc::command(move |client| async move {
+            let id = rpc::id(&session_id)?;
+            client.stop(id).await
         })
     }
 
     /// Apply Mode within the current session ceiling.
     pub fn change_mode(session_id: String, mode_json: String) -> Later<String> {
-        v2::request_by_id(session_id, mode_json, |client, id, mode| async move {
+        rpc::request_by_id(session_id, mode_json, |client, id, mode| async move {
             client.change_mode(id, &mode).await
         })
     }
 
     /// Read the Purge preview and confirmation digest for the session tree.
     pub fn preview_purge(session_id: String) -> Later<String> {
-        v2::command(async move {
-            let id = v2::id(&session_id)?;
-            v2::client().await?.preview_purge(id).await
+        rpc::command(move |client| async move {
+            let id = rpc::id(&session_id)?;
+            client.preview_purge(id).await
         })
     }
 
     /// Confirm a purge with the preview digest. A stale digest requires a new preview.
     pub fn purge_session(session_id: String, digest: String) -> Later<String> {
-        v2::command(async move {
-            let id = v2::id(&session_id)?;
-            v2::client().await?.purge(id, digest).await
+        rpc::command(move |client| async move {
+            let id = rpc::id(&session_id)?;
+            client.purge(id, digest).await
         })
     }
 
     /// A JSON string of standard base64, scoped to a visible entry in this session.
     pub fn session_blob(session_id: String, key: String) -> Later<String> {
-        v2::command(async move {
+        rpc::command(move |client| async move {
             use base64::Engine;
-            let id = v2::id(&session_id)?;
-            let bytes = v2::client().await?.blob(id, &key).await?;
+            let id = rpc::id(&session_id)?;
+            let bytes = client.blob(id, &key).await?;
             Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
         })
     }
 
     /// Answer by displayed revision, or resolve an uncertain effect with evidence.
     pub fn submit_gate(gate_id: String, command_json: String) -> Later<String> {
-        v2::request_by_id(gate_id, command_json, |client, id, body| async move {
+        rpc::request_by_id(gate_id, command_json, |client, id, body| async move {
             client.gate(id, &body).await
         })
     }
@@ -352,7 +385,7 @@ impl MiuMiuNative {
         on_event: Callback<String>,
         cx: CallCx<'_>,
     ) -> Stop {
-        v2::watch::start(Some(session_id), from_json, on_event, cx)
+        rpc::watch::start(Some(session_id), from_json, on_event, cx)
     }
 
     /// Same subscription contract as watchSession, delivering InboxFrame JSON.
@@ -361,7 +394,7 @@ impl MiuMiuNative {
         on_event: Callback<String>,
         cx: CallCx<'_>,
     ) -> Stop {
-        v2::watch::start(None, from_json, on_event, cx)
+        rpc::watch::start(None, from_json, on_event, cx)
     }
 
     /// Capture selected images within the remaining input budget. The
@@ -373,10 +406,14 @@ impl MiuMiuNative {
             } else {
                 file_dialog().open_file().await?.into_iter().collect()
             };
-            tokio_rt().spawn_blocking(move || {
-                let refs = attachments_from_paths(paths, selected_image_bytes)?;
-                Ok::<_, anyhow::Error>(serde_json::to_string(&refs)?)
-            }).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
+            tokio_rt()
+                .spawn_blocking(move || {
+                    let refs = attachments_from_paths(paths, selected_image_bytes)?;
+                    Ok::<_, anyhow::Error>(serde_json::to_string(&refs)?)
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())
         })
     }
 
