@@ -51,19 +51,21 @@ function MemorySources(props: { memoryId: string; sources: MemorySourceView[] })
 }
 
 function MemoryRow(props: { memory: MemoryView }) {
-  const editing = signal(false);
+  // An inbox hint may replace the row while the owner is typing.
+  const editBase = signal<MemoryView | null>(null);
   const draft = signal("");
   const sources = signal<MemorySourceView[] | null>(null);
   const id = () => props.memory.id;
 
   const startEdit = () => {
     draft.set(props.memory.text);
-    editing.set(true);
+    editBase.set(props.memory);
   };
   const saveEdit = async () => {
     const text = draft().trim();
-    if (!text) return;
-    if (text === props.memory.text || (await editMemory(props.memory, text))) editing.set(false);
+    const base = editBase();
+    if (!text || !base) return;
+    if (text === base.text || (await editMemory(base, text))) editBase.set(null);
   };
   const toggleSources = async () => {
     if (sources()) {
@@ -77,7 +79,7 @@ function MemoryRow(props: { memory: MemoryView }) {
   return (
     <View testID={`memory-${id()}`} class="rounded-xl border border-border bg-background p-3 gap-2">
       <If
-        when={editing()}
+        when={editBase() !== null}
         else={<Text class="text-[13px] text-foreground">{props.memory.text}</Text>}
       >
         <Input
@@ -88,6 +90,9 @@ function MemoryRow(props: { memory: MemoryView }) {
           class={`min-h-[60px] ${INPUT_CLASS}`}
         />
       </If>
+      <If when={editBase() !== null && editBase()?.revision !== props.memory.revision}>
+        <Text class="text-[12px] text-muted-foreground">{t("memories.row.latest", { text: props.memory.text })}</Text>
+      </If>
       <View class="flex-row items-center justify-between">
         <Text class="text-[11px] text-muted-foreground">
           {t("memories.row.meta", {
@@ -96,7 +101,7 @@ function MemoryRow(props: { memory: MemoryView }) {
           })}
         </Text>
         <If
-          when={editing()}
+          when={editBase() !== null}
           else={
             <View class="flex-row items-center gap-1">
               <Button
@@ -129,7 +134,7 @@ function MemoryRow(props: { memory: MemoryView }) {
               label={t("common.cancel")}
               class={ROW_ACTION}
               textClass={ROW_ACTION_TEXT}
-              onPress={() => editing.set(false)}
+              onPress={() => editBase.set(null)}
             />
             <Button
               testID={`memory-save-btn-${id()}`}
@@ -171,7 +176,7 @@ function MemorySection(props: { memoryClass: MemoryClass }) {
   );
 }
 
-/** The owner's memories: personal and knowledge, distilled or hand-written (`/v1/memories`). */
+/** The owner's personal and knowledge memories, distilled or hand-written. */
 export function MemoriesView(props: { showChat: () => void }) {
   const newClass = signal<MemoryClass>("personal");
   const newText = signal("");

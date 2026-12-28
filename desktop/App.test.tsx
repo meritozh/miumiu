@@ -291,9 +291,9 @@ function createNativeStubs(opts: StubOptions) {
     getLoadedSessions: () => loadedSessions,
     getMemoryRequests: () => memoryRequests,
     getSettingsUpdates: () => settingsUpdates,
-    reviseMemoryElsewhere: (id: string) => {
+    reviseMemoryElsewhere: (id: string, text?: string) => {
       const target = memories.find(m => m.id === id);
-      if (target) target.revision += 1;
+      if (target) Object.assign(target, { revision: target.revision + 1, text: text ?? target.text });
     },
   };
 }
@@ -553,6 +553,27 @@ test("the memories view lists every page, and adds, edits, forgets and traces me
 
   await app.press("id:memories-back-btn");
   await app.waitFor("id:composer-input");
+});
+
+test("a memory refresh during an edit cannot advance the revision of the draft", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false });
+  await app.press("id:memories-btn");
+  await app.waitFor("id:memory-edit-btn-m1");
+  await app.press("id:memory-edit-btn-m1");
+  await app.clear("id:memory-edit-input-m1");
+  await app.type("id:memory-edit-input-m1", "My draft");
+  stubs.reviseMemoryElsewhere("m1", "Remote edit");
+  const refresh = inbox([], 1);
+  refresh.data.hints.memory++;
+  await app.host.send("inbox", refresh);
+  await app.waitFor("This memory changed while you were editing. The latest text is “Remote edit”. Cancel to reopen it.");
+  await app.press("id:memory-save-btn-m1");
+  await app.waitFor("This memory was just changed. The latest version is shown; try again.");
+  const patch = stubs.getMemoryRequests().find(r => r.method === "PATCH");
+  expect(patch?.body.expectedRevision).toBe(1);
+  expect(patch?.body.text).toBe("My draft");
+  await app.press("id:memory-cancel-btn-m1");
+  await app.waitFor("Remote edit");
 });
 
 test("the memories view says when distillation is not running", async () => {

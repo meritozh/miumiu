@@ -32,7 +32,6 @@ effort:
 errors:
   noChatModel: "还没有选择聊天模型。请在下方选择模型，或在设置中设定默认模型。"
   noProvider: "还没有配置模型供应商。请打开设置配置一个供应商。"
-  streamFailed: "流式响应失败"
   memoryNotEnabled: "这个 daemon 没有启用记忆（knowledge/memory）。"
   memoryPageRepeated: "daemon 重复返回了同一页记忆"
   memoryChanged: "这条记忆刚刚被改过，已显示最新的内容，请再试一次。"
@@ -293,6 +292,7 @@ memories:
     meta: "%{origin} · %{time}"
     sources: "来源"
     hideSources: "收起来源"
+    latest: "编辑期间这条记忆已更新为“%{text}”。取消后可重新编辑。"
     edit: "编辑"
     forget: "遗忘"
   sources:

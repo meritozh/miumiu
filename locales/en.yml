@@ -32,7 +32,6 @@ effort:
 errors:
   noChatModel: "No chat model selected yet. Choose a model below or set a default in Settings."
   noProvider: "No model provider configured yet. Open Settings to configure a provider."
-  streamFailed: "Stream failed"
   memoryNotEnabled: "This daemon doesn't have memory (knowledge/memory) enabled."
   memoryPageRepeated: "the daemon repeated a memory page"
   memoryChanged: "This memory was just changed. The latest version is shown; try again."
@@ -293,6 +292,7 @@ memories:
     meta: "%{origin} · %{time}"
     sources: "Sources"
     hideSources: "Hide sources"
+    latest: "This memory changed while you were editing. The latest text is “%{text}”. Cancel to reopen it."
     edit: "Edit"
     forget: "Forget"
   sources:
