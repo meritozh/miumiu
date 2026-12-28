@@ -1,22 +1,19 @@
-# 对话与会话
+# 会话与项目
 
-每个会话都有独立的消息队列和按顺序保存的历史。要换一个目标，可以新建会话。要保留已有讨论并尝试另一种做法，可以在桌面端选中一轮回答，从这里分叉。
+用 `miumiu chat` 开始交互，或用 `miumiu chat --message "列出待办"` 发送一条消息。`miumiu session list` 列出会话，`miumiu chat --session <UUID>` 继续已有会话。CLI 向忙碌会话发送消息会被拒绝。命令定义和发送逻辑见 `src/transport/cli.rs`、`src/transport/cli/chat.rs`。
 
-## 项目和工作区
+## 选择工作区
 
-在侧边栏创建项目，把相关会话放在一起。项目可设置共享说明和工作目录。未分组的会话在 Chats 中。检查器显示当前项目和工作区文件。
+创建会话时，显式指定的工作区优先，其次是项目的工作区，最后使用应用默认值。项目 ID 还决定哪些项目记忆可见。项目的增删改见 `src/daemon/v2/projects.rs`，工作区与提示组装见 `src/composition/application/session.rs`，记忆范围见 `crates/miumiu-core/src/alignment.rs`。
 
-每轮开始时，daemon 读取一次会话绑定的项目。提示词与文件、命令工具使用同一份项目快照。项目未指定目录时使用 daemon 的默认工作区，项目说明仍然有效。委派的子 Agent 继承本轮工作区。
+## 从历史分叉
 
-## 发送和停止
+1. 用 `miumiu session show <UUID>` 查看条目，向前翻页可加 `--before <序号>`。
+2. 选择已结束轮次的末尾条目，用 `miumiu session fork <UUID> --at <序号>` 保留截至该处的历史和原绑定。序号指条目位置，不是第几轮。
+3. 用新会话 ID 继续。原会话仍可独立使用。需要更换绑定的客户端可在 `POST /v2/sessions` 同时传 `fork` 与 `options`，由内核重新冻结会话头。
 
-- 在终端运行 `miumiu chat` 打开默认会话，或用 `miumiu chat --session <id>` 继续已有会话。输入 `/quit` 退出。
-- `POST /chat` 按会话和 `messageId` 识别重试。用同一标识重发相同内容会收到原运行的回执，内容不同则会收到冲突响应。首次提交通过 SSE 返回进度。
-- 一个会话同时只打开一轮。后续消息（`Followup`）排队等待，插入指令（`Steer`）由执行中的步骤按顺序领取。等待中的消息可撤回。各会话合计最多同时执行 20 轮，排队时不占名额。
-- 断开事件流后任务仍可运行。要取消正在执行的请求，使用停止按钮或 `POST /chat/{session_id}/cancel`。
+实现见 `src/transport/cli.rs`、`src/daemon/v2/sessions.rs`、`src/kernel/history.rs` 和 `src/kernel/mod.rs`。
 
-## 编辑、分叉和历史
+## 撤回、停止与清除
 
-编辑历史消息会从所选轮次截断当前会话，再发送修改后的内容。想保留原会话时，请使用分叉。桌面端通过 `POST /v1/sessions/{session_id}/fork` 提交 `upToRunId`，复制到该轮为止的完整轮次与工具结果，随后切换到新会话。
-
-模型窗口按会话恢复，压缩后从检查点和近期记录继续。可用 `miumiu context history <session>` 查看有序记录，用 `miumiu context source <session> <sequence>` 分页读原文。清空展示和永久清除的范围见[持久上下文与记忆](context-and-memory.md)。
+`withdraw` 撤回排队输入，`stop` 请求停止正在执行的轮次。已经发生的外部写入可能仍需在[收件箱](clients-and-daemon.md)核对。`miumiu session purge <UUID>` 先预览再确认，操作会影响有来源关系的记忆，独立分叉保留已复制的历史。详见 `src/daemon/v2/sessions.rs`、`src/kernel/tree/control.rs` 和 `crates/mmdb/src/store/purge.rs`。

@@ -1,92 +1,38 @@
-# 持久上下文与记忆
+# 上下文与记忆
 
-MiuMiu 通过内嵌的 MMDB 同时提供面向会话连续性的**持久上下文**与从对话中提炼的**记忆**。所有记录带有显式版本号与来源引用（`RecordPin`）。
+要跨会话保留一条约定，可直接写入记忆。要核实自动提议，先看来源，再确认当前版本。CLI 参数见 `src/transport/cli.rs`，桌面操作见 `desktop/src/components/MemoriesView.tsx`。
 
-## 持久上下文与会话连续性
-
-- **全量原文留痕**：daemon 会持久化用户原文、助手消息、工具调用与工具结果；工具调用与结果先落盘，再向模型提供受限视图。
-- **轮次**。聊天消息和直接工具调用各开一轮。委派的子 Agent 在自己的子会话里开一轮，来源是父会话中的工具调用。轮次关闭时记录状态、错误、用量和耗时。一个会话最多有一个未结束的轮次。上一轮还在运行、等待核对或等待投影时，后续消息排队，直接工具调用返回 409。重启后继续处理待核对和待投影的尝试。其余未结束轮次按已有结果或中断状态关闭，未取得结果的工具调用记为效果未知。
-- **记忆召回**：启用 `knowledge/memory` 后，每个轮次的第一个模型请求前带上记忆（`ContextCoordinator::memory_prefix`）：个人记忆按最近修订排序，全部注入，上限 `2 KiB`；知识记忆按与用户消息的词项匹配排序，补足到总计 `8 KiB`（含说明文字）。注入的文本只在请求里，不写进历史、通知或产物，也不算轮次的来源，所以修改、遗忘或清除记忆不影响任何已有回答。原生聊天只在这一轮实际所走的路由通过可信 provider 检查（`Registry::route_trusted`：路由链上的 provider 都是聊天所用的 provider 或列在 `llm.memoryInference.trustedProviders` 里）时才带个人记忆；原生聊天的 harness profile 钉了别的 provider 的模型，或 `chat` 路由回退到不受信任的 provider 时都不带。
-- **`context` 工具**（`knowledge/memory`）：只读，命令是 `search_history`（按文本跨会话或在一个会话里找记录）、`history`（按顺序列出一个会话的记录）、`inspect`（按精确 pin 看一条记录）与 `read`（按字节分页读原文）。它不保存任何东西，也不接受记忆的 pin，所以记忆不会出现在工具结果里；会话已过期的原文显示为「原文已过期」。
-- **工作上下文（Working Context）**：每次 `Run` 保留最多 8 个工作上下文修订，记录输入、授权目标、来源、检查点、近期事件引用及工作快照与实际请求的 token 估算差值。普通聊天可通过 `GET /v1/sessions/{session}/runs/{run}/working-context` 查看；开启 `shadowPlannerEnabled` 时仅对比候选规划与实际请求而不替换模型输入。
-- **交互入口**：
-  - CLI：`miumiu context history <session>`、`miumiu context source <session> <sequence> --offset 0 --limit 8192`。
-  - 终端会话中输入 `/quit` 退出。历史与原文查询使用上面的 `miumiu context` 子命令。
-
-## 记忆
-
-记忆只存两类东西：关于你的个人信息（`personal`）和关于外界的知识（`knowledge`）。每条记忆是一段不超过 `1 KiB` 的文本，带修订号，出处是「从对话提炼」（`distilled`）或「你写的」（`owner`）。提炼出的记忆以原始历史记录为来源，每个修订至多 8 个；个人记忆只来自你发的消息。你写或改写的记忆没有来源。
-
-- **召回**：见上文「记忆召回」。回答不依赖记忆，所以改写、遗忘或清除一条记忆不会隐藏任何已有回答。
-- **来源的状态**：查看一条记忆时，每个来源显示所在会话、序号与开头的原文；会话过期后显示「原文已过期」（记忆照常可用），会话被清除后这条记忆也一并失效。
-- **写入**：提炼器从聊天会话里提炼（见下文「提炼」），你也可以自己写。
-
-### 提炼
-
-启用 `knowledge/memory` 后，daemon 的一个后台任务每分钟检查一次聊天会话（会话列表里的会话，不含委派子会话与直接调用工具的会话），每个会话同时最多跑一轮提炼：
-
-- **触发**：会话最后一条记录之后闲置满 `memory.distill.idleMinutes`（默认 10 分钟），或上次提炼之后关闭的聊天轮次满 `memory.distill.turns`（默认 32 个）。`memory.distill.enabled: false` 时不提炼。配置见[客户端与本地服务](clients-and-daemon.md)。
-- **没在提炼时会告诉你**：`GET /v1/memories` 带 `distillation`（`active`、`disabled`，或 `unrouted`：`memory`/`general` 路由都不是聊天所用的 provider，也不在 `trustedProviders` 里），`miumiu memory list` 与桌面端记忆页在不是 `active` 时给出原因和改法。
-- **水位**：每个会话记着提炼到哪条记录，水位之前的记录都已经看过（读进去的和跳过的都算）。一轮只读水位之后、所属轮次都已关闭的记录，还在进行的轮次等它结束。
-- **读什么**：聊天轮次里你发的消息、assistant 已完成的回答（只作上下文，不能作来源），以及注册时标为可提炼的工具的成功结果（目前只有 `web_search` 与 `web_fetch`；shell、文件、`context`、MCP、skills 的结果不读）。撤销了的轮次不读；清空会话只清视图，之前的内容照常提炼。每条记录最多取 `8 KiB`，一轮按顺序取完整的记录，合计不超过 `32 KiB`，剩下的下一轮再读。另外附上当前的个人记忆（最近修订在前，至多 `8 KiB`）和与新内容匹配的知识记忆（至多 `8 KiB`），都带编号。
-- **一次模型调用**：路由键 `memory`，没配置时走 `general`。会话内容只发给可信的 provider，否则这一轮不发，日志里每个会话提示一次。模型按固定的 JSON 格式回答至多 16 条变更：新增（类别、文本、来源记录编号）、改写（记忆编号、文本、来源）、遗忘（记忆编号）。提示词要求只记少量、长期有用的事实：个人记忆是关于你的事实，知识记忆是对话或网页里学到、以后用得上的事实；不记密钥、凭据，也不记一次性的任务状态。
-- **校验**：不合规的变更丢弃并记日志，其余照常写入（不合格式的单条变更也只丢这一条）：来源必须是这一轮读进去的记录，1 到 8 个，assistant 的回答不能作来源，个人记忆只能来自你的消息；改写和遗忘只能针对提炼出的记忆，你写的或改写过的不动；同一条记忆一轮只改一次；与已有记忆文本相同的新增不写。
-- **先记计划再写**：通过校验的变更先作为计划存下来，再逐条写入 MMDB（每条的操作 id 由计划摘要和序号决定，重写不会重复），全部写完后同时推进水位、删除计划。写入时这条记忆已被你改过（修订号不符）、已遗忘或已清除，这条变更丢弃。daemon 在写入中途退出，下次启动先写完遗留的计划，然后才会再提炼。
-- **失败**：模型调用失败、回答不是要求的 JSON，或没有可信的路由时，水位不动，这个会话从 1 分钟起按倍数等待，最长 1 小时后再试。
-
-
-### 过期
-
-同一个后台任务也让闲置的聊天会话过期：会话最后一条记录（以及会话记录的最近活动，例如改名）之后闲置满 `memory.decayAfterDays`（默认 90 天，`0` 不过期）时：
-
-- **先提炼**：提炼开着时，水位要覆盖会话的最后一条记录才过期，否则先提炼（可以连跑几轮），这一轮提炼失败或没有可信路由就不过期，下一分钟再试；`memory.distill.enabled: false` 时直接过期。
-- **阻止过期的**与阻止清除的相同：会话或其子会话中仍有未结束的轮次。会话正在接收消息时这一次跳过。daemon 的默认会话也会过期，之后再请求默认会话时 daemon 新建一个会话代替它（见[客户端与本地服务](clients-and-daemon.md)）。
-- **过期时**：会话列表要显示的标题、预览、轮次数与状态先固定到会话记录里，然后 MMDB 先把它的子会话、再把会话标为 Expired，后台分批删掉正文；记录头与来源边保留，所以从它提炼的记忆照常可用，查看来源时显示「原文已过期」。
-- **过期之后**：客户端收到会话列表事件（`sessions_changed`）。会话照常列出，带 `expired_at_ts` 和过期前的标题与预览（改名仍然生效）；打开时没有内容（快照带 `expiredAtTs`，不加载会话）；向它发消息、清空、截断重提、直接调用工具与分叉都返回 409；它仍可以清除。
-
-### 你的控制
-
-daemon 路由（与其它路由同一份本地能力认证；未启用 `knowledge/memory` 时返回 `503 feature_unavailable`）：
-
-| 路由 | 作用 |
-| --- | --- |
-| `GET /v1/memories?class=&cursor=&limit=` | 列出未遗忘的记忆，最新修订在前；不带 `class` 时先个人后知识。`next` 是下一页的 `cursor`。 |
-| `GET /v1/memories/{id}` | 查看一条记忆（含已遗忘的）及每个来源的会话、序号、状态与摘录。 |
-| `POST /v1/memories` | 手写一条：`{"class":"personal","text":"…","operationId":"<ulid>"}`，返回 201。 |
-| `PATCH /v1/memories/{id}` | 改写：`{"text":"…","expectedRevision":2}`。写一个新修订，出处变为你，来源清空；修订号不符返回 409。 |
-| `DELETE /v1/memories/{id}?expectedRevision=` | 遗忘：不再列出、不再召回，旧修订仍可按 id 查看。 |
-| `POST /v1/memories/clear` | 遗忘所有提炼出的记忆，你写的和改写过的保留，返回 `{"forgotten": n}`。 |
-
-`operationId` 可选：带上同一个值重试会得到第一次的结果。记忆 id 是 ULID。
-
-桌面端：侧边栏的「记忆」打开记忆视图，列出个人与知识记忆（文本、提炼或手写、修订时间），可以手写、就地编辑、遗忘、查看来源（摘录，或「原文已过期」「已清除」），以及「清除全部提炼的记忆」（手写的保留），见[客户端与本地服务](clients-and-daemon.md)。
-
-CLI（经由 daemon）：
-
-```text
-miumiu memory list [--class personal|knowledge] [--json]
-miumiu memory show <id> [--json]
-miumiu memory add --class personal|knowledge <text>
-miumiu memory edit <id> <text> [--expected-revision <n>]
-miumiu memory forget <id> [--expected-revision <n>]
-miumiu memory clear [--yes]
+```sh
+miumiu memory add --class feedback "评审时先列出可复现的问题"
+miumiu memory review --json
+miumiu memory show <ID>
+miumiu memory confirm <ID> --expected-revision <版本>
 ```
 
-### 清除一个会话
+确认时加 `--text "修订后的内容"` 可编辑后确认。遇到 409 应重新读取并核对。API 客户端用 `GET /v2/memory?review=true` 分页查询，向 `POST /v2/memory/{id}/confirm` 提交操作 ID、预期修订号及可选文本。见 `src/daemon/v2/memory.rs`、`src/daemon/v2/mod.rs`。
 
-清除由你发起，先预览再确认：
+## 谁说的，在哪里生效
 
-1. `GET /v1/sessions/{id}/purge` 返回预览：从这个会话提炼的记忆（含已遗忘的）、这个会话的分叉（它们有自己的副本，不受影响）、阻止清除的东西，以及确认摘要 `digest`。会话或其子会话中未结束的轮次会阻止清除，例如存疑、等你核对的子 Agent 的轮次。默认会话也可以清除，之后再请求默认会话时 daemon 新建一个会话代替它。
-2. `POST /v1/sessions/{id}/purge`，请求体 `{"digest":"…"}`。摘要只覆盖会话的位置与要失效的记忆集合：预览之后会话多了记录，或那些记忆有了新修订，摘要就不再相符，返回 409（`preview_changed`），请重新预览；还有阻止清除的东西时返回 409（`blocked`，附 `blockers`）；会话不存在或已清除返回 404。
+| 等级 | 产生方式 |
+| --- | --- |
+| OwnerStated | 你直接新增或改写 |
+| OwnerConfirmed | 你确认了某一版提议 |
+| Observed | 蒸馏仅引用你的输入 |
+| Inferred | 蒸馏引用了工具结果，或模型调用了 `remember` |
 
-清除之后：
+分类为 Personal（个人）、Feedback（纠正与做法）、Project（项目约定）、Knowledge（知识）。作用域可以是全局或指定项目，Project 必须给 `--project <项目ID>`。分级与范围规则见 `crates/miumiu-core/src/alignment.rs`，写入校验见 `crates/mmdb/src/store/memory.rs`。
 
-- 会话从列表中消失，打开或向它发消息返回 404；它的记录在所有视图里不可用，依赖它们的其它记录也一样；从它提炼的记忆随之失效。其它会话里已经给出的回答保持可见。
-- 它的子会话随它清除，先于它：子会话的记录与副本同样删除。清除在中途停下（例如 daemon 退出）时，会话本身仍在、预览不变，用同一个摘要再确认一次就接着做完。
-- daemon 在 MMDB 之外为这个会话保存的副本一并删除：输入队列、harness 账本里它的回答正文与待投影的结果、运行记录与会话记录。账本按正文存回答，几个会话给出一字不差的回答时共用一份：还没清除的会话也给过同样的回答时，这份正文留给它，等它也清除时再删，不论先清除哪个。
-- 正文与 checkpoint 正文由后台分批删除，同时抹掉记录头里的轮次错误文本；daemon 重启后接着做，没删完的副本先补删。
-- 清除是去掉会话的唯一方式。原先的 `DELETE /v1/sessions/{id}` 只删会话记录、留下原文与记忆，已删除。
+## 模型何时能看到
 
-桌面端：顶栏的「清除会话」显示同一份预览（将失效的记忆、分叉、阻碍），确认后清除；预览过时会重新取一次再让你确认。
+只有获授 `knowledge/memory` 且路由可信的内置会话可披露记忆。开场卡片只包含范围内、有效且由你写入或确认的非 Knowledge 事实。普通修改在下一轮你的输入触发时追加有界的 `Context(MemoryDelta)`，保持开场前缀稳定。见 `src/composition/application/session.rs`、`src/kernel/memory.rs`、`src/kernel/tree/memory.rs`。
 
-CLI：`miumiu session purge <id>` 先显示预览，输入摘要的前 8 位或 `purge` 确认（`--yes` 跳过确认）；有阻止清除的东西时直接退出。
+- `recall` 按词检索可见事实，可限定类别。含工具证据的未确认提议不会被模型召回。
+- `zoom` 按事实 ID 查看引用的原文，先脱敏再分页。来源过期时无法取回原文。
+- `remember` 以当前轮你的输入为来源，只能新增 Inferred 提议。模型没有确认、遗忘或清除入口。
+
+工具定义与读写边界见 `src/kernel/memory/model.rs`、`crates/mmdb/src/store/memory.rs`。后台蒸馏与历史窗口压缩分别由 `src/memory/upkeep.rs` 和 `src/kernel/compaction.rs` 处理。
+
+## 遗忘、过期和清除有什么区别
+
+- `memory forget <ID>` 让事实退出列表和召回，并阻止自动提议再次写入忽略大小写、折叠空白后相同的文本。改写成别的说法仍可能出现。`memory clear` 批量清理未确认提议，允许以后再提议。见 `crates/mmdb/src/store/memory.rs`。
+- 会话自然过期保留事实，召回标出来源过期。主动清除会话时，只要事实曾引用该会话就整条删除，同时撤下引用它的整张卡片。其他会话里已经复制的历史条目仍可能包含原文。见 `crates/mmdb/src/store/purge.rs`、`src/kernel/memory/model.rs` 和 `src/kernel/history.rs`。
