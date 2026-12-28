@@ -2,9 +2,15 @@
 
 `src/composition/application.rs` 的 `Composition` 持有内核、模型路由、工具宿主所需的服务和后台任务。`Drivers` 汇集执行所需的端口，定义见 `src/kernel/mod.rs`。启动顺序决定服务不可用时会影响哪些路径。
 
-1. `start_with_alignment` 读取配置和默认授权，建立模型目录、沙箱、工具、技能和提示，调用 `bindings` 组装驱动。默认 `FactCard` 由 `start_with_providers` 注入。见 `src/composition/application.rs`、`src/composition/tools.rs`。
+1. `start_with_alignment` 读取配置和默认授权，建立模型注册表（初始状态为 `Detecting`）、沙箱、工具、技能和提示，调用 `bindings` 组装驱动。默认 `FactCard` 由 `Composition::start` 注入。见 `src/composition/application.rs`、`src/composition/tools.rs`。
 2. `start_kernel` 先校验格式并独占打开数据库，再连接通用 MCP、同步工具并启动内核。同步或内核启动失败会尝试断开 MCP。见 `src/composition/application.rs`、`src/composition/reset.rs`。
-3. `start_background` 跟踪 MCP 重连、获授权的记忆维护，以及配置和授权同时存在时的本体发现。慢速本体握手不阻塞启动。见 `src/composition/application.rs`、`src/composition/application/tests/ontology.rs`。
+3. `start_background` 跟踪 Magpie 刷新、MCP 重连、获授权的记忆维护，以及配置和授权同时存在时的本体发现。慢速本体握手不阻塞启动。见 `src/composition/application.rs`、`src/composition/application/tests/ontology.rs`。
+
+## 网关生命周期
+
+生产入口 `src/rpc/host.rs` 创建 `Upstream` 并交给核心。私有 RPC 协议版本为 2。引导状态查询不访问网关，`ProbeMagpie` 可在引导或就绪阶段试连，结果只返回给调用方。测试通过 `Upstream::fixed` 注入离线模型与连接函数。
+
+启动无需等待模型发现。后台任务立即刷新，随后每 30 秒刷新一次。`RefreshModels` 触发同一条发布路径。手动和定时刷新串行执行，配置重载会使正在进行的旧请求失效。地址和密钥未变时，刷新失败会保留上次成功的列表并报告错误。更换地址或密钥会清空旧列表。网关状态或列表变化时推进设置修订号，客户端据此重新读取快照。任务随核心一起取消。
 
 ## 会话边界
 

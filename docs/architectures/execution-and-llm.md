@@ -2,9 +2,17 @@
 
 同一会话树接收内置和 ACP 驱动的观察。驱动通过端口报告结果，不能直接写会话。见 `src/kernel/ports.rs`、`src/kernel/tree.rs`。
 
+## Magpie 发现与路由
+
+`plugin-config` 规范化网关地址，保留反向代理前缀，去掉尾部斜线和一层版本后缀。显式配置优先，之后依次检查环境变量、网关文件和回环默认地址。配置加载只校验结构。密钥和模型可用性由运行期检查。
+
+`src/llm/magpie.rs` 请求模型列表，连接超时 2 秒，整个请求超时 5 秒。只读取第一页，按模型的原生接口选择 Messages 或 Responses，两者都有时优先 Messages。缺少输出限制时沿用窗口预算。发现和生成都只在有网关密钥时发送 Bearer 鉴权。
+
+`src/llm/registry.rs` 在同一次读取中解析模型和上游信任。会话将模型 ID、推理等级、接口和信任决定冻结，固定模型的 ID 允许包含斜线。每次调用使用当前网关和当前令牌预算。端口或限制变化允许续接，接口、信任或所选路由变化会要求新开或分叉会话。失败的生成不会自动改投其他模型。
+
 ## 内置轮次
 
-`src/kernel/builtin.rs` 在有披露资格的轮次先请求记忆增量，再请求生成。`crates/miumiu-core/src/render.rs` 根据冻结头与已提交窗口生成请求，`src/kernel/compaction.rs` 管理窗口预算。OpenAI Responses 以账户、会话和会话头区分缓存，Anthropic 在请求中设置缓存断点。编码与跨轮回归见 `src/llm/providers/openai_responses.rs`、`src/llm/providers/anthropic.rs`、`src/composition/application/tests/wire.rs`。
+`src/kernel/builtin.rs` 在有披露资格的轮次先请求记忆增量，再请求生成。`crates/miumiu-core/src/render.rs` 根据冻结头与已提交窗口生成请求，`src/kernel/compaction.rs` 管理窗口预算。Responses 用网关端点和密钥的摘要、会话作用域、模型、指令、工具及推理配置计算提示缓存键，Messages 在请求中设置缓存断点。编码与跨轮回归见 `src/llm/providers/openai_responses.rs`、`src/llm/providers/anthropic.rs`、`src/composition/application/tests/wire.rs`。
 
 派发工具时仍检查当前模式。审批、派发记录和停止由 `src/kernel/tree/control.rs` 处理，权限规则见 `crates/miumiu-core/src/permission.rs`。`delegate` 走 `src/kernel/tree/children.rs`，子级移除再次委派的授权，不能提高运行模式。记忆工具另走 `src/kernel/tree/memory.rs`。
 

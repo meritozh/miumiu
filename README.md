@@ -30,7 +30,34 @@ target_dir="$(cargo metadata --locked --offline --format-version 1 --no-deps | j
 MIUMIU_BIN="$target_dir/debug/miumiu" mise exec -- nsh run
 ```
 
-模型 provider 在桌面端的引导页或设置页配置，也可以直接编辑 `~/.miumiu/config.json`。桌面端界面有简体中文与英文，默认跟随系统语言，可在设置页切换；文案在 `locales/`。轮次要你同意时，桌面端在对话里显示审批卡片，侧边栏的「待处理」数出所有会话里等你回答的请求；输入框旁可以设置会话的运行模式（含只读的「计划」）与偏好的 harness；重启打断、结果说不清的轮次在对话里等你核对并记下它最后怎样了。默认只启用 `builtin`。要接入 Codex、Claude Code、Antigravity、Grok 或自定义 ACP agent，在 `config.json` 的 `harnesses` 里加一个条目并重启应用（见[桌面端与核心服务](docs/features/clients-and-daemon.md)）。MiuMiu 根据会话模式放行或拒绝 agent 发来的权限请求，也可以交给你决定。
+## 连接内置模型
+
+内置模型统一通过 Magpie 网关访问。在引导页或设置中填入网关地址和可选密钥，点「刷新」，从返回的模型中选择默认模型。地址可包含反向代理路径，省略协议时使用 HTTP。地址留空时依次读取 `MAGPIE_ADDR`、`~/.config/magpie/gateway.json` 的 `addr`，最后尝试 `http://127.0.0.1:3425`。高优先级来源存在但无效时，应用会报错并停止查找。可以跳过引导，稍后在设置中连接。
+
+也可编辑 `~/.miumiu/config.json`。以下示例中的地址和模型 ID 需要换成本机网关实际提供的值。需要鉴权时在 `magpie` 下添加 `apiKey`，配置文件会以明文保存它。
+
+```json
+{
+  "magpie": { "baseUrl": "192.168.1.5:3425" },
+  "llm": {
+    "routing": {
+      "chat": { "model": "codex/gpt-6.3-astra", "reasoningEffort": "high" },
+      "general": { "model": "codex/gpt-6.3-astra" }
+    },
+    "memoryInference": { "trustedOwners": [] }
+  }
+}
+```
+
+旧版内置模型配置需要重新设置。处理旧配置时，在引导页保存或跳过都会重建 `llm`。请按需重新填写记忆路由和信任名单。外部智能体的 `harnesses` 配置保持不变。详情见[内置模型与外部智能体](docs/features/harnesses-and-models.md)。
+
+## 桌面端与外部智能体
+
+桌面端支持简体中文与英文，默认跟随系统语言，可在设置页切换。文案在 `locales/`。输入框旁可以设置会话的运行模式（含只读的「计划」）与偏好的 harness。
+
+需要你同意时，对话里会显示审批卡片，侧边栏的「待处理」汇总所有会话中等待答复的请求。如果重启打断了轮次且结果未知，可以在对话里核对并记录最终结果。
+
+默认只启用 `builtin`。要接入 Codex、Claude Code、Antigravity、Grok 或自定义 ACP agent，在 `config.json` 的 `harnesses` 里加一个条目并重启应用（见[桌面端与核心服务](docs/features/clients-and-daemon.md)）。MiuMiu 根据会话模式放行或拒绝 agent 发来的权限请求，也可以交给你决定。
 
 ## 文档
 

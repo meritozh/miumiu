@@ -31,6 +31,7 @@ MiuMiu 是用 Rust 编写的模块化个人智能体。各项能力在编译期�
 
 ### Gotchas
 
+- 内置模型只走 Magpie。仅 `src/rpc/host.rs` 创建生产 `Upstream`。单元测试注入 `Upstream::fixed`，核心子进程测试为子进程单独设置 `MAGPIE_ADDR=http://127.0.0.1:1` 或使用回环模拟网关，避免连接开发机的真实服务。启动不等待模型发现，需要模型的测试先刷新并检查结果。
 - 核心默认构建包含所有能力实现。通过 `agents.defaultProfile` 选择 `agents.profiles` 中的授权。省略 `agents` 时使用 `standard`（修订 4，见 `crates/miumiu-core/src/profiles.rs`）。运行 `tools/verify-architecture.sh profiles` 检查模块依赖、运行时授权与委派衰减。
 - NSH 在根目录和 `desktop/` 下生成已忽略的 `.nsh/`。应用包只启动包内 `Contents/Helpers/miumiu`。包外优先使用 `MIUMIU_BIN`，仅调试构建可回退到仓库的 `target/{debug,release}/miumiu`。测试真实进程时用独立的 `MIUMIU_DESKTOP_DATA_ROOT`。
 - shell 里 `PATH` 上的 `nsh` 可能是 mise 的 `latest`，不一定是 `mise.toml` 固定的版本；在仓库内用 `mise exec -- nsh …`（或已激活 mise 的 shell）才保证版本一致。NSH 0.10 起的调试构建（`nsh test`、`nsh run`，0.11.0 照旧）在 effect 或组件函数体里写 signal 时打印 `a signal was written in …` 警告：跟随来源的草稿用 `linkedSignal`，事件的反应写在监听器里。
