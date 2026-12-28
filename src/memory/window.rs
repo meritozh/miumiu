@@ -61,21 +61,21 @@ impl Window {
                 if row.turn > closed {
                     return Ok(window);
                 }
-                if let Entry::TurnEnd { outcome, .. } = row.entry {
-                    // Turn numbers are contiguous. The first end in this
-                    // range also counts a partially processed long turn.
-                    if closed.saturating_sub(row.turn) + 1 < u64::from(min_turns) {
-                        return Ok(Self {
-                            through: from,
-                            ..Self::default()
-                        });
-                    }
-                    min_turns = 0;
-                    if !window.finish(std::mem::take(&mut turn), outcome, row.seq) {
-                        return Ok(window);
-                    }
-                } else {
+                let Entry::TurnEnd { outcome, .. } = row.entry else {
                     turn.observe(row, &window, &distillable);
+                    continue;
+                };
+                // Turn numbers are contiguous. The first end in this
+                // range also counts a partially processed long turn.
+                if closed.saturating_sub(row.turn) + 1 < u64::from(min_turns) {
+                    return Ok(Self {
+                        through: from,
+                        ..Self::default()
+                    });
+                }
+                min_turns = 0;
+                if !window.finish(std::mem::take(&mut turn), outcome, row.seq) {
+                    return Ok(window);
                 }
             }
             after = end;
