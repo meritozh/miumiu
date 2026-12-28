@@ -1,3 +1,7 @@
+mod auth;
+mod error;
+mod settings;
+mod workspace;
 pub mod client;
 mod desktop_layout;
 pub mod harness;

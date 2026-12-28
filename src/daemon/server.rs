@@ -1,14 +1,19 @@
+use super::{
+    auth::{auth_middleware, AuthState},
+    error::{sanitize_error, sanitize_error_str},
+    settings::{build_settings_snapshot, persist_settings, resolve_provider},
+};
+pub(super) use super::error::ApiError;
 use crate::agent::types::AgentEvent;
 use crate::daemon::protocol::{
-    capability_matches, ChatNewRequest, CreateProjectRequest, DaemonBootstrap, DaemonEvent,
+    ChatNewRequest, CreateProjectRequest, DaemonBootstrap, DaemonEvent,
     DaemonEventPayload, ForkSessionRequest, LimitQuery, ModelRouteRequest, ModelSummary,
-    ProviderSettingsView, ProviderSummary, SessionHistoryRequest,
+    ProviderSummary, SessionHistoryRequest,
     SessionHistoryResponse, SessionPageQuery, SessionSnapshot,
     SettingsSnapshot, ToolExecuteRequest, ToolExecuteResponse, UpdateProjectRequest,
     UpdateSessionRequest, UpdateSettingsRequest, UpdateSettingsResponse,
-    WorkspaceFiles, WorkspaceFilesQuery,
+    WorkspaceFilesQuery,
     DAEMON_API_VERSION, DAEMON_API_VERSION_HEADER, DAEMON_REQUEST_ID_HEADER,
-    MEMORY_OPERATOR_CAPABILITY_HEADER,
 };
 use crate::llm::types::{ChatContentPart, ProviderId, TaskType};
 use crate::runtime::chat_runtime::{Runtime, SessionAgent};
@@ -16,18 +21,14 @@ use crate::runtime::context::DirectToolRecord;
 use crate::runtime::control_events::SESSION_LIST_LIMIT;
 use crate::tools::types::{ToolInvocationContext, ToolResult};
 use anyhow::Context;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Path, Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
-use axum::middleware::{self, Next};
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::middleware;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use futures::stream::Stream;
-use miumiu_contracts::daemon::{
-    daemon_identity_proof, is_valid_health_nonce, DAEMON_HEALTH_NONCE_HEADER,
-    DAEMON_IDENTITY_PROOF_HEADER,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -47,35 +48,7 @@ const MAX_DEFAULT_JSON_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CHAT_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IDENTIFIER_BYTES: usize = 256;
 
-#[derive(Debug)]
-pub(super) struct ApiError(pub StatusCode, pub Value);
-
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        (self.0, Json(self.1)).into_response()
-    }
-}
-
 impl ApiError {
-    fn status(code: StatusCode, msg: impl Into<String>) -> Self {
-        Self(code, json!({ "ok": false, "error": msg.into() }))
-    }
-    pub(super) fn bad_request(msg: impl Into<String>) -> Self {
-        Self::status(StatusCode::BAD_REQUEST, msg)
-    }
-    fn not_found(msg: impl Into<String>) -> Self {
-        Self::status(StatusCode::NOT_FOUND, msg)
-    }
-    fn conflict(msg: impl Into<String>) -> Self {
-        Self::status(StatusCode::CONFLICT, msg)
-    }
-    fn internal(operation: &str, error: &anyhow::Error) -> Self {
-        tracing::error!(operation, "daemon operation failed: {error}");
-        Self(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            json!({ "ok": false, "operation": operation, "error": sanitize_error(error) }),
-        )
-    }
     /// Maps a context-store refusal found anywhere in `error`'s chain to the
     /// status a client can act on; anything else is internal.
     pub(super) fn context(operation: &str, error: &anyhow::Error) -> Self {
@@ -131,139 +104,6 @@ impl<S: Send + Sync, T: Default + serde::de::DeserializeOwned> FromRequest<S> fo
                 .map_err(|e| ApiError::bad_request(format!("invalid JSON body: {e}")))
         }
     }
-}
-
-#[derive(Clone)]
-pub(super) struct AuthState {
-    pub(super) general_token: Option<String>,
-    pub(super) memory_operator_capability: String,
-    pub(super) data_root: String,
-}
-
-fn requires_daemon_api_version(path: &str) -> bool {
-    path.starts_with("/v1/")
-        || path.starts_with("/context/")
-        || path.starts_with("/memory/")
-        || path.starts_with("/chat")
-}
-
-/// Require the per-install capability for private control and memory routes,
-/// validate versioned control requests, then apply the optional bearer token.
-pub(super) async fn auth_middleware(
-    State(auth): State<AuthState>,
-    req: Request,
-    next: Next,
-) -> Result<Response, StatusCode> {
-    let path = req.uri().path().to_owned();
-    if path == "/health" {
-        let nonce = req
-            .headers()
-            .get(DAEMON_HEALTH_NONCE_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .filter(|n| is_valid_health_nonce(n))
-            .map(str::to_owned);
-        let mut response = next.run(req).await;
-        if let Some(nonce) = nonce {
-            let proof = daemon_identity_proof(
-                &auth.memory_operator_capability,
-                DAEMON_API_VERSION,
-                &auth.data_root,
-                &nonce,
-            );
-            let _ = insert_header(response.headers_mut(), DAEMON_IDENTITY_PROOF_HEADER, &proof);
-        }
-        return Ok(response);
-    }
-
-    let presented = req
-        .headers()
-        .get(MEMORY_OPERATOR_CAPABILITY_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    if !capability_matches(&auth.memory_operator_capability, presented) {
-        tracing::warn!(%path, "local daemon capability rejected");
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    if requires_daemon_api_version(&path)
-        && req
-            .headers()
-            .get(DAEMON_API_VERSION_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u32>().ok())
-            != Some(DAEMON_API_VERSION)
-    {
-        return Err(StatusCode::UPGRADE_REQUIRED);
-    }
-
-    if let Some(expected) = auth.general_token.as_ref() {
-        let authorized = req
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .is_some_and(|t| t == expected);
-        if !authorized {
-            let client_ip = req
-                .extensions()
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|p| p.0.ip().to_string())
-                .unwrap_or_else(|| "unknown-peer".into());
-            tracing::warn!(client = %client_ip, %path, "auth failure: invalid or missing bearer token");
-            return Err(StatusCode::UNAUTHORIZED);
-        }
-    }
-    Ok(next.run(req).await)
-}
-
-fn sanitize_error(err: &impl std::fmt::Display) -> String {
-    sanitize_error_str(&err.to_string())
-}
-
-fn sanitize_error_str(err: &str) -> String {
-    let mut out = String::with_capacity(err.len());
-    let mut chars = err.chars().peekable();
-    while let Some(c) = chars.next() {
-        let is_path = c == '/' || (c == '~' && chars.peek() == Some(&'/'));
-        if is_path {
-            while let Some(&nc) = chars.peek() {
-                if matches!(nc, ' ' | '\n' | '\t' | ',' | ')' | ']') {
-                    break;
-                }
-                chars.next();
-            }
-            out.push_str("<path>");
-        } else {
-            out.push(c);
-        }
-    }
-    let sanitized = redact_secret_tokens(&out);
-    if sanitized.is_empty() {
-        "internal error".to_string()
-    } else {
-        sanitized
-    }
-}
-
-fn redact_secret_tokens(value: &str) -> String {
-    let mut redact_next = false;
-    value
-        .split_whitespace()
-        .map(|word| {
-            let norm = word
-                .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']'))
-                .to_ascii_lowercase();
-            let secret = redact_next
-                || [
-                    "sk-", "ghp_", "github_pat_", "xoxb-", "xoxp-", "api_key=", "apikey=",
-                    "access_token=", "token=",
-                ]
-                .iter()
-                .any(|prefix| norm.starts_with(prefix));
-            redact_next = norm == "bearer" || norm.ends_with("authorization:");
-            if secret { "<redacted>" } else { word }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn validate_identifier(label: &str, value: &str) -> Result<(), ApiError> {
@@ -866,43 +706,6 @@ async fn workspace_files_handler(
     State(runtime): State<Arc<Runtime>>,
     Query(query): Query<WorkspaceFilesQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    // Matching happens during the walk, so the result cap applies to matches, not to
-    // the first files walked (a large repository would otherwise hide later matches).
-    fn collect(root: &std::path::Path, dir: &std::path::Path, depth: usize, needle: Option<&str>, out: &mut Vec<String>) {
-        if depth > 16 || out.len() >= MAX_WORKSPACE_FILES {
-            return;
-        }
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        let mut dirs = Vec::new();
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') || ft.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            if ft.is_file() {
-                if let Ok(rel) = path.strip_prefix(root) {
-                    let rel = rel.to_string_lossy().replace('\\', "/");
-                    if needle.is_none_or(|n| rel.to_lowercase().contains(n)) && out.len() < MAX_WORKSPACE_FILES {
-                        out.push(rel);
-                    }
-                }
-            } else if ft.is_dir()
-                && !matches!(name.as_str(), "target" | "node_modules" | "dist" | "build" | "coverage")
-            {
-                dirs.push(path);
-            }
-        }
-        dirs.sort();
-        for dir in dirs {
-            collect(root, &dir, depth + 1, needle, out);
-        }
-    }
-    const MAX_WORKSPACE_FILES: usize = 5_000;
-
     let root = if let Some(sid) = query.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         runtime
             .store
@@ -925,20 +728,7 @@ async fn workspace_files_handler(
         runtime.workspace_root().to_path_buf()
     };
 
-    let needle = query.query.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase);
-    let mut files = tokio::task::spawn_blocking(move || {
-        let mut files = Vec::new();
-        collect(&root, &root, 0, needle.as_deref(), &mut files);
-        files
-    })
-    .await
-    .map_err(|e| ApiError::internal("walkWorkspace", &anyhow::anyhow!(e)))?;
-    files.sort();
-    files.dedup();
-    if let Some(limit) = query.limit {
-        files.truncate(limit.min(MAX_WORKSPACE_FILES));
-    }
-    Ok(Json(WorkspaceFiles { files }))
+    super::workspace::files(root, query).await.map(Json)
 }
 
 async fn set_chat_route_handler(
@@ -959,291 +749,16 @@ async fn set_chat_route_handler(
     Ok(Json(json!({ "ok": true, "route": route })))
 }
 
-fn mask_api_key(key: &str) -> String {
-    let trimmed = key.trim();
-    if trimmed.len() >= 10 {
-        let suffix: String = trimmed
-            .chars()
-            .rev()
-            .take(4)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        format!("••••{suffix}")
-    } else {
-        "••••".to_string()
-    }
-}
-
-fn build_settings_snapshot(runtime: &Runtime) -> SettingsSnapshot {
-    let raw_disk = std::fs::read_to_string(&runtime.paths().config)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
-    let appearance = super::setup::read_configured_appearance(runtime.paths());
-    let language = plugin_config::read_configured_language(runtime.paths()).unwrap_or_default();
-    let workspace_root = raw_disk
-        .as_ref()
-        .and_then(|v| v.get("workspaceRoot").and_then(Value::as_str))
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| runtime.workspace_root().to_string_lossy().into_owned());
-    let llm_cfg = raw_disk
-        .as_ref()
-        .and_then(|v| crate::runtime::config::load_llm_config(v).ok());
-    let chat_route = llm_cfg
-        .as_ref()
-        .and_then(|cfg| cfg.routing.get(&TaskType::Chat).cloned())
-        .or_else(|| runtime.llm_registry.route_for(TaskType::Chat));
-
-    let providers = ProviderId::ALL
-        .iter()
-        .map(|pid| {
-            let id_str = pid.as_route_name();
-            let meta = pid.meta();
-            let disk_provider = llm_cfg.as_ref().and_then(|cfg| cfg.providers.get(id_str));
-            let live = runtime.llm_registry.provider(*pid);
-            let base_url = disk_provider
-                .and_then(|p| p.base_url.clone())
-                .or_else(|| live.as_ref().and_then(|l| l.base_url.clone()));
-            let config_key = disk_provider
-                .and_then(|p| p.api_key.as_ref().map(|s| s.expose().to_string()))
-                .filter(|s| !s.trim().is_empty());
-            let enabled = llm_cfg.as_ref().map_or_else(
-                || live.as_ref().is_some_and(|l| l.enabled),
-                |cfg| {
-                    cfg.enabled_providers.as_ref().is_none_or(|a| a.contains(pid))
-                        && !cfg.disabled_providers.contains(pid)
-                },
-            );
-            let has_api_key =
-                config_key.is_some() || live.as_ref().is_some_and(|l| l.is_authenticated());
-            let key_source = if config_key.is_some() {
-                crate::llm::registry::KeySource::Config
-            } else {
-                live.map_or(crate::llm::registry::KeySource::None, |l| l.key_source)
-            };
-            ProviderSettingsView {
-                id: id_str.to_string(),
-                label: meta.label.to_string(),
-                uses_subscription: pid.uses_subscription(),
-                default_base_url: meta.default_base_url.to_string(),
-                default_model: meta.default_model.to_string(),
-                base_url,
-                has_api_key,
-                api_key_masked: config_key.as_deref().map(mask_api_key),
-                enabled,
-                authenticated: has_api_key,
-                key_source,
-            }
-        })
-        .collect();
-
-    SettingsSnapshot {
-        appearance,
-        language,
-        keymap: raw_disk.and_then(|mut disk| {
-            serde_json::from_value(disk.get_mut("desktop")?.get_mut("keymap")?.take()).ok()
-        }),
-        workspace_root,
-        chat_route,
-        providers,
-        data_root: runtime.paths().root.clone(),
-    }
-}
-
 async fn settings_get_handler(State(runtime): State<Arc<Runtime>>) -> Json<SettingsSnapshot> {
-    Json(build_settings_snapshot(&runtime))
-}
-
-fn first_authenticated_patched_provider(
-    llm: &serde_json::Map<String, Value>,
-    normalized_providers: &[(ProviderId, crate::daemon::protocol::ProviderSettingsPatch)],
-) -> Option<ProviderId> {
-    let cfg = serde_json::from_value::<crate::llm::types::LlmConfig>(Value::Object(llm.clone()))
-        .ok();
-    for (pid, _) in normalized_providers {
-        let key = pid.as_route_name();
-        if cfg.as_ref().is_some_and(|c| {
-            c.disabled_providers.contains(pid)
-                || c.enabled_providers.as_ref().is_some_and(|a| !a.contains(pid))
-        }) {
-            continue;
-        }
-        let provider_entry = llm.get("providers").and_then(Value::as_object).and_then(|map| map.get(key));
-        if pid.uses_subscription() {
-            if crate::llm::codex::status().chatgpt_logged_in {
-                return Some(*pid);
-            }
-            continue;
-        }
-        let has_config_key = provider_entry
-            .and_then(|v| v.get("apiKey").and_then(Value::as_str))
-            .is_some_and(|s| !s.trim().is_empty());
-        let has_env_key = pid
-            .api_key_env_var()
-            .is_some_and(|name| std::env::var(name).is_ok_and(|v| !v.is_empty()));
-        if has_config_key || has_env_key {
-            return Some(*pid);
-        }
-    }
-    None
-}
-
-fn apply_chat_route_update(
-    llm: &mut serde_json::Map<String, Value>,
-    route: &ModelRouteRequest,
-) -> anyhow::Result<()> {
-    let canonical_provider = ProviderId::from_route_name(&route.provider)
-        .map(|p| p.as_route_name().to_string())
-        .unwrap_or_else(|| route.provider.clone());
-    let model_id = route.model.trim().to_string();
-
-    let routing = super::setup::ensure_obj(llm, "routing", "llm.routing")?;
-    {
-        let chat = super::setup::ensure_obj(routing, "chat", "llm.routing.chat")?;
-        chat.insert("provider".into(), json!(canonical_provider));
-        chat.insert("model".into(), json!(model_id));
-        match route.reasoning_effort {
-            Some(effort) => {
-                chat.insert("reasoningEffort".into(), json!(effort));
-            }
-            None => {
-                chat.remove("reasoningEffort");
-            }
-        }
-    }
-    if !routing.contains_key("general") {
-        routing.insert(
-            "general".into(),
-            json!({ "provider": canonical_provider, "model": model_id }),
-        );
-    }
-    Ok(())
-}
-
-fn resolve_provider(raw_id: &str) -> Result<ProviderId, ApiError> {
-    ProviderId::from_route_name(raw_id)
-        .ok_or_else(|| ApiError::bad_request(format!("unknown provider `{raw_id}`")))
+    Json(build_settings_snapshot(runtime.paths(), runtime.workspace_root(), &runtime.llm_registry))
 }
 
 async fn settings_update_handler(
     State(runtime): State<Arc<Runtime>>,
     Json(request): Json<UpdateSettingsRequest>,
 ) -> Result<Json<UpdateSettingsResponse>, ApiError> {
-    if let Some(ref appearance) = request.appearance {
-        if !matches!(appearance.as_str(), "system" | "light" | "dark") {
-            return Err(ApiError::bad_request(format!(
-                "appearance must be 'system', 'light', or 'dark', got '{appearance}'"
-            )));
-        }
-    }
-    let validated_workspace = match &request.workspace_root {
-        Some(Some(root)) => Some(Some(
-            crate::runtime::config::validate_workspace_root(root)
-                .map_err(|e| ApiError::bad_request(e.to_string()))?,
-        )),
-        Some(None) => Some(None),
-        None => None,
-    };
-    let mut normalized_providers = Vec::with_capacity(request.providers.len());
-    for (raw_id, patch) in &request.providers {
-        normalized_providers.push((resolve_provider(raw_id)?, patch.clone()));
-    }
-    normalized_providers.sort_by_key(|(pid, patch)| {
-        let supplied_key = patch.api_key.as_deref().is_some_and(|s| !s.trim().is_empty());
-        (!supplied_key, pid.as_route_name())
-    });
-    if let Some(ref route) = request.chat_route {
-        resolve_provider(&route.provider)?;
-        if route.model.trim().is_empty() {
-            return Err(ApiError::bad_request("chatRoute.model must not be empty"));
-        }
-    }
-
-    let providers_changed = !normalized_providers.is_empty();
-    let mut workspace_changed = false;
-    let runtime_root = runtime.workspace_root().to_path_buf();
-    super::setup::update_config_json(runtime.paths(), true, |root, _| {
-        if let Some(keymap) = &request.keymap {
-            let desktop = super::setup::ensure_obj(root, "desktop", "desktop configuration")?;
-            let value = serde_json::to_value(keymap)?;
-            if value.as_array().is_some_and(|sections| !sections.is_empty()) {
-                desktop.insert("keymap".into(), value);
-            } else {
-                desktop.remove("keymap");
-            }
-        }
-        if let Some(ref appearance) = request.appearance {
-            super::setup::ensure_obj(root, "desktop", "desktop configuration")?.insert("appearance".into(), json!(appearance));
-        }
-        if let Some(language) = request.language {
-            super::setup::ensure_obj(root, "desktop", "desktop configuration")?.insert("language".into(), json!(language));
-        }
-        if let Some(ref target) = validated_workspace {
-            match target {
-                Some(canonical) => {
-                    workspace_changed = canonical.as_path() != runtime_root.as_path();
-                    root.insert("workspaceRoot".into(), json!(canonical.to_string_lossy().into_owned()));
-                }
-                None => {
-                    workspace_changed = root.remove("workspaceRoot").and_then(|v| v.as_str().map(|s| !s.trim().is_empty())).unwrap_or(false);
-                }
-            }
-        }
-        if providers_changed || request.chat_route.is_some() {
-            let llm = super::setup::ensure_obj(root, "llm", "llm configuration")?;
-            if providers_changed {
-                let providers = super::setup::ensure_obj(llm, "providers", "llm.providers")?;
-                for (pid, patch) in &normalized_providers {
-                    let entry = super::setup::ensure_obj(providers, pid.as_route_name(), "provider entry")?;
-                    if !pid.uses_subscription() {
-                        if patch.clear_api_key {
-                            entry.remove("apiKey");
-                        } else if let Some(trimmed) = patch.api_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                            entry.insert("apiKey".into(), json!(trimmed));
-                        }
-                        if let Some(ref base_url) = patch.base_url {
-                            match base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                                Some(url) => { entry.insert("baseUrl".into(), json!(url)); }
-                                None => { entry.remove("baseUrl"); }
-                            }
-                        }
-                    }
-                }
-                for (pid, patch) in &normalized_providers {
-                    let key = pid.as_route_name();
-                    if let Some(enabled) = patch.enabled {
-                        if let Some(Value::Array(disabled)) = llm.get_mut("disabled_providers") {
-                            disabled.retain(|v| v.as_str() != Some(key));
-                            if !enabled { disabled.push(json!(key)); }
-                        } else if !enabled {
-                            llm.insert("disabled_providers".into(), json!([key]));
-                        }
-                        if let Some(Value::Array(allow)) = llm.get_mut("enabled_providers") {
-                            allow.retain(|v| v.as_str() != Some(key));
-                            if enabled { allow.push(json!(key)); }
-                        }
-                    }
-                }
-            }
-            let has_existing_routes = llm.get("routing").and_then(Value::as_object).is_some_and(|r| !r.is_empty());
-            if let Some(ref route) = request.chat_route {
-                apply_chat_route_update(llm, route)?;
-            } else if providers_changed && !has_existing_routes {
-                if let Some(pid) = first_authenticated_patched_provider(llm, &normalized_providers) {
-                    let model_id = pid.meta().default_model;
-                    let routing = super::setup::ensure_obj(llm, "routing", "llm.routing")?;
-                    for task in ["chat", "general"] {
-                        routing.insert(task.into(), json!({ "provider": pid.as_route_name(), "model": model_id }));
-                    }
-                }
-            }
-        }
-        Ok(())
-    })
-    .map_err(|error| ApiError::bad_request(sanitize_error(&error)))?;
-
+    let workspace_changed = persist_settings(runtime.paths(), runtime.workspace_root(), &request)?;
+    let providers_changed = !request.providers.is_empty();
     let mut restart_required = workspace_changed;
     if (providers_changed || request.chat_route.is_some())
         && runtime.reload_llm_config(request.chat_route.is_none()).is_err()
@@ -1254,7 +769,7 @@ async fn settings_update_handler(
     Ok(Json(UpdateSettingsResponse {
         saved: true,
         restart_required,
-        settings: build_settings_snapshot(&runtime),
+        settings: build_settings_snapshot(runtime.paths(), runtime.workspace_root(), &runtime.llm_registry),
     }))
 }
 
@@ -2116,7 +1631,7 @@ impl ChatServer {
             .route("/chat", post(chat_handler).layer(DefaultBodyLimit::max(MAX_CHAT_BODY_BYTES)))
             .route("/context/read", post(context_read_handler))
             .layer(DefaultBodyLimit::max(MAX_DEFAULT_JSON_BODY_BYTES))
-            .layer(middleware::from_fn_with_state(AuthState { general_token: auth_token, memory_operator_capability, data_root }, auth_middleware))
+            .layer(middleware::from_fn_with_state(AuthState { version: DAEMON_API_VERSION, general_token: auth_token, memory_operator_capability, data_root }, auth_middleware))
             .with_state(runtime);
 
         let bound_port = listener.local_addr()?.port();
@@ -2152,6 +1667,7 @@ impl ChatServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::{settings::apply_chat_route_update, protocol::MEMORY_OPERATOR_CAPABILITY_HEADER};
     use crate::daemon::client::{ChatResponse, ChatSubmission, DaemonClient, OwnedAgentEvents};
     use crate::daemon::protocol::{
         ControlStatus, DaemonBootstrap,
@@ -2159,7 +1675,7 @@ mod tests {
         SessionHistoryRequest, SessionHistoryResponse, SessionPageQuery,
         SessionSnapshot, SettingsSnapshot, SetupResponse, ToolExecuteRequest, ToolExecuteResponse,
         UpdateProjectRequest, UpdateSessionRequest, UpdateSettingsRequest, UpdateSettingsResponse,
-        WorkingContextView, MAX_RUNTIME_EVENT_BYTES, MAX_SESSION_PAGE_BYTES,
+        WorkspaceFiles, WorkingContextView, MAX_RUNTIME_EVENT_BYTES, MAX_SESSION_PAGE_BYTES,
     };
     use crate::daemon::testing::TestServer;
     use plugin_config::DesktopLanguage;

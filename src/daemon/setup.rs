@@ -56,9 +56,9 @@ pub(crate) fn validate_runtime_configuration(paths: &RuntimePaths) -> anyhow::Re
     if !std::path::Path::new(&paths.config).exists() {
         anyhow::bail!("configuration requires setup");
     }
-    let config = match crate::runtime::config::load_config(paths)? {
-        crate::runtime::config::LoadConfigResult::Ok(config) => config,
-        crate::runtime::config::LoadConfigResult::StubWritten { .. } => {
+    let config = match plugin_config::load_config(paths)? {
+        plugin_config::LoadConfigResult::Ok(config) => config,
+        plugin_config::LoadConfigResult::StubWritten { .. } => {
             anyhow::bail!("configuration requires setup")
         }
     };
@@ -134,7 +134,7 @@ where
         .as_object_mut()
         .context("configuration must be an object")?;
     if !root.contains_key("agents") {
-        let agents = crate::runtime::config::AgentProfilesConfig::default();
+        let agents = plugin_config::AgentProfilesConfig::default();
         root.insert("agents".into(), serde_json::to_value(agents)?);
     }
     mutate(root, existing)?;
@@ -253,7 +253,7 @@ pub(crate) async fn serve_until_configured(
     paths: &RuntimePaths,
     shutdown: &mut watch::Receiver<bool>,
 ) -> anyhow::Result<Option<tokio::net::TcpListener>> {
-    let config = crate::runtime::config::load_daemon_config(paths)?;
+    let config = plugin_config::load_daemon_config(paths)?;
     let capability = load_or_create_capability(&paths.memory_operator_capability())?;
     let auth_token = config.effective_auth_token();
     let (completed, mut receiver) = mpsc::channel(1);
@@ -280,12 +280,13 @@ pub(crate) async fn serve_until_configured(
         .route("/v1/setup/skip", post(skip))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .layer(axum::middleware::from_fn_with_state(
-            super::server::AuthState {
+            super::auth::AuthState {
+                version: DAEMON_API_VERSION,
                 general_token: auth_token,
                 memory_operator_capability: capability,
                 data_root: paths.root.clone(),
             },
-            super::server::auth_middleware,
+            super::auth::auth_middleware,
         ))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, config.port))
@@ -334,7 +335,7 @@ mod tests {
     fn agents_with_read_instance(id: &str) -> Value {
         let profile = crate::features::standard_profile();
         let mut agents =
-            serde_json::to_value(crate::runtime::config::AgentProfilesConfig::from_profile(profile.clone())).unwrap();
+            serde_json::to_value(plugin_config::AgentProfilesConfig::from_profile(profile.clone())).unwrap();
         agents["profiles"][profile.id.as_str()]["features"]
             .as_array_mut()
             .unwrap()
@@ -381,7 +382,7 @@ mod tests {
         let old_config = read(&old_paths);
         // A config without profiles gets the standard profile, whether new or existing.
         for config in [&new_config, &old_config] {
-            let agents: crate::runtime::config::AgentProfilesConfig =
+            let agents: plugin_config::AgentProfilesConfig =
                 serde_json::from_value(config["agents"].clone()).unwrap();
             assert_eq!(
                 agents.default_snapshot().unwrap(),
