@@ -103,7 +103,15 @@ fn protect(paths: &RuntimePaths, routes: Router, status: &'static str) -> anyhow
                 })
             }),
         )
-        .layer(middleware::from_fn_with_state(auth, auth_middleware)))
+        .layer(middleware::from_fn_with_state(auth, auth_middleware))
+        .layer(middleware::map_response(
+            |mut response: axum::response::Response| async move {
+                response
+                    .headers_mut()
+                    .insert(wire::API_VERSION_HEADER, wire::API_VERSION.into());
+                response
+            },
+        )))
 }
 
 fn control_status(paths: &RuntimePaths, needs_setup: bool) -> Json<wire::ControlStatus> {

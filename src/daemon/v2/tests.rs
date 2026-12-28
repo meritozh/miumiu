@@ -47,16 +47,14 @@ async fn setup_authenticates_before_configuration_and_opens_no_store() {
     );
     let cap = load_or_create_capability(&paths.memory_operator_capability()).unwrap();
     let private = || request().header(MEMORY_OPERATOR_CAPABILITY_HEADER, &cap);
-    assert_eq!(
-        private()
-            .bearer_auth("fixture-token")
-            .header(wire::API_VERSION_HEADER, 2)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UPGRADE_REQUIRED
-    );
+    let stale = private()
+        .bearer_auth("fixture-token")
+        .header(wire::API_VERSION_HEADER, 2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::UPGRADE_REQUIRED);
+    assert_eq!(stale.headers()[wire::API_VERSION_HEADER], "3");
     assert_eq!(
         private()
             .header(wire::API_VERSION_HEADER, 3)
