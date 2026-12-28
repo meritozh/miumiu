@@ -95,14 +95,19 @@ pub fn router(app: Arc<Composition>) -> anyhow::Result<Router> {
         .merge(sessions::routes())
         .merge(streams::routes())
         .with_state(app.clone());
-    protect(app.paths(), routes, "ok")
+    protect(app.paths(), routes, "ok", app.cancellation())
 }
 
 fn invalid(error: impl std::fmt::Display) -> ApiError {
     ApiError::bad_request(sanitize_error(&error))
 }
 
-fn protect(paths: &RuntimePaths, routes: Router, status: &'static str) -> anyhow::Result<Router> {
+fn protect(
+    paths: &RuntimePaths,
+    routes: Router,
+    status: &'static str,
+    stop: CancellationToken,
+) -> anyhow::Result<Router> {
     let auth = AuthState {
         general_token: plugin_config::load_daemon_config(paths)?.effective_auth_token(),
         memory_operator_capability: load_or_create_capability(&paths.memory_operator_capability())?,
@@ -111,13 +116,20 @@ fn protect(paths: &RuntimePaths, routes: Router, status: &'static str) -> anyhow
     Ok(routes
         .route(
             "/health",
-            get(move || async move {
-                Json(wire::Health {
-                    status: status.into(),
-                    version: env!("CARGO_PKG_VERSION").into(),
-                    api_version: wire::API_VERSION,
-                    pid: std::process::id(),
-                })
+            get(move || {
+                let (code, status) = if stop.is_cancelled() {
+                    (StatusCode::SERVICE_UNAVAILABLE, "stopped")
+                } else {
+                    (StatusCode::OK, status)
+                };
+                async move {
+                    (code, Json(wire::Health {
+                        status: status.into(),
+                        version: env!("CARGO_PKG_VERSION").into(),
+                        api_version: wire::API_VERSION,
+                        pid: std::process::id(),
+                    }))
+                }
             }),
         )
         .layer(middleware::from_fn_with_state(auth, auth_middleware))
@@ -138,6 +150,7 @@ pub fn setup_router(paths: &RuntimePaths, configured: CancellationToken) -> anyh
     let save = paths.clone();
     let skip = paths.clone();
     let saved = configured.clone();
+    let skipped = configured.clone();
     let routes = Router::new()
         .route(
             "/v2/setup/status",
@@ -154,11 +167,11 @@ pub fn setup_router(paths: &RuntimePaths, configured: CancellationToken) -> anyh
             "/v2/setup/skip",
             post(move || async move {
                 setup::persist_skip_setup(&skip).map_err(invalid)?;
-                Ok::<_, ApiError>(complete(configured))
+                Ok::<_, ApiError>(complete(skipped))
             }),
         )
         .layer(DefaultBodyLimit::max(1024 * 1024));
-    protect(paths, routes, "setup")
+    protect(paths, routes, "setup", configured)
 }
 
 fn complete(configured: CancellationToken) -> Json<wire::SetupResponse> {

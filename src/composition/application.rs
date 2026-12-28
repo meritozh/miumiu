@@ -78,7 +78,7 @@ impl Composition {
         let prompts = SessionPrompts::new(&config.standing_orders, &skills.packages)?;
         let drivers = bindings(&config, &features, &sandbox, &router, tool_host);
         let (kernel, mcp) = start_kernel(paths, &config, &tools, drivers).await?;
-        let stop = CancellationToken::new();
+        let stop = kernel.host_token();
         let app = Self {
             _guard: stop.clone().drop_guard(),
             paths: paths.clone(),

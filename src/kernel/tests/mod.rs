@@ -96,6 +96,15 @@ fn drivers(cwd: &Path, model: MockModel) -> Drivers {
     }
 }
 
+impl Kernel {
+    pub(crate) async fn inject_read_failure(&self) {
+        let result: Result<()> = self.reader.read(|_| {
+            Err(StoreError::Io(std::io::Error::other("injected read failure")).into())
+        }).await;
+        assert!(matches!(result, Err(Error::Store(StoreError::Io(_)))));
+    }
+}
+
 /// An I/O failure can land on either side of the durability boundary.
 struct FaultStore {
     inner: mmdb::Store,

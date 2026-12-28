@@ -407,6 +407,16 @@ impl Kernel {
         }
     }
 
+    /// Storage failures cancel the host too. Ordinary host shutdown can
+    /// still drain its consumers before asking the kernel to stop.
+    pub(crate) fn host_token(&self) -> tokio_util::sync::CancellationToken {
+        self.supervisor.root.child_token()
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.supervisor.root.is_cancelled()
+    }
+
     pub async fn shutdown(self) -> Result<()> {
         self.supervisor.shutdown().await;
         drop(self.writer);
