@@ -243,11 +243,14 @@ async fn project_and_layout_cas_survive_two_writers_and_recreation() {
     let patch = wire::PatchProject {
         expected_revision: created.revision,
         patch: wire::UpdateProjectRequest {
-            instructions: Some(Some("Rules".into())),
+            instructions: Some(Some("  Rules  ".into())),
             ..Default::default()
         },
     };
     let updated = b.update_project(&id, &patch).await.unwrap();
+    assert_eq!(updated.project.instructions.as_deref(), Some("Rules"));
+    assert_eq!(updated.project.created_at_ts, created.project.created_at_ts);
+    assert_eq!(updated.project.workspace_root, created.project.workspace_root);
     conflict(a.update_project(&id, &patch).await, Some(updated.revision));
     conflict(
         a.delete_project(&id, created.revision).await,
@@ -269,6 +272,50 @@ async fn project_and_layout_cas_survive_two_writers_and_recreation() {
     let second = b.put_layout(&layout).await.unwrap();
     assert!(second.revision > first.revision);
     conflict(a.delete_layout(first.revision).await, Some(second.revision));
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn concurrent_project_patches_have_one_winner_and_preserve_omitted_fields() {
+    let server = Server::start([]).await;
+    let (a, b) = (&server.a, &server.b);
+    let created = a.create_project(&wire::CreateProjectRequest {
+        name: "Project".into(),
+        instructions: Some("Original".into()),
+        workspace_root: None,
+    }).await.unwrap();
+    let id = &created.project.id;
+    let rename = wire::PatchProject {
+        expected_revision: created.revision,
+        patch: wire::UpdateProjectRequest {
+            name: Some("  New    title ".into()),
+            ..Default::default()
+        },
+    };
+    let clear = wire::PatchProject {
+        expected_revision: created.revision,
+        patch: wire::UpdateProjectRequest {
+            instructions: Some(None),
+            ..Default::default()
+        },
+    };
+    let (left, right) = tokio::join!(a.update_project(id, &rename), b.update_project(id, &clear));
+    let (winner, loser) = match (left, right) {
+        (Ok(row), other) => {
+            assert_eq!(row.project.name, "New title");
+            assert_eq!(row.project.instructions.as_deref(), Some("Original"));
+            (row, other)
+        }
+        (other, Ok(row)) => {
+            assert_eq!(row.project.name, "Project");
+            assert_eq!(row.project.instructions, None);
+            (row, other)
+        }
+        errors => panic!("both edits failed: {errors:?}"),
+    };
+    conflict(loser, Some(winner.revision));
+    assert_eq!(winner.revision, created.revision + 1);
+    assert_eq!(b.projects().await.unwrap()[0].project, winner.project);
     server.shutdown().await;
 }
 

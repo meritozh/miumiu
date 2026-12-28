@@ -1,5 +1,7 @@
 //! The daemon's single-store composition. The host owns all background
 //! work. A stream owns a subscription, never the kernel or its lease.
+mod projects;
+pub(crate) use projects::{Project, ProjectError};
 mod session;
 mod settings;
 

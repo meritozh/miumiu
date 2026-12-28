@@ -13,7 +13,15 @@ use tokio_util::sync::CancellationToken;
 
 use super::{history, PreviewDigest, PurgeReport, SessionId};
 
+type Patch = Box<dyn FnOnce(serde_json::Value) -> serde_json::Result<serde_json::Value> + Send>;
+
 enum Write {
+    PatchSetting(
+        super::SettingKey,
+        u64,
+        Patch,
+        oneshot::Sender<Result<Option<super::Setting>>>,
+    ),
     Expire(SessionId, u64, u64, oneshot::Sender<Result<()>>),
     Memory(Mutation, u64, oneshot::Sender<Result<Applied>>),
     Title(SessionId, Option<String>, oneshot::Sender<Result<()>>),
@@ -117,6 +125,16 @@ impl Committer {
         self.request(|reply| Write::Title(id, title, reply)).await
     }
 
+    pub async fn patch_setting(
+        &self,
+        key: super::SettingKey,
+        expected: u64,
+        patch: Patch,
+    ) -> Result<Option<super::Setting>> {
+        self.request(|reply| Write::PatchSetting(key, expected, patch, reply))
+            .await
+    }
+
     pub async fn set_setting(
         &self,
         key: super::SettingKey,
@@ -195,6 +213,10 @@ fn write_loop(
                     .map_err(Error::request);
                 publish(result, reply, &notify, &stop);
             }
+            Write::PatchSetting(key, expected, patch, reply) => {
+                let result = patch_setting(&*store, key, expected, patch);
+                publish(result, reply, &notify, &stop);
+            }
             Write::Setting(key, expected, value, reply) => {
                 let result = store
                     .commit_setting(key, expected, value.as_ref())
@@ -220,6 +242,28 @@ fn write_loop(
             }
         }
     }
+}
+
+// Read and merge on the writer. Even a request naming a future revision
+// cannot race an intervening commit and overwrite fields it never read.
+fn patch_setting(
+    store: &dyn Store,
+    key: super::SettingKey,
+    expected: u64,
+    patch: Patch,
+) -> Result<(Option<CommitCursor>, Option<super::Setting>)> {
+    let Some(row) = store
+        .snapshot()
+        .setting(key.clone())
+        .map_err(Error::request)?
+    else {
+        return Ok((None, None));
+    };
+    let value = patch(row.value).map_err(anyhow::Error::from)?;
+    let (cursor, revision) = store
+        .commit_setting(key, expected, Some(&value))
+        .map_err(Error::request)?;
+    Ok((Some(cursor), Some(super::Setting { revision, value })))
 }
 
 fn publish<T>(

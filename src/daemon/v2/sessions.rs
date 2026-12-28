@@ -1,4 +1,4 @@
-use super::{input, invalid, projects, view, wire, ApiError, App, Reply};
+use super::{input, invalid, view, wire, ApiError, App, Reply};
 use crate::{
     composition::{SessionAgent, SessionOptions},
     kernel::PreviewDigest,
@@ -66,7 +66,7 @@ async fn open(State(app): State<App>, Json(request): Json<wire::Open>) -> Reply<
     }
     let options = request.options.unwrap_or_default();
     let project = match options.project_id {
-        Some(id) => Some(projects::project(&app, id).await?.project),
+        Some(id) => Some(app.project(id).await?.record),
         None => None,
     };
     let agent = match &options.agent {

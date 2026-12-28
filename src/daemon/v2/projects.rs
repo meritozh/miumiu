@@ -1,7 +1,8 @@
 use super::{encoding, invalid, wire, ApiError, App, Reply};
 use crate::{
+    composition::{Project, ProjectError},
     daemon::workspace,
-    kernel::{Setting, SettingKey},
+    kernel::SettingKey,
 };
 use axum::{
     extract::{Path, Query, State},
@@ -9,12 +10,9 @@ use axum::{
     routing::{get, patch},
     Json, Router,
 };
-use wire::ProjectRecord;
 use miumiu_core::{profiles::WORKSPACE_READ, session::SessionId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::Path as Directory;
-use uuid::Uuid;
 
 pub(super) fn routes() -> Router<App> {
     Router::new()
@@ -27,11 +25,24 @@ pub(super) fn routes() -> Router<App> {
         .route("/v2/workspace/files", get(files))
 }
 
-fn decode(row: Setting) -> Result<wire::Project, ApiError> {
-    Ok(wire::Project {
-        revision: row.revision,
-        project: serde_json::from_value(row.value).map_err(encoding)?,
-    })
+impl From<ProjectError> for ApiError {
+    fn from(error: ProjectError) -> Self {
+        match error {
+            ProjectError::Kernel(err) => err.into(),
+            ProjectError::Encoding(err) => encoding(err),
+            ProjectError::Missing => ApiError::not_found(error.to_string()),
+            ProjectError::EmptyName | ProjectError::Workspace(_) => invalid(error),
+        }
+    }
+}
+
+impl From<Project> for wire::Project {
+    fn from(row: Project) -> Self {
+        Self {
+            revision: row.revision,
+            project: row.record,
+        }
+    }
 }
 
 async fn list(State(app): State<App>) -> Reply<Vec<wire::Project>> {
@@ -39,80 +50,17 @@ async fn list(State(app): State<App>) -> Reply<Vec<wire::Project>> {
 }
 
 pub(super) async fn all(app: &App) -> Result<Vec<wire::Project>, ApiError> {
-    let mut rows = app
-        .kernel()
-        .projects()
-        .await?
-        .into_iter()
-        .map(decode)
-        .collect::<Result<Vec<_>, _>>()?;
-    rows.sort_by_key(|row| std::cmp::Reverse(row.project.updated_at_ts));
-    Ok(rows)
-}
-
-pub(super) async fn project(app: &App, id: String) -> Result<wire::Project, ApiError> {
-    let row = app
-        .kernel()
-        .setting(SettingKey::Project(id))
-        .await?
-        .ok_or_else(|| ApiError::not_found("unknown project"))?;
-    decode(row)
-}
-
-fn normalized(text: Option<String>) -> Option<String> {
-    text.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
-}
-
-async fn save(app: &App, mut project: ProjectRecord, expected: u64) -> Reply<wire::Project> {
-    project.name = project
-        .name
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if project.name.is_empty() {
-        return Err(ApiError::bad_request("missing project name"));
-    }
-    project.instructions = normalized(project.instructions);
-    project.workspace_root = normalized(project.workspace_root)
-        .map(|path| {
-            let canonical = app
-                .session_workspace(Some(Directory::new(&path)))
-                .map_err(invalid)?;
-            Ok::<_, ApiError>(canonical.to_string_lossy().into_owned())
-        })
-        .transpose()?;
-    project.updated_at_ts = chrono::Utc::now().timestamp_millis() as u64;
-    if expected == 0 {
-        project.created_at_ts = project.updated_at_ts;
-    }
-    let revision = app
-        .kernel()
-        .set_setting(
-            SettingKey::Project(project.id.clone()),
-            expected,
-            Some(serde_json::to_value(&project).map_err(encoding)?),
-        )
-        .await?;
-    Ok(Json(wire::Project { project, revision }))
+    Ok(app.projects().await?.into_iter().map(Into::into).collect())
 }
 
 async fn create(
     State(app): State<App>,
     Json(request): Json<wire::CreateProjectRequest>,
 ) -> Reply<wire::Project> {
-    save(
-        &app,
-        ProjectRecord {
-            id: Uuid::now_v7().to_string(),
-            name: request.name,
-            workspace_root: request.workspace_root,
-            instructions: request.instructions,
-            created_at_ts: 0,
-            updated_at_ts: 0,
-        },
-        0,
-    )
-    .await
+    let project = app
+        .create_project(request.name, request.workspace_root, request.instructions)
+        .await?;
+    Ok(Json(project.into()))
 }
 
 async fn update(
@@ -120,24 +68,17 @@ async fn update(
     Path(id): Path<String>,
     Json(request): Json<wire::PatchProject>,
 ) -> Reply<wire::Project> {
-    let mut row = project(&app, id).await?;
-    if row.revision != request.expected_revision {
-        return Err(crate::kernel::Error::SettingConflict {
-            current: row.revision,
-        }
-        .into());
-    }
     let patch = request.patch;
-    if let Some(name) = patch.name {
-        row.project.name = name;
-    }
-    if let Some(root) = patch.workspace_root {
-        row.project.workspace_root = root;
-    }
-    if let Some(text) = patch.instructions {
-        row.project.instructions = text;
-    }
-    save(&app, row.project, row.revision).await
+    let project = app
+        .update_project(
+            id,
+            request.expected_revision,
+            patch.name,
+            patch.workspace_root,
+            patch.instructions,
+        )
+        .await?;
+    Ok(Json(project.into()))
 }
 
 async fn delete(
@@ -247,11 +188,7 @@ async fn files(
                 .cwd,
         )
     } else if let Some(id) = query.project_id.clone() {
-        project(&app, id)
-            .await?
-            .project
-            .workspace_root
-            .map(Into::into)
+        app.project(id).await?.record.workspace_root.map(Into::into)
     } else {
         None
     };

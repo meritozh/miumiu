@@ -322,6 +322,16 @@ impl Kernel {
             .await
     }
 
+    /// The patch runs on the single writer and must be a pure value transform.
+    pub(crate) async fn patch_setting(
+        &self,
+        key: SettingKey,
+        expected: u64,
+        patch: impl FnOnce(serde_json::Value) -> serde_json::Result<serde_json::Value> + Send + 'static,
+    ) -> Result<Option<Setting>> {
+        self.writer.patch_setting(key, expected, Box::new(patch)).await
+    }
+
     pub async fn set_setting(
         &self,
         key: SettingKey,
