@@ -1,5 +1,7 @@
 #![cfg(target_os = "macos")]
 
+mod v2;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};

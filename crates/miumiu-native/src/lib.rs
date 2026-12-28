@@ -2,6 +2,7 @@
 
 mod daemon;
 mod host;
+mod v2;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -35,6 +36,11 @@ pub struct LaunchState {
 /// Platform and daemon operations injected by the host binary (`miumiu`).
 /// Kept as a trait so `crates/miumiu-native` stays decoupled from root `miumiu`.
 pub trait DaemonHost: Send + Sync + 'static {
+    /// Legacy embedders must opt in. Never substitute the user's default root.
+    fn client_v2(&self) -> futures::future::BoxFuture<'_, miumiu_client::Result<miumiu_client::Client>> {
+        Box::pin(async { Err(miumiu_client::Error::Protocol("host does not support API 3")) })
+    }
+
     fn launch_state(&self) -> anyhow::Result<LaunchState>;
     fn ensure_daemon(&self) -> anyhow::Result<DaemonConnection>;
     fn submit_setup(&self, payload: Value) -> anyhow::Result<Value>;
@@ -165,6 +171,110 @@ pub struct MiuMiuNative;
 
 #[module]
 impl MiuMiuNative {
+    /// API 3 commands return the JSON encoding of the shared client response.
+    pub fn setup_status() -> Later<String> {
+        v2::command(async { v2::client().await?.setup_status().await })
+    }
+
+    pub fn apply_setup(request_json: String) -> Later<String> {
+        v2::request(request_json, |client, body| async move { client.setup(&body).await })
+    }
+
+    pub fn skip_onboarding() -> Later<String> {
+        v2::command(async { v2::client().await?.skip_setup().await })
+    }
+
+    pub fn bootstrap() -> Later<String> {
+        v2::command(async { v2::client().await?.bootstrap().await })
+    }
+
+    pub fn list_sessions() -> Later<String> {
+        v2::command(async { v2::client().await?.sessions().await })
+    }
+
+    /// Open or fork at a visible entry using the client's Open contract.
+    pub fn open_session(request_json: String) -> Later<String> {
+        v2::request(request_json, |client, body| async move { client.open(&body).await })
+    }
+
+    pub fn session(session_id: String) -> Later<String> {
+        v2::command(async move {
+            let id = v2::id(&session_id)?;
+            v2::client().await?.session(id).await
+        })
+    }
+
+    pub fn set_session_title(session_id: String, title_json: String) -> Later<String> {
+        v2::request_by_id(session_id, title_json, |client, id, body: miumiu_client::Title| async move {
+            client.set_title(id, body.title).await
+        })
+    }
+
+    pub fn session_history(session_id: String, query_json: String) -> Later<String> {
+        v2::request_by_id(session_id, query_json, |client, id, query| async move {
+            client.history(id, &query).await
+        })
+    }
+
+    /// A single receipt response. Turn progress belongs to watchSession.
+    pub fn send_input(session_id: String, input_json: String) -> Later<String> {
+        v2::request_by_id(session_id, input_json, |client, id, input| async move {
+            client.input(id, &input).await
+        })
+    }
+
+    pub fn withdraw_input(session_id: String, receipt_id: String) -> Later<String> {
+        v2::command(async move {
+            let session = v2::id(&session_id)?;
+            let receipt = v2::id(&receipt_id)?;
+            v2::client().await?.withdraw(session, receipt).await
+        })
+    }
+
+    pub fn stop_turn(session_id: String) -> Later<String> {
+        v2::command(async move {
+            let id = v2::id(&session_id)?;
+            v2::client().await?.stop(id).await
+        })
+    }
+
+    pub fn change_mode(session_id: String, mode_json: String) -> Later<String> {
+        v2::request_by_id(session_id, mode_json, |client, id, mode| async move {
+            client.change_mode(id, &mode).await
+        })
+    }
+
+    pub fn preview_purge(session_id: String) -> Later<String> {
+        v2::command(async move {
+            let id = v2::id(&session_id)?;
+            v2::client().await?.preview_purge(id).await
+        })
+    }
+
+    pub fn purge_session(session_id: String, digest: String) -> Later<String> {
+        v2::command(async move {
+            let id = v2::id(&session_id)?;
+            v2::client().await?.purge(id, digest).await
+        })
+    }
+
+    /// A JSON string of standard base64, scoped to a visible entry in this session.
+    pub fn session_blob(session_id: String, key: String) -> Later<String> {
+        v2::command(async move {
+            use base64::Engine;
+            let id = v2::id(&session_id)?;
+            let bytes = v2::client().await?.blob(id, &key).await?;
+            Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+        })
+    }
+
+    /// Answer by displayed revision, or resolve an uncertain effect with evidence.
+    pub fn submit_gate(gate_id: String, command_json: String) -> Later<String> {
+        v2::request_by_id(gate_id, command_json, |client, id, body| async move {
+            client.gate(id, &body).await
+        })
+    }
+
     /// Returns `{ needsSetup, appearance, language, dataRoot, setupProviders }` for startup routing.
     pub fn get_launch_state() -> Later<String> {
         spawn_blocking_json(|| current_host().launch_state())

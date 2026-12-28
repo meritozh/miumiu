@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
+use futures::future::BoxFuture;
+use miumiu_client::{Client, Error as ClientError};
 use miumiu_contracts::daemon::{
     is_pid_alive, read_capability, read_pid_file, reap_spawned_children, spawn_daemon_process,
     stop_daemon_pid, try_remove_pid_file_if_matches, verify_daemon_identity_proof,
@@ -71,6 +73,7 @@ struct SetupInput {
 /// `nsh dev`, `nsh package`, and `miumiu-desktop`).
 pub struct LocalDaemonHost {
     paths: RuntimePaths,
+    client: tokio::sync::OnceCell<Client>,
 }
 
 impl LocalDaemonHost {
@@ -86,14 +89,27 @@ impl LocalDaemonHost {
                     .filter(|v| !v.trim().is_empty())
             })
             .unwrap_or_else(RuntimePaths::default_root);
-        Self {
-            paths: RuntimePaths::resolve(&root),
-        }
+        Self::with_paths(RuntimePaths::resolve(&root))
     }
 
     /// Constructs a host bound to explicit [`RuntimePaths`].
     pub fn with_paths(paths: RuntimePaths) -> Self {
-        Self { paths }
+        Self {
+            paths,
+            client: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    async fn connect_v2(&self) -> miumiu_client::Result<Client> {
+        // Attaching to a verified, already running service needs no binary.
+        let missing = match resolve_daemon_binary() {
+            Ok(exe) => return Client::connect_or_start(&self.paths, &exe).await,
+            Err(error) => error,
+        };
+        match Client::connect(&self.paths).await {
+            Err(ClientError::Transport(e)) if e.is_connect() => Err(missing.into()),
+            result => result,
+        }
     }
 
     fn ensure_control_connection(
@@ -211,6 +227,15 @@ impl LocalDaemonHost {
 }
 
 impl DaemonHost for LocalDaemonHost {
+    fn client_v2(&self) -> BoxFuture<'_, miumiu_client::Result<Client>> {
+        Box::pin(async {
+            self.client
+                .get_or_try_init(|| self.connect_v2())
+                .await
+                .cloned()
+        })
+    }
+
     fn launch_state(&self) -> anyhow::Result<LaunchState> {
         let (_conn, health_status, status) = self.ensure_control_connection()?;
         let needs_setup = status.needs_setup.is_none_or(|f| f || health_status == "setup");

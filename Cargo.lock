@@ -3645,6 +3645,7 @@ dependencies = [
  "base64 0.23.1",
  "futures",
  "libc",
+ "miumiu-client",
  "miumiu-contracts",
  "nsh-base",
  "nsh-bundler",
