@@ -36,6 +36,7 @@ type Media = BTreeMap<miumiu_core::session::BlobRef, Vec<u8>>;
 type Reply<T> = oneshot::Sender<Result<T>>;
 
 pub(super) enum Next {
+    Recorded,
     Refused(&'static str),
     Invoke(builtin::Dispatch),
     Waiting(oneshot::Receiver<()>),

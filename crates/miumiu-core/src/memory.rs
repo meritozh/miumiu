@@ -1,4 +1,5 @@
 //! Distillation status and checks for sensitive text.
+pub mod tools;
 use serde::{Deserialize, Serialize};
 
 /// Whether the daemon distills memories from conversations right now.

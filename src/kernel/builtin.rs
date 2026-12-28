@@ -182,6 +182,7 @@ impl Worker {
         let (attempt, completion) = loop {
             match self.mailbox.dispatch(self.turn, call).await {
                 Ok(Next::Refused(reason)) => break (0, Completion::Err(reason.into())),
+                Ok(Next::Recorded) => return Ok(ControlFlow::Continue(())),
                 Ok(Next::Invoke(dispatch)) => {
                     break (dispatch.intent.attempt, self.invoke(dispatch).await)
                 }
@@ -323,7 +324,7 @@ pub(super) fn authorize(
     let effect = tool.effect.effect_class;
     let claim = match (tool.execution, effect) {
         _ if tool.effect.approval == ApprovalClass::Child => None,
-        (Execution::Builtin, EffectClass::Pure | EffectClass::ReadOnly) => None,
+        (Execution::Builtin | Execution::Memory, EffectClass::Pure | EffectClass::ReadOnly) => None,
         (Execution::Builtin, _) if tool.effect.approval == ApprovalClass::WorkspaceEdit => {
             Some(ResourceClaim::Workspace(spec.cwd.clone()))
         }

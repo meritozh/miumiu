@@ -71,9 +71,12 @@ async fn runtime_profile_research_reads_with_web_memory_and_skills() {
             "glob",
             "grep",
             "read",
+            "recall",
+            "remember",
             "skill_read",
             "web_fetch",
             "web_search",
+            "zoom",
         ],
     )
     .await;

@@ -1,6 +1,9 @@
 //! Memory operations share the same physical writer as the session log.
 //! Only host code can submit a validated distillation round. No model or
 //! tool receives the store, an unbounded query, or the writer handle.
+mod model;
+pub use model::ModelMemory;
+
 use super::{Error, Kernel, Result, SessionId};
 use miumiu_core::alignment::{
     AlignmentProvider, CardChange, CardFact, CardScope, FactClass, MemoryDelta, MemoryEvent, Scope,
@@ -19,6 +22,28 @@ pub enum SourceContent {
     Expired { at_ms: u64 },
 }
 
+fn cited_entries(db: &mmdb::ReadView, memory: &Memory) -> Result<Vec<SourceContent>> {
+    let mut sources = Vec::with_capacity(memory.sources.len());
+    for source in &memory.sources {
+        if let Some(at_ms) = db.expired_at(source.session)? {
+            sources.push(SourceContent::Expired { at_ms });
+            continue;
+        }
+        let (head, _) = db.session_tip(source.session)?.ok_or(Error::NotFound)?;
+        if source.seq < head.spec.visible_from {
+            return Err(Error::NotFound);
+        }
+        let record = db
+            .records(source.session, source.seq.saturating_sub(1))
+            .next()
+            .transpose()?
+            .filter(|r| r.seq == source.seq)
+            .ok_or(mmdb::StoreError::Corrupt("missing cited memory source"))?;
+        sources.push(SourceContent::Available(record));
+    }
+    Ok(sources)
+}
+
 impl Kernel {
     /// Fetch only the cited entries in this revision and one snapshot.
     /// Expiry strips originals. A purge removes the whole fact.
@@ -26,24 +51,7 @@ impl Kernel {
         self.reader
             .read(move |db| {
                 let memory = db.memory(id)?.ok_or(Error::NotFound)?;
-                let mut sources = Vec::with_capacity(memory.sources.len());
-                for source in &memory.sources {
-                    if let Some(at_ms) = db.expired_at(source.session)? {
-                        sources.push(SourceContent::Expired { at_ms });
-                        continue;
-                    }
-                    let (head, _) = db.session_tip(source.session)?.ok_or(Error::NotFound)?;
-                    if source.seq < head.spec.visible_from {
-                        return Err(Error::NotFound);
-                    }
-                    let record = db
-                        .records(source.session, source.seq.saturating_sub(1))
-                        .next()
-                        .transpose()?
-                        .filter(|r| r.seq == source.seq)
-                        .ok_or(mmdb::StoreError::Corrupt("missing cited memory source"))?;
-                    sources.push(SourceContent::Available(record));
-                }
+                let sources = cited_entries(db, &memory)?;
                 Ok((memory, sources))
             })
             .await

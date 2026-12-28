@@ -100,6 +100,9 @@ impl Tree {
         let session = &self.sessions[&id];
         let root = &self.sessions[&self.root];
         let dispatch = session.proposal(turn, call, &root.head.spec().features.digest)?;
+        if dispatch.intent.policy.execution == miumiu_core::entry::Execution::Memory {
+            return self.dispatch_memory(id, turn, dispatch).await;
+        }
         if dispatch.effect.approval == miumiu_core::tool::ApprovalClass::Child {
             return self.open_child(id, dispatch).await;
         }
@@ -163,7 +166,7 @@ impl Tree {
         Ok(None)
     }
 
-    async fn commit_dispatch(&mut self, id: SessionId, turn: Turn, event: Event) -> Result<()> {
+    pub(super) async fn commit_dispatch(&mut self, id: SessionId, turn: Turn, event: Event) -> Result<()> {
         let change = miumiu_core::decide::decide_in_tree(
             &self.sessions[&id].view,
             &self.sessions[&self.root].view,

@@ -15,7 +15,7 @@ pub fn on_restart(intent: &Intent, policy_now: &ToolPolicy) -> RestartDecision {
     match pinned.execution {
         Execution::Shell | Execution::Mcp | Execution::AcpWritable => return Uncertain,
         Execution::AcpReadOnly => return Interrupted,
-        Execution::Builtin => {}
+        Execution::Builtin | Execution::Memory => {}
     }
     let current = pinned.permitted
         && pinned == policy_now

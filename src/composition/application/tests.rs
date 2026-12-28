@@ -10,6 +10,7 @@ use std::{fs, time::Duration};
 use tokio::time::timeout;
 use uuid::Uuid;
 
+mod memory;
 mod wire;
 
 fn config() -> Value {

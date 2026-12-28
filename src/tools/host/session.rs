@@ -130,6 +130,16 @@ impl ToolHost for SessionToolHost {
                 revision: host.revision.clone(),
             });
         }
+        if session.disclose_memory {
+            offers.extend(
+                miumiu_core::memory::tools::definitions().map(|(definition, effect)| ToolOffer {
+                    definition,
+                    effect,
+                    execution: Execution::Memory,
+                    revision: host.revision.clone(),
+                }),
+            );
+        }
         Ok(offers)
     }
 
