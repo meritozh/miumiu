@@ -5,6 +5,8 @@ pub struct RuntimePaths {
     pub root: String,
     pub config: String,
     pub state_dir: String,
+    /// Single kernel store for sessions, memory and settings.
+    pub store_dir: String,
     /// Durable operational state: conversations, runs, and queues.
     pub runtime_store_dir: String,
     /// Authoritative context, including original history and reusable records.
@@ -42,6 +44,7 @@ impl RuntimePaths {
             root: normalized.to_string(),
             config: s(&root_path.join("config.json")),
             state_dir: s(&state_dir),
+            store_dir: s(&state_dir.join("mmdb-v8")),
             runtime_store_dir: s(&state_dir.join("runtime-context-v1")),
             memory_store_dir: s(&state_dir.join("content-v2")),
             data_dir: s(&data_dir),
@@ -92,7 +95,7 @@ mod tests {
         let paths = RuntimePaths::resolve("/tmp/miumiu");
         assert_eq!(
             [
-                paths.root.as_str(), paths.config.as_str(), paths.state_dir.as_str(),
+                paths.root.as_str(), paths.config.as_str(), paths.state_dir.as_str(), paths.store_dir.as_str(),
                 paths.runtime_store_dir.as_str(), paths.memory_store_dir.as_str(),
                 paths.data_dir.as_str(),
                 paths.agents_dir.as_str(), paths.run_dir.as_str(),
@@ -101,7 +104,7 @@ mod tests {
                 paths.catalog_dir.as_str(), paths.catalog.as_str(),
             ],
             [
-                "/tmp/miumiu", "/tmp/miumiu/config.json", "/tmp/miumiu/state-v2",
+                "/tmp/miumiu", "/tmp/miumiu/config.json", "/tmp/miumiu/state-v2", "/tmp/miumiu/state-v2/mmdb-v8",
                 "/tmp/miumiu/state-v2/runtime-context-v1", "/tmp/miumiu/state-v2/content-v2",
                 "/tmp/miumiu/data",
                 "/tmp/miumiu/agents", "/tmp/miumiu/run",
@@ -135,6 +138,7 @@ mod tests {
         paths.bootstrap_directories().unwrap();
 
         assert!(std::path::Path::new(&paths.state_dir).exists());
+        assert!(!std::path::Path::new(&paths.store_dir).exists());
         assert!(!std::path::Path::new(&paths.runtime_store_dir).exists());
         assert!(!std::path::Path::new(&paths.memory_store_dir).exists());
         assert!(std::path::Path::new(&paths.agents_dir).exists());
