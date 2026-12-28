@@ -1,11 +1,11 @@
 //! Explicit public projections. Provider reasoning, signatures, policy keys
 //! and private system/card references are never fields of a client view.
-use crate::kernel::{self, SessionSummary};
+use crate::kernel::{self, memory, memory::MemoryClass, SessionSummary};
 use miumiu_client as wire;
 use miumiu_core::{
-    decide::TurnState,
+    decide::{ReceiptStatus, TurnState},
     entry as log,
-    session::{AgentRef, HeadRecord, SessionKind},
+    session::{AgentRef, HeadRecord, SessionId, SessionKind},
 };
 
 fn head(head: HeadRecord) -> wire::Head {
@@ -187,7 +187,7 @@ fn context(kind: log::ContextKind) -> wire::ContextKind {
     }
 }
 
-pub(super) fn entry(row: log::Record) -> wire::Entry {
+fn entry(row: log::Record) -> wire::Entry {
     use log::{Entry, ToolResult};
     use wire::{Content, ToolStatus};
     let content = match row.entry {
@@ -359,5 +359,80 @@ pub(super) fn inbox(page: kernel::InboxPage, settings: u64) -> wire::InboxFrame 
                 settings,
             },
         },
+    }
+}
+
+pub(super) fn memory(m: memory::Memory) -> wire::Memory {
+    let class = match m.class {
+        MemoryClass::Personal => wire::MemoryClass::Personal,
+        MemoryClass::Knowledge => wire::MemoryClass::Knowledge,
+    };
+    let origin = match m.origin {
+        memory::Origin::Owner => wire::Origin::Owner,
+        memory::Origin::Distilled => wire::Origin::Distilled,
+    };
+    wire::Memory {
+        id: m.id,
+        class,
+        origin,
+        text: m.text,
+        revision: m.revision,
+        forgotten: m.forgotten,
+        revised_at_ms: m.revised_at_ms,
+        sources: m
+            .sources
+            .into_iter()
+            .map(|s| wire::Source {
+                session: s.session.0,
+                seq: s.seq,
+            })
+            .collect(),
+    }
+}
+
+pub(super) fn memory_detail(
+    memory: memory::Memory,
+    sources: Vec<memory::SourceContent>,
+) -> wire::MemoryDetail {
+    let evidence = sources
+        .into_iter()
+        .map(|s| match s {
+            memory::SourceContent::Available(row) => wire::Evidence::Available(entry(row)),
+            memory::SourceContent::Expired { at_ms } => wire::Evidence::Expired(at_ms),
+        })
+        .collect();
+    wire::MemoryDetail {
+        memory: self::memory(memory),
+        evidence,
+    }
+}
+
+pub(super) fn history(page: kernel::HistoryPage) -> wire::History {
+    wire::History {
+        entries: page.records.into_iter().map(entry).collect(),
+        before: page.before,
+    }
+}
+
+pub(super) fn receipt(status: ReceiptStatus) -> wire::Receipt {
+    match status {
+        ReceiptStatus::Accepted(seq) => wire::Receipt::Accepted { seq },
+        ReceiptStatus::Pending => wire::Receipt::Pending,
+        ReceiptStatus::Withdrawn => wire::Receipt::Withdrawn,
+        ReceiptStatus::Tombstone => wire::Receipt::Tombstone,
+    }
+}
+
+pub(super) fn purge(row: kernel::PurgeReport) -> wire::Purge {
+    let ids = |ids: Vec<SessionId>| ids.into_iter().map(|s| s.0).collect();
+    wire::Purge {
+        root: row.root.0,
+        sessions: ids(row.sessions),
+        forks: ids(row.forks),
+        memories: row.memories,
+        blocked: ids(row.blocked),
+        digest: hex::encode(row.digest.0),
+        visibility_epoch: row.visibility_epoch.0,
+        purged: row.purged,
     }
 }

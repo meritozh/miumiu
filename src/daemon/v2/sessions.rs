@@ -1,7 +1,7 @@
 use super::{input, invalid, projects, view, wire, ApiError, App, Reply};
 use crate::{
     composition::{SessionAgent, SessionOptions},
-    kernel::{PreviewDigest, PurgeReport},
+    kernel::PreviewDigest,
 };
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
@@ -9,7 +9,6 @@ use axum::{
     Json, Router,
 };
 use miumiu_core::{
-    decide::ReceiptStatus,
     entry::{Answer, Resolution},
     permission::Asked,
     session::{AgentRef, BlobRef, GateId, ReceiptId, SessionId},
@@ -35,14 +34,17 @@ pub(super) fn routes() -> Router<App> {
 }
 
 async fn list(State(app): State<App>) -> Reply<Vec<wire::Session>> {
-    Ok(Json(
-        app.kernel()
-            .sessions()
-            .await?
-            .into_iter()
-            .map(view::session)
-            .collect(),
-    ))
+    all(&app).await.map(Json)
+}
+
+pub(super) async fn all(app: &App) -> Result<Vec<wire::Session>, ApiError> {
+    Ok(app
+        .kernel()
+        .sessions()
+        .await?
+        .into_iter()
+        .map(view::session)
+        .collect())
 }
 
 async fn read(State(app): State<App>, Path(id): Path<Uuid>) -> Reply<wire::Session> {
@@ -114,10 +116,7 @@ async fn history(
         .kernel()
         .history(SessionId(id), q.before, q.limit.unwrap_or(64))
         .await?;
-    Ok(Json(wire::History {
-        entries: page.records.into_iter().map(view::entry).collect(),
-        before: page.before,
-    }))
+    Ok(Json(view::history(page)))
 }
 
 fn digest(value: &str) -> Result<[u8; 32], ApiError> {
@@ -148,12 +147,7 @@ async fn submit(
         .kernel()
         .submit_with_media(SessionId(id), upload.input, upload.media)
         .await?;
-    Ok(Json(match receipt.status {
-        ReceiptStatus::Accepted(seq) => wire::Receipt::Accepted { seq },
-        ReceiptStatus::Pending => wire::Receipt::Pending,
-        ReceiptStatus::Withdrawn => wire::Receipt::Withdrawn,
-        ReceiptStatus::Tombstone => wire::Receipt::Tombstone,
-    }))
+    Ok(Json(view::receipt(receipt.status)))
 }
 
 async fn withdraw(
@@ -191,7 +185,9 @@ async fn change_mode(
 }
 
 async fn preview(State(app): State<App>, Path(id): Path<Uuid>) -> Reply<wire::Purge> {
-    Ok(report(app.kernel().purge(SessionId(id), None).await?))
+    Ok(Json(view::purge(
+        app.kernel().purge(SessionId(id), None).await?,
+    )))
 }
 
 async fn purge(
@@ -200,23 +196,9 @@ async fn purge(
     Json(body): Json<wire::Confirm>,
 ) -> Reply<wire::Purge> {
     let confirm = PreviewDigest(digest(&body.digest)?);
-    Ok(report(
+    Ok(Json(view::purge(
         app.kernel().purge(SessionId(id), Some(confirm)).await?,
-    ))
-}
-
-fn report(row: PurgeReport) -> Json<wire::Purge> {
-    let ids = |ids: Vec<SessionId>| ids.into_iter().map(|s| s.0).collect();
-    Json(wire::Purge {
-        root: row.root.0,
-        sessions: ids(row.sessions),
-        forks: ids(row.forks),
-        memories: row.memories,
-        blocked: ids(row.blocked),
-        digest: hex::encode(row.digest.0),
-        visibility_epoch: row.visibility_epoch.0,
-        purged: row.purged,
-    })
+    )))
 }
 
 async fn gate(

@@ -1,4 +1,4 @@
-use super::{control_status, invalid, projects, setup, view, wire, ApiError, App, Reply};
+use super::{control_status, invalid, projects, sessions, setup, wire, ApiError, App, Reply};
 use crate::{
     daemon::settings,
     llm::{
@@ -48,14 +48,8 @@ async fn bootstrap(State(app): State<App>) -> Reply<wire::Bootstrap> {
         process_id: std::process::id(),
         data_root: app.paths().root.clone(),
         workspace_root: app.workspace().to_string_lossy().into_owned(),
-        sessions: app
-            .kernel()
-            .sessions()
-            .await?
-            .into_iter()
-            .map(view::session)
-            .collect(),
-        projects: projects::list(State(app.clone())).await?.0,
+        sessions: sessions::all(&app).await?,
+        projects: projects::all(&app).await?,
         providers,
         models: models(&app, None),
         chat_route: app.registry().route_for(TaskType::Chat),

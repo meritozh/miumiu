@@ -1,10 +1,7 @@
 //! Only the composition's granted memory feature may expose owner controls.
 //! Operations, expected revisions and citations are interpreted by Kernel.
 use super::{invalid, view, wire, ApiError, App, Reply};
-use crate::kernel::{
-    memory::{self, MemoryClass},
-    Kernel,
-};
+use crate::kernel::{memory::MemoryClass, Kernel};
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -39,34 +36,6 @@ fn class(kind: wire::MemoryClass) -> MemoryClass {
     }
 }
 
-fn item(m: memory::Memory) -> wire::Memory {
-    let class = match m.class {
-        MemoryClass::Personal => wire::MemoryClass::Personal,
-        MemoryClass::Knowledge => wire::MemoryClass::Knowledge,
-    };
-    let origin = match m.origin {
-        memory::Origin::Owner => wire::Origin::Owner,
-        memory::Origin::Distilled => wire::Origin::Distilled,
-    };
-    wire::Memory {
-        id: m.id,
-        class,
-        origin,
-        text: m.text,
-        revision: m.revision,
-        forgotten: m.forgotten,
-        revised_at_ms: m.revised_at_ms,
-        sources: m
-            .sources
-            .into_iter()
-            .map(|s| wire::Source {
-                session: s.session.0,
-                seq: s.seq,
-            })
-            .collect(),
-    }
-}
-
 async fn list(
     State(app): State<App>,
     Query(query): Query<wire::MemoryQuery>,
@@ -89,31 +58,21 @@ async fn list(
         .map_err(super::encoding)?;
     Ok(Json(wire::MemoryPage {
         distillation: app.distillation_state(),
-        memories: page.memories.into_iter().map(item).collect(),
+        memories: page.memories.into_iter().map(view::memory).collect(),
         next,
     }))
 }
 
 async fn detail(State(app): State<App>, Path(id): Path<Uuid>) -> Reply<wire::MemoryDetail> {
     let (memory, sources) = granted(&app)?.memory_detail(id).await?;
-    let evidence = sources
-        .into_iter()
-        .map(|s| match s {
-            memory::SourceContent::Available(row) => wire::Evidence::Available(view::entry(row)),
-            memory::SourceContent::Expired { at_ms } => wire::Evidence::Expired(at_ms),
-        })
-        .collect();
-    Ok(Json(wire::MemoryDetail {
-        memory: item(memory),
-        evidence,
-    }))
+    Ok(Json(view::memory_detail(memory, sources)))
 }
 
 async fn remember(State(app): State<App>, Json(body): Json<wire::Remember>) -> Reply<wire::Memory> {
     let memory = granted(&app)?
         .remember(body.operation, class(body.class), body.text)
         .await?;
-    Ok(Json(item(memory)))
+    Ok(Json(view::memory(memory)))
 }
 
 async fn revise(
@@ -124,7 +83,7 @@ async fn revise(
     let memory = granted(&app)?
         .revise(body.operation, id, Some(body.expected_revision), body.text)
         .await?;
-    Ok(Json(item(memory)))
+    Ok(Json(view::memory(memory)))
 }
 
 async fn forget(
@@ -135,7 +94,7 @@ async fn forget(
     let memory = granted(&app)?
         .forget(body.operation, id, Some(body.expected_revision))
         .await?;
-    Ok(Json(item(memory)))
+    Ok(Json(view::memory(memory)))
 }
 
 async fn clear(State(app): State<App>) -> Reply<usize> {

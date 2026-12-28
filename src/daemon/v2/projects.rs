@@ -34,7 +34,11 @@ fn decode(row: Setting) -> Result<wire::Project, ApiError> {
     })
 }
 
-pub(super) async fn list(State(app): State<App>) -> Reply<Vec<wire::Project>> {
+async fn list(State(app): State<App>) -> Reply<Vec<wire::Project>> {
+    all(&app).await.map(Json)
+}
+
+pub(super) async fn all(app: &App) -> Result<Vec<wire::Project>, ApiError> {
     let mut rows = app
         .kernel()
         .projects()
@@ -43,7 +47,7 @@ pub(super) async fn list(State(app): State<App>) -> Reply<Vec<wire::Project>> {
         .map(decode)
         .collect::<Result<Vec<_>, _>>()?;
     rows.sort_by_key(|row| std::cmp::Reverse(row.project.updated_at_ts));
-    Ok(Json(rows))
+    Ok(rows)
 }
 
 pub(super) async fn project(app: &App, id: String) -> Result<wire::Project, ApiError> {
