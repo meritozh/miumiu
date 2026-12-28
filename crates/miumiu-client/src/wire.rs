@@ -130,6 +130,7 @@ pub struct MemoryQuery {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryPage {
+    pub distillation: miumiu_contracts::memory::DistillationState,
     pub memories: Vec<Memory>,
     pub next: Option<String>,
 }

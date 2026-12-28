@@ -2,6 +2,7 @@
 //! Only the setup router is valid before acquiring the kernel lease.
 mod control;
 mod input;
+mod memory;
 mod projects;
 mod sessions;
 mod streams;
@@ -70,6 +71,7 @@ fn encoding(error: serde_json::Error) -> ApiError {
 pub fn router(app: App) -> anyhow::Result<Router> {
     let routes = Router::new()
         .merge(control::routes())
+        .merge(memory::routes())
         .merge(projects::routes())
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .merge(sessions::routes())

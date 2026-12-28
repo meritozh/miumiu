@@ -103,11 +103,19 @@ struct Server {
 
 impl Server {
     async fn start(turns: impl IntoIterator<Item = Vec<Mock>>) -> Self {
+        Self::configured(turns, |_| {}).await
+    }
+
+    async fn configured(
+        turns: impl IntoIterator<Item = Vec<Mock>>,
+        configure: impl FnOnce(&mut serde_json::Value),
+    ) -> Self {
         let (dir, paths, socket) = listen().await;
         let mut config: serde_json::Value =
             serde_json::from_slice(&fs::read(&paths.config).unwrap()).unwrap();
         let route = json!({"provider":"openai","model":"fixture"});
         config["llm"] = json!({"providers":{"openai":{"apiKey":"fixture"}},"routing":{"chat":route,"general":route}});
+        configure(&mut config);
         fs::write(&paths.config, config.to_string()).unwrap();
         fs::write(&paths.catalog,json!([{"provider":"openai","id":"fixture","name":"Offline",
         "limit":{"context":128000,"output":4096},"capabilities":{"tools":true,"reasoning":true,"attachment":true,"modalities":{"input":["text","image"],"output":["text"]}}}]).to_string()).unwrap();

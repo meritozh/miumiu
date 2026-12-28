@@ -245,3 +245,96 @@ async fn era_mismatch_and_invalid_cursors_reset_both_streams_and_settings_invali
         .is_snapshot());
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn memory_operations_publish_inbox_hints_and_preserve_revision_conflicts() {
+    use wire::{MemoryClass, MemoryQuery};
+    let server = Server::start([]).await;
+    let (a, b) = (&server.a, &server.b);
+    let mut inbox = b.inbox(None);
+    let before = next(&mut inbox).await;
+    let add = wire::Remember {
+        operation: Uuid::new_v4(),
+        class: MemoryClass::Personal,
+        text: "short answers".into(),
+    };
+    let first = a.remember(&add).await.unwrap();
+    let changed = next(&mut inbox).await;
+    assert_eq!(changed.previous, Some(before.cursor));
+    assert!(changed.data.hints.memory > before.data.hints.memory);
+    assert_eq!(b.remember(&add).await.unwrap().id, first.id);
+    let other = a
+        .remember(&wire::Remember {
+            operation: Uuid::new_v4(),
+            class: MemoryClass::Knowledge,
+            text: "fixture".into(),
+        })
+        .await
+        .unwrap();
+    let mut q = MemoryQuery {
+        limit: Some(1),
+        ..Default::default()
+    };
+    let page = b.memories(&q).await.unwrap();
+    assert_eq!(
+        page.distillation,
+        miumiu_contracts::memory::DistillationState::Active
+    );
+    assert_eq!(page.memories[0].id, first.id);
+    q.after = page.next;
+    assert_eq!(b.memories(&q).await.unwrap().memories[0].id, other.id);
+    let revised = a
+        .revise(
+            first.id,
+            &wire::Revise {
+                operation: Uuid::new_v4(),
+                expected_revision: first.revision,
+                text: "clear answers".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let forget = |expected_revision| wire::Forget {
+        operation: Uuid::new_v4(),
+        expected_revision,
+    };
+    conflict(
+        b.forget(first.id, &forget(first.revision)).await,
+        Some(revised.revision),
+    );
+    assert_eq!(a.clear_memory().await.unwrap(), 0);
+    assert_eq!(b.memory(first.id).await.unwrap().memory.text, revised.text);
+    assert!(
+        b.forget(first.id, &forget(revised.revision))
+            .await
+            .unwrap()
+            .forgotten
+    );
+    assert_eq!(
+        a.memories(&MemoryQuery::default())
+            .await
+            .unwrap()
+            .memories
+            .len(),
+        1
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn runtime_profile_without_memory_denies_both_read_and_write() {
+    let server=Server::configured([],|config|{
+        config["agents"]=json!({"defaultProfile":"reader","profiles":{
+            "reader":{"id":"reader","revision":1,"features":[{"feature":miumiu_core::profiles::WORKSPACE_READ}]}
+        }});
+    }).await;
+    assert!(matches!(
+        server.a.memories(&wire::MemoryQuery::default()).await,
+        Err(wire::Error::Http { status: 503, .. })
+    ));
+    assert!(matches!(
+        server.b.clear_memory().await,
+        Err(wire::Error::Http { status: 503, .. })
+    ));
+    server.shutdown().await;
+}

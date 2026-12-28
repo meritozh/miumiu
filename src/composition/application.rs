@@ -126,6 +126,17 @@ impl Composition {
         self.router.registry()
     }
 
+    pub fn distillation_state(&self) -> miumiu_contracts::memory::DistillationState {
+        use miumiu_contracts::memory::DistillationState;
+        if !self.config.memory.distill.enabled {
+            return DistillationState::Disabled;
+        }
+        if crate::memory::distill::distill_task(self.registry()).is_none() {
+            return DistillationState::Unrouted;
+        }
+        DistillationState::Active
+    }
+
     pub fn workspace(&self) -> &Path {
         self.sandbox.root()
     }
