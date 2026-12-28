@@ -21,7 +21,7 @@ use miumiu_core::{
     },
     permission::exposes,
     render::{Message, RequestPlan},
-    session::{CallId, EffectKey, Model, ReasoningEffort, SessionHead, SessionSpec, Turn},
+    session::{CallId, EffectKey, Model, SessionHead, SessionSpec, Turn},
     tool::ApprovalClass,
     EffectClass,
 };
@@ -487,12 +487,7 @@ async fn model_request(plan: RequestPlan, model: &Model, reader: &Reader) -> Res
         temperature: None,
         model_output_limit: None,
         supports_reasoning: model.reasoning_effort.is_some(),
-        reasoning_effort: model.reasoning_effort.map(|effort| match effort {
-            ReasoningEffort::Low => llm::ReasoningEffort::Low,
-            ReasoningEffort::Medium => llm::ReasoningEffort::Medium,
-            ReasoningEffort::High => llm::ReasoningEffort::High,
-            ReasoningEffort::Max => llm::ReasoningEffort::Max,
-        }),
+        reasoning_effort: model.reasoning_effort,
     })
 }
 

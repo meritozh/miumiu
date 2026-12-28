@@ -1,22 +1,13 @@
 //! A generation uses the exact model frozen when the session opened.
 use super::{LlmRouter, ProviderId, Registry, RoutedModel, TaskType};
-use crate::llm::{types::ReasoningEffort, window::WindowBudget};
+use crate::llm::window::WindowBudget;
 use anyhow::{ensure, Context};
 use futures::StreamExt;
 use miumiu_core::model::{
     ModelClient, ModelError, ModelRequest, ModelResponse, ModelStream, ModelStreamEvent,
 };
-use miumiu_core::session::{self, Model};
+use miumiu_core::session::Model;
 use std::sync::Arc;
-
-fn effort(value: ReasoningEffort) -> session::ReasoningEffort {
-    match value {
-        ReasoningEffort::Low => session::ReasoningEffort::Low,
-        ReasoningEffort::Medium => session::ReasoningEffort::Medium,
-        ReasoningEffort::High => session::ReasoningEffort::High,
-        ReasoningEffort::Max => session::ReasoningEffort::Max,
-    }
-}
 
 struct Route {
     routed: RoutedModel,
@@ -48,7 +39,7 @@ impl Route {
         let provider = routed.provider.id.as_route_name();
         let model = Model {
             id: format!("{scope}/{provider}/{stamp}/{}", routed.route.model),
-            reasoning_effort: routed.route.reasoning_effort.map(effort),
+            reasoning_effort: routed.route.reasoning_effort,
         };
         Ok(Self {
             routed,
@@ -119,7 +110,7 @@ impl LlmRouter {
     fn dispatch(&self, mut request: ModelRequest) -> anyhow::Result<Dispatch> {
         let frozen = Model {
             id: std::mem::take(&mut request.model),
-            reasoning_effort: request.reasoning_effort.map(effort),
+            reasoning_effort: request.reasoning_effort,
         };
         let Route { routed, budget, .. } = Route::current(&self.registry, &frozen)?;
         let client = self.connect(&routed, TaskType::Chat)?;

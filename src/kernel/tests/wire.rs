@@ -3,9 +3,9 @@
 use super::*;
 use crate::llm::providers::{mock::MockStreamEvent as Mock, wire::check_encoders};
 use miumiu_core::{
-    model::{ModelMessage, UserContent},
     entry::{ModelItem, Outcome},
-    session::ReasoningEffort,
+    llm::ReasoningEffort,
+    model::{ModelMessage, UserContent},
 };
 use serde_json::json;
 
@@ -111,10 +111,7 @@ async fn m1_both_encoders_keep_the_prefix_across_steps_turns_and_reopen() {
                 Some("Test instructions\n\nA frozen card")
             );
             assert_eq!(request.model, "mock-model");
-            assert_eq!(
-                request.reasoning_effort,
-                Some(miumiu_core::llm::ReasoningEffort::Medium)
-            );
+            assert_eq!(request.reasoning_effort, Some(ReasoningEffort::Medium));
             assert_eq!(request.tools[0].name, "echo");
         }
         if turn == 1 {

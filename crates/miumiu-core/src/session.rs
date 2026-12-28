@@ -1,6 +1,6 @@
 //! A head is frozen at open. The store keeps only its record and content
 //! addresses. Loading and validating the three blobs happens once per epoch.
-use crate::{permission::EffectiveMode, FeatureSnapshot};
+use crate::{llm::ReasoningEffort, permission::EffectiveMode, FeatureSnapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -43,15 +43,6 @@ pub enum SessionKind {
 pub enum AgentRef {
     Builtin { route: String },
     External { profile: String },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ReasoningEffort {
-    Low,
-    Medium,
-    High,
-    Max,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

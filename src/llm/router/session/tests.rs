@@ -4,7 +4,7 @@ use crate::llm::{
         mock::{MockModel, MockStreamEvent as Mock},
         ConnectModel,
     },
-    types::{LlmConfig, ModelInfo},
+    types::{LlmConfig, ModelInfo, ReasoningEffort},
 };
 use miumiu_core::model::ModelMessage;
 use serde_json::json;
@@ -65,7 +65,7 @@ fn request(model: &Model) -> ModelRequest {
         tools: vec![],
         max_tokens: None,
         temperature: None,
-        reasoning_effort: model.reasoning_effort.map(|_| ReasoningEffort::High),
+        reasoning_effort: model.reasoning_effort,
         model_output_limit: None,
         supports_reasoning: false,
     }
@@ -79,7 +79,7 @@ async fn frozen_routes_share_a_router_but_keep_provider_limits_and_prefixes() {
         .session_model(Some((ProviderId::Anthropic, NAME)))
         .unwrap();
     assert_ne!(chat.id, pinned.id);
-    assert_eq!(chat.reasoning_effort, Some(session::ReasoningEffort::High));
+    assert_eq!(chat.reasoning_effort, Some(ReasoningEffort::High));
     assert_eq!(router.input_tokens(&chat).unwrap(), 14000);
     assert_eq!(router.input_tokens(&pinned).unwrap(), 6500);
     let mut stream = router.stream(request(&chat)).await.unwrap();
