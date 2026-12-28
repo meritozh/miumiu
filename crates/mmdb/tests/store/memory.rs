@@ -774,3 +774,59 @@ fn model_recall_ranks_scoped_facts_by_trust_and_excludes_unreviewed_tool_claims(
     assert_eq!(view.recall("tea", None, None).unwrap(), [owner]);
     assert!(view.model_memory(injected, None).unwrap().is_none());
 }
+
+#[test]
+fn review_pages_cross_classes_and_drop_confirmed_or_forgotten_facts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::create(&dir.path().join("db")).unwrap();
+    for (n, class, text) in [(1, Personal, "tea"), (2, Knowledge, "water")] {
+        let session = settled(&db, n);
+        db.commit_memory(&round(&session, vec![source(class, text, vec![1])]), 1)
+            .unwrap();
+    }
+    save(&db, 1, add(Personal, "coffee"));
+    let view = db.snapshot();
+    let first = view.memory_page(None, true, None, 1).unwrap();
+    let water = &first.memories[0];
+    assert_eq!(water.text, "water");
+    assert!(first.next.is_some());
+    assert!(view.memories(None, first.next, 1).is_err());
+    assert!(view
+        .memory_page(Some(Personal), true, first.next, 1)
+        .is_err());
+    let last = view.memory_page(None, true, first.next, 1).unwrap();
+    let tea = &last.memories[0];
+    assert_eq!(tea.text, "tea");
+    assert!(last.next.is_none());
+    assert_eq!(
+        view.memory_page(Some(Personal), true, None, 1)
+            .unwrap()
+            .memories,
+        last.memories
+    );
+    save(
+        &db,
+        2,
+        OwnerEdit::Confirm {
+            id: water.id,
+            expected: water.revision,
+            text: None,
+        },
+    );
+    save(
+        &db,
+        3,
+        OwnerEdit::Forget {
+            id: tea.id,
+            expected: Some(tea.revision),
+        },
+    );
+    for class in [None, Some(Personal), Some(Knowledge)] {
+        assert!(db
+            .snapshot()
+            .memory_page(class, true, None, 1)
+            .unwrap()
+            .memories
+            .is_empty());
+    }
+}

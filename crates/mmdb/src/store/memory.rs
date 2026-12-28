@@ -138,6 +138,7 @@ pub struct ProposalResult {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct MemoryCursor {
+    review: bool,
     only: Option<FactClass>,
     class: FactClass,
     cursor: CommitCursor,

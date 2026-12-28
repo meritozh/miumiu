@@ -63,8 +63,21 @@ impl Kernel {
         after: Option<MemoryCursor>,
         limit: usize,
     ) -> Result<MemoryPage> {
+        self.memory_page(class, false, after, limit).await
+    }
+
+    pub async fn memory_page(
+        &self,
+        class: Option<FactClass>,
+        review: bool,
+        after: Option<MemoryCursor>,
+        limit: usize,
+    ) -> Result<MemoryPage> {
         self.reader
-            .read(move |db| db.memories(class, after, limit).map_err(Error::request))
+            .read(move |db| {
+                db.memory_page(class, review, after, limit)
+                    .map_err(Error::request)
+            })
             .await
     }
 

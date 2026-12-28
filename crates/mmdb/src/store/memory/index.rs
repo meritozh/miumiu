@@ -9,13 +9,20 @@ const MAX_QUERY_BYTES: usize = 4096;
 const MAX_MATCH_BYTES: usize = 64 * 1024;
 const ORDER: &[u8] = b"memory-order/";
 
-fn order(class: FactClass, cursor: CommitCursor, id: Uuid) -> Vec<u8> {
-    let tag = match class {
+fn class_tag(class: FactClass) -> u8 {
+    match class {
         FactClass::Personal => 0,
         FactClass::Feedback => 1,
         FactClass::Project => 2,
         FactClass::Knowledge => 3,
-    };
+    }
+}
+
+fn review_tag(only: Option<FactClass>) -> u8 {
+    only.map_or(4, |class| 5 + class_tag(class))
+}
+
+fn order(tag: u8, cursor: CommitCursor, id: Uuid) -> Vec<u8> {
     [ORDER, &[tag], &(!cursor.0).to_be_bytes(), id.as_bytes()].concat()
 }
 
@@ -44,7 +51,12 @@ impl Storage {
 
     fn keys(&self, fact: &Fact, mut visit: impl FnMut(&Space, Vec<u8>)) {
         let item = &fact.item;
-        visit(&self.spaces.meta, order(item.class, fact.cursor, item.id));
+        let mut index_order = |tag| visit(&self.spaces.meta, order(tag, fact.cursor, item.id));
+        index_order(class_tag(item.class));
+        if item.tier.owner().is_none() {
+            index_order(review_tag(None));
+            index_order(review_tag(Some(item.class)));
+        }
         let mut post = |partition: &[u8]| {
             for prefix in self.terms(&item.text, partition) {
                 visit(
@@ -80,16 +92,36 @@ impl ReadView {
         after: Option<MemoryCursor>,
         limit: usize,
     ) -> Result<MemoryPage> {
+        self.memory_page(only, false, after, limit)
+    }
+
+    /// Pending proposals in reverse commit order, including across classes.
+    pub fn memory_page(
+        &self,
+        only: Option<FactClass>,
+        review: bool,
+        after: Option<MemoryCursor>,
+        limit: usize,
+    ) -> Result<MemoryPage> {
         if !(1..=100).contains(&limit)
-            || after.is_some_and(|c| c.only != only || only.is_some_and(|class| c.class != class))
+            || after.is_some_and(|c| {
+                c.review != review || c.only != only || only.is_some_and(|class| c.class != class)
+            })
         {
             return Err(StoreError::Invalid("invalid memory page"));
         }
-        let first = only.unwrap_or(FactClass::Personal);
-        let last = only.unwrap_or(FactClass::Knowledge);
+        let tag = |class| {
+            if review {
+                review_tag(only)
+            } else {
+                class_tag(class)
+            }
+        };
+        let first = tag(only.unwrap_or(FactClass::Personal));
+        let last = tag(only.unwrap_or(FactClass::Knowledge));
         let lower = match after {
             None => Bound::Included(order(first, CommitCursor(u64::MAX), Uuid::nil())),
-            Some(c) => Bound::Excluded(order(c.class, c.cursor, c.id)),
+            Some(c) => Bound::Excluded(order(tag(c.class), c.cursor, c.id)),
         };
         let upper = Bound::Included(order(last, CommitCursor(0), Uuid::max()));
         let spaces = &self.storage.spaces;
@@ -104,10 +136,14 @@ impl ReadView {
             )?);
             let fact = self.indexed_fact(id)?;
             let class = fact.item.class;
-            if order(class, fact.cursor, id) != key.as_ref() {
+            if order(tag(class), fact.cursor, id) != key.as_ref()
+                || only.is_some_and(|wanted| wanted != class)
+                || (review && fact.item.tier.owner().is_some())
+            {
                 return Err(StoreError::Corrupt("stale memory order"));
             }
             next = Some(MemoryCursor {
+                review,
                 only,
                 class,
                 cursor: fact.cursor,
