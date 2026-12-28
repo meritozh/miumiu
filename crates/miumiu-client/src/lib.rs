@@ -15,3 +15,6 @@ pub const API_VERSION: u32 = 3;
 mod commands;
 mod connection;
 pub use connection::{Client, Error, Result};
+mod stream;
+
+pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;

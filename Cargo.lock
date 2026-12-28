@@ -3592,6 +3592,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "bytes",
+ "futures",
  "miumiu-contracts",
  "miumiu-core",
  "plugin-config",
