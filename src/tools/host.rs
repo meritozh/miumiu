@@ -1,4 +1,7 @@
-//! Bind an immutable, already workspace-scoped tool set to kernel calls.
+//! Bind workspace-scoped tool sets to kernel calls.
+mod session;
+pub use session::SessionToolHost;
+
 use super::{
     dispatch::validate_tool_arguments,
     registry::ToolSetSnapshot,
@@ -25,11 +28,16 @@ use tokio_util::sync::CancellationToken;
 pub struct SnapshotHost {
     cwd: PathBuf,
     tools: ToolSetSnapshot,
+    revision: String,
 }
 
 impl SnapshotHost {
     pub fn new(cwd: PathBuf, tools: ToolSetSnapshot) -> Self {
-        Self { cwd, tools }
+        Self {
+            cwd,
+            revision: tools.generation().to_string(),
+            tools,
+        }
     }
 
     fn scoped(&self, session: &SessionSpec) -> anyhow::Result<ToolSetSnapshot> {
@@ -74,7 +82,7 @@ impl SnapshotHost {
             },
             effect,
             execution,
-            revision: self.tools.generation().to_string(),
+            revision: self.revision.clone(),
         }
     }
 
@@ -90,6 +98,7 @@ impl SnapshotHost {
         let offer = self.offer(tool);
         anyhow::ensure!(
             policy.permitted
+                && policy.target == self.cwd.to_string_lossy()
                 && policy.revision == offer.revision
                 && policy.execution == offer.execution
                 && call.intent.effect == offer.effect.effect_class

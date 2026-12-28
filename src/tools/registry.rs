@@ -139,6 +139,10 @@ impl ToolSetSnapshot {
         &self.features.digest
     }
 
+    pub(crate) fn matches_features(&self, features: &FeatureSnapshot) -> bool {
+        self.features.as_ref() == features
+    }
+
     /// Rebind only to a subset of the frozen grants, with identical configurations.
     pub(crate) fn attenuated(&self, features: &FeatureSnapshot) -> anyhow::Result<Self> {
         features.ensure_attenuates(&self.features)?;

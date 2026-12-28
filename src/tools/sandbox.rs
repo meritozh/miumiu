@@ -140,6 +140,14 @@ impl Sandbox {
         &self.root
     }
 
+    /// Identify the directory actually held by the file tools, even if its
+    /// old path has since been replaced.
+    pub(crate) fn directory_identity(&self) -> std::io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = self.directory.metadata()?;
+        Ok((metadata.dev(), metadata.ino()))
+    }
+
     /// Whether the canonical `path` is protected, as `jail` decides it: an
     /// external agent may not take it as its working directory either.
     pub fn protects(&self, path: &Path) -> bool {
