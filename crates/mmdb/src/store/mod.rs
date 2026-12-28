@@ -2,6 +2,7 @@
 //! and the lease, so reopening requires dropping all views of the old era.
 mod blobs;
 mod commit;
+pub mod memory;
 mod purge;
 mod read;
 mod settings;
@@ -77,6 +78,8 @@ pub enum StoreError {
     ClaimConflict,
     #[error("missing blob content")]
     MissingBlob,
+    #[error("memory revision changed to {current}")]
+    MemoryConflict { current: u64 },
     #[error("setting revision changed to {current}")]
     SettingConflict { current: u64 },
 }
@@ -144,6 +147,8 @@ struct Spaces {
     receipts: Space,
     claims: Space,
     blobs: Space,
+    facts: Space,
+    postings: Space,
     projects: Space,
     ui: Space,
     meta: Space,
@@ -157,12 +162,8 @@ impl Spaces {
             }
             Ok(engine.keyspace(name, KeyspaceCreateOptions::default)?)
         };
-        // Reserved, empty until cutover. All integers are big-endian.
-        // memory_events: global u64 sequence. facts: 16-byte fact ID.
-        // postings: scope digest (32) || term digest (32) || fact ID.
-        for name in ["memory_events", "facts", "postings"] {
-            space(name)?;
-        }
+        // Reserved for P3. Facts and postings are already transactional.
+        space("memory_events")?;
         Ok(Self {
             sessions: space("sessions")?,
             log: space("log")?,
@@ -171,6 +172,8 @@ impl Spaces {
             receipts: space("receipts")?,
             claims: space("claims")?,
             blobs: space("blobs")?,
+            facts: space("facts")?,
+            postings: space("postings")?,
             projects: space("projects")?,
             ui: space("ui")?,
             meta: space("meta")?,

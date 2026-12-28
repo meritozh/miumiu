@@ -684,3 +684,6 @@ fn staged_claims_use_stable_order_and_reject_unknown_or_overlapping_ranges_atomi
         .unwrap();
     assert_eq!(store.snapshot().claims().count(), 4);
 }
+
+#[path = "store/memory.rs"]
+mod memory;

@@ -49,7 +49,13 @@ impl Store {
         }
         refs.apply(&mut tx, &spaces.blobs, &Default::default())?;
         let cursor = spaces.reserve_cursor(&mut tx)?;
-        spaces.update_hints(&mut tx, |h| h.sessions = cursor)?;
+        let removed = view.purge_memories(&mut tx, &ids)?;
+        spaces.update_hints(&mut tx, |h| {
+            h.sessions = cursor;
+            if removed {
+                h.memory = cursor;
+            }
+        })?;
         // A consumer resuming before this cursor may have missed a gate
         // deletion or hold a disclosure from a now-retired source.
         tx.insert(&spaces.meta, VISIBILITY, cursor.0.to_be_bytes());

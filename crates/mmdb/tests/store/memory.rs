@@ -1,0 +1,295 @@
+use super::*;
+use mmdb::store::memory::{
+    Applied, Distillation, DistilledChange, Memory,
+    MemoryClass::{self, Knowledge, Personal},
+    Mutation, Origin, OwnerEdit, MAX_MEMORY_SOURCES, MAX_MEMORY_TEXT_BYTES,
+};
+
+fn owner(operation: u128, edit: OwnerEdit) -> Mutation {
+    Mutation::Owner {
+        operation: Uuid::from_u128(operation),
+        edit,
+    }
+}
+
+fn save(db: &Store, op: u128, edit: OwnerEdit) -> Memory {
+    let (_, Applied::Item(item)) = db.commit_memory(&owner(op, edit), 100).unwrap() else {
+        panic!()
+    };
+    item
+}
+
+fn add(class: MemoryClass, text: &str) -> OwnerEdit {
+    OwnerEdit::Add {
+        class,
+        text: text.into(),
+    }
+}
+
+fn round(view: &SessionView, changes: Vec<DistilledChange>) -> Mutation {
+    Mutation::Distill(Distillation {
+        session: view.head.spec.id,
+        from: 0,
+        through: view.state.seq,
+        changes,
+    })
+}
+
+fn source(class: MemoryClass, text: &str, sources: Vec<u64>) -> DistilledChange {
+    DistilledChange::Add {
+        class,
+        text: text.into(),
+        sources,
+    }
+}
+
+#[test]
+fn owner_edits_replay_check_revisions_and_page_the_latest_active_facts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("db");
+    let db = Store::create(&root).unwrap();
+    for bad in [" ", &"x".repeat(MAX_MEMORY_TEXT_BYTES + 1)] {
+        assert!(matches!(
+            db.commit_memory(&owner(1, add(Personal, bad)), 1),
+            Err(StoreError::Invalid(_))
+        ));
+    }
+    let first = save(&db, 1, add(Personal, "tea"));
+    assert_eq!(first, save(&db, 1, add(Personal, "tea")));
+    assert!(matches!(
+        db.commit_memory(&owner(1, add(Personal, "coffee")), 100),
+        Err(StoreError::ReceiptConflict)
+    ));
+    assert_eq!(db.snapshot().cursor().unwrap(), CommitCursor(1));
+    let other = save(&db, 2, add(Personal, "London"));
+    let revise = OwnerEdit::Revise {
+        id: first.id,
+        expected: Some(1),
+        text: "coffee".into(),
+    };
+    let changed = save(&db, 3, revise.clone());
+    assert_eq!(changed.revision, 2);
+    assert!(matches!(
+        db.commit_memory(&owner(4, revise), 100),
+        Err(StoreError::MemoryConflict { current: 2 })
+    ));
+    let snapshot = db.snapshot();
+    let page = snapshot.memories(Some(Personal), None, 1).unwrap();
+    assert_eq!(page.memories, [changed]);
+    assert!(snapshot.memories(Some(Knowledge), page.next, 1).is_err());
+    let tail = snapshot.memories(Some(Personal), page.next, 1).unwrap();
+    assert!(tail.next.is_none());
+    assert_eq!(tail.memories, [other]);
+    let forgotten = save(
+        &db,
+        4,
+        OwnerEdit::Forget {
+            id: first.id,
+            expected: Some(2),
+        },
+    );
+    assert!(forgotten.forgotten);
+    assert_eq!(forgotten.revision, 3);
+    assert_eq!(snapshot.memories(None, None, 10).unwrap().memories.len(), 2);
+    drop(snapshot);
+    drop(db);
+    let db = Store::open(&root).unwrap();
+    let view = db.snapshot();
+    assert_eq!(view.memory(first.id).unwrap(), Some(forgotten));
+    assert_eq!(
+        view.memories(None, None, 10).unwrap().memories,
+        tail.memories
+    );
+    assert_eq!(view.visibility_epoch().unwrap(), CommitCursor(0));
+    assert_eq!(view.change_hints().unwrap().memory, CommitCursor(4));
+}
+
+#[test]
+fn lexical_matches_are_scoped_ranked_and_updated_with_the_fact() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::create(dir.path().join("db")).unwrap();
+    save(&db, 1, add(Personal, "Rust ownership"));
+    let exact = save(&db, 2, add(Knowledge, "Rust ownership"));
+    let both = save(&db, 3, add(Knowledge, "Rust ownership moves values"));
+    let one = save(&db, 4, add(Knowledge, "Rust code"));
+    let chinese = save(&db, 5, add(Knowledge, "项目默认使用交易日窗口"));
+    let found = |q: &str, n| {
+        db.snapshot()
+            .match_knowledge(q, n)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(found("rust   OWNERSHIP", 1024), [exact.id, both.id, one.id]);
+    assert_eq!(found("rust ownership", "Rust code".len()), [one.id]);
+    assert_eq!(found("什么是交易日窗口", 1024), [chinese.id]);
+    assert!(found("锆石", 1024).is_empty());
+    save(
+        &db,
+        6,
+        OwnerEdit::Revise {
+            id: chinese.id,
+            expected: Some(1),
+            text: "calendar".into(),
+        },
+    );
+    assert!(found("交易日", 1024).is_empty());
+    assert_eq!(found("calendar", 1024), [chinese.id]);
+    save(
+        &db,
+        7,
+        OwnerEdit::Forget {
+            id: chinese.id,
+            expected: None,
+        },
+    );
+    assert!(found("calendar", 1024).is_empty());
+    assert!(db.snapshot().match_knowledge("", 32).is_err());
+    assert!(db.snapshot().match_knowledge("x", 0).is_err());
+}
+
+#[test]
+fn only_settled_history_can_source_a_round_and_a_bad_change_rolls_back_every_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::create(dir.path().join("db")).unwrap();
+    let mut chat = start(&db, sid(1));
+    let user = source(Personal, "likes tea", vec![1]);
+    assert!(matches!(
+        db.commit_memory(&round(&chat, vec![user.clone()]), 1),
+        Err(StoreError::Stale)
+    ));
+    apply(&db, &mut chat, event(Event::Intent(intent())));
+    apply(
+        &db,
+        &mut chat,
+        event(Event::Tool {
+            call: intent().call,
+            attempt: 1,
+            completion: Completion::Ok("a page".into()),
+        }),
+    );
+    apply(
+        &db,
+        &mut chat,
+        event(Event::Finish(Outcome::Completed, Usage::default())),
+    );
+    let owner = save(&db, 1, add(Personal, "mine"));
+    let before = db.snapshot().cursor().unwrap();
+    for bad in [
+        source(Personal, "from tool", vec![3]),
+        source(Knowledge, "from intent", vec![2]),
+        source(Knowledge, "from turn end", vec![4]),
+        source(Personal, "duplicate", vec![1, 1]),
+        source(Personal, "out of window", vec![100]),
+        source(Personal, "missing", vec![]),
+        source(Personal, "many", vec![1; MAX_MEMORY_SOURCES + 1]),
+        DistilledChange::Forget {
+            id: owner.id,
+            expected: 1,
+        },
+    ] {
+        let change = round(&chat, vec![source(Knowledge, "rollback", vec![3]), bad]);
+        assert!(matches!(
+            db.commit_memory(&change, 2),
+            Err(StoreError::Invalid(_))
+        ));
+        let db = db.snapshot();
+        assert_eq!(db.cursor().unwrap(), before);
+        assert_eq!(db.distilled_through(sid(1)).unwrap(), 0);
+        assert!(db.match_knowledge("rollback", 100).unwrap().is_empty());
+        assert_eq!(db.memories_from_session(sid(1)).count(), 0);
+    }
+    let changes = round(&chat, vec![user, source(Knowledge, "page", vec![3])]);
+    db.commit_memory(&changes, 3).unwrap();
+    assert_eq!(
+        db.snapshot().distilled_through(sid(1)).unwrap(),
+        chat.state.seq
+    );
+    assert!(matches!(
+        db.commit_memory(&changes, 4),
+        Err(StoreError::Stale)
+    ));
+    let (_, Applied::Count(2)) = db.commit_memory(&Mutation::ClearDistilled, 5).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        db.snapshot().memories(None, None, 10).unwrap().memories,
+        [owner]
+    );
+    assert!(db
+        .snapshot()
+        .match_knowledge("page", 100)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn purging_any_source_withdraws_revised_and_owner_edited_facts_and_postings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Store::create(&path).unwrap();
+    let finish = |id| {
+        let mut view = start(&db, id);
+        apply(
+            &db,
+            &mut view,
+            event(Event::Finish(Outcome::Completed, Usage::default())),
+        );
+        view
+    };
+    let a = finish(sid(1));
+    let b = finish(sid(2));
+    let old = round(&a, vec![source(Knowledge, "old", vec![1])]);
+    db.commit_memory(&old, 1).unwrap();
+    let id = db.snapshot().match_knowledge("old", 100).unwrap()[0].id;
+    db.commit_memory(
+        &round(
+            &b,
+            vec![
+                DistilledChange::Revise {
+                    id,
+                    expected: 1,
+                    text: "new".into(),
+                    sources: vec![1],
+                },
+                source(Knowledge, "independent", vec![1]),
+            ],
+        ),
+        2,
+    )
+    .unwrap();
+    assert!(db
+        .snapshot()
+        .match_knowledge("old", 100)
+        .unwrap()
+        .is_empty());
+    let edit = OwnerEdit::Revise {
+        id,
+        expected: Some(2),
+        text: "edited".into(),
+    };
+    let item = save(&db, 3, edit.clone());
+    assert!(item.sources.is_empty());
+    assert_eq!(item.origin, Origin::Owner);
+    let before = db.snapshot();
+    let cursor = db.purge(&[(sid(1), a.state.version)]).unwrap();
+    assert_eq!(before.match_knowledge("edited", 100).unwrap(), [item]);
+    drop(before);
+    drop(db);
+    let db = Store::open(&path).unwrap();
+    let view = db.snapshot();
+    assert_eq!(view.memory(id).unwrap(), None);
+    assert_eq!(view.memories_from_session(sid(1)).count(), 0);
+    assert_eq!(view.memories_from_session(sid(2)).count(), 1);
+    assert_eq!(view.distilled_through(sid(1)).unwrap(), 0);
+    assert!(view.match_knowledge("edited", 100).unwrap().is_empty());
+    assert_eq!(view.match_knowledge("independent", 100).unwrap().len(), 1);
+    assert_eq!(view.visibility_epoch().unwrap(), cursor);
+    assert_eq!(view.change_hints().unwrap().memory, cursor);
+    assert!(matches!(db.commit_memory(&old, 6), Err(StoreError::Gone)));
+    assert!(matches!(
+        db.commit_memory(&owner(3, edit), 6),
+        Err(StoreError::Gone)
+    ));
+}
