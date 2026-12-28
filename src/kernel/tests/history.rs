@@ -276,3 +276,45 @@ async fn cold_fork_rebinds_the_head_without_reviving_a_previous_epochs_mode() {
     ));
     kernel.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn media_requires_matching_bytes_and_commits_with_the_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    let model = MockModel::from_stream_turns([vec![Mock::text("received")]]);
+    let kernel = Kernel::start(
+        mmdb::Store::create(&path).unwrap(),
+        drivers(dir.path(), model),
+    )
+    .unwrap();
+    let id = kernel.open(chat(dir.path())).await.unwrap();
+    let bytes = b"image data".to_vec();
+    let blob = BlobRef::of(&bytes);
+    let mut message = input("look", WhenBusy::Reject);
+    message.parts.push(Part::Media {
+        mime: "image/png".into(),
+        blob,
+    });
+    let send = || kernel.submit_with_media(id, message.clone(), [(blob, bytes.clone())].into());
+    assert!(matches!(
+        kernel
+            .submit_with_media(id, message.clone(), [(blob, vec![0])].into())
+            .await,
+        Err(Error::Rejected(Rejection::InvalidInput))
+    ));
+    let receipt = send().await.unwrap();
+    assert_eq!(send().await.unwrap(), receipt);
+    through_turn(&mut kernel.watch(id, None), 1).await;
+    let other = kernel.open(chat(dir.path())).await.unwrap();
+    assert!(matches!(
+        kernel.submit(other, message).await,
+        Err(Error::Rejected(Rejection::InvalidInput))
+    ));
+    let kernel = kernel.reopen(path).await.unwrap();
+    assert_eq!(kernel.blob(id, blob).await.unwrap(), bytes);
+    assert!(matches!(
+        kernel.blob(other, blob).await,
+        Err(Error::NotFound)
+    ));
+    kernel.shutdown().await.unwrap();
+}

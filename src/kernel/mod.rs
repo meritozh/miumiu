@@ -202,9 +202,21 @@ impl Kernel {
     }
 
     pub async fn submit(&self, session: SessionId, input: Submission) -> Result<Receipt> {
+        self.submit_with_media(session, input, Default::default())
+            .await
+    }
+
+    /// Media bytes enter with their references on the same commit line.
+    /// A digest alone never grants access to another session's content.
+    pub async fn submit_with_media(
+        &self,
+        session: SessionId,
+        input: Submission,
+        media: std::collections::BTreeMap<miumiu_core::session::BlobRef, Vec<u8>>,
+    ) -> Result<Receipt> {
         let receipt = input.receipt;
         let result = match self.mailbox(session).await {
-            Ok(mailbox) => mailbox.submit(input).await,
+            Ok(mailbox) => mailbox.submit(input, media).await,
             Err(error) => Err(error),
         };
         if matches!(result, Err(Error::NotFound)) {

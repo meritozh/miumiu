@@ -31,6 +31,7 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+type Media = BTreeMap<miumiu_core::session::BlobRef, Vec<u8>>;
 type Reply<T> = oneshot::Sender<Result<T>>;
 
 pub(super) enum Next {
@@ -48,7 +49,7 @@ enum Action {
     Stop(Reply<()>),
     Expire(Turn, Option<GateId>),
     Answer(GateId, GateRevision, Answer, Reply<()>),
-    Submit(Submission, Reply<Receipt>),
+    Submit(Submission, Media, Reply<Receipt>),
     Withdraw(ReceiptId, Reply<()>),
     Resolve(GateId, String, Resolution, Reply<()>),
     Generate(Turn, bool, Reply<Generation>),
@@ -107,8 +108,9 @@ impl Mailbox {
             .await
     }
 
-    pub async fn submit(&self, input: Submission) -> Result<Receipt> {
-        self.request(|reply| Action::Submit(input, reply)).await
+    pub async fn submit(&self, input: Submission, media: Media) -> Result<Receipt> {
+        self.request(|reply| Action::Submit(input, media, reply))
+            .await
     }
 
     pub async fn withdraw(&self, id: ReceiptId) -> Result<()> {
@@ -298,9 +300,9 @@ impl Tree {
                         }
                     }
                 }
-                Action::Submit(input, reply) => {
+                Action::Submit(input, media, reply) => {
                     let s = self.sessions.get_mut(&id).unwrap();
-                    let _ = reply.send(s.submit(input).await);
+                    let _ = reply.send(s.submit(input, media).await);
                 }
                 Action::Withdraw(receipt, reply) => {
                     let s = self.sessions.get_mut(&id).unwrap();
@@ -362,7 +364,7 @@ impl Tree {
 impl Action {
     fn reject(self, error: Error) {
         match self {
-            Self::Submit(_, tx) => {
+            Self::Submit(.., tx) => {
                 let _ = tx.send(Err(error));
             }
             Self::Fork(.., tx) => {
@@ -420,7 +422,10 @@ impl Session {
     }
 
     async fn apply(&mut self, command: Command) -> Result<Option<Receipt>> {
-        let change = self.decide(command)?;
+        self.publish(self.decide(command)?).await
+    }
+
+    async fn publish(&mut self, change: ChangeSet) -> Result<Option<Receipt>> {
         if let Some(receipt) = change.replay {
             return Ok(Some(receipt));
         }
@@ -474,7 +479,7 @@ impl Session {
             })
     }
 
-    async fn submit(&mut self, input: Submission) -> Result<Receipt> {
+    async fn submit(&mut self, input: Submission, media: Media) -> Result<Receipt> {
         if matches!(
             self.head.spec().kind,
             miumiu_core::session::SessionKind::Child { .. }
@@ -492,14 +497,28 @@ impl Session {
                     return Err(Rejection::Denied.into());
                 }
             }
-            // Raw blob handles are not an upload or authorization to read
-            // unrelated content. Media ingress belongs at the host boundary.
-            if input.parts.iter().any(|p| matches!(p, Part::Media { .. })) {
+            let required = input
+                .parts
+                .iter()
+                .filter_map(|part| match part {
+                    Part::Media { blob, .. } => Some(*blob),
+                    Part::Text(_) => None,
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            if required.iter().ne(media.keys())
+                || (!media.is_empty()
+                    && matches!(self.head.spec().agent, AgentRef::External { .. }))
+                || media.iter().any(|(key, bytes)| {
+                    bytes.is_empty() || miumiu_core::session::BlobRef::of(bytes) != *key
+                })
+            {
                 return Err(Rejection::InvalidInput.into());
             }
         }
+        let mut change = self.decide(Command::Submit(input))?;
+        change.blobs.extend(media);
         let receipt = self
-            .apply(Command::Submit(input))
+            .publish(change)
             .await?
             .expect("submit returns a receipt");
         if previous != self.view.state.last_turn {
