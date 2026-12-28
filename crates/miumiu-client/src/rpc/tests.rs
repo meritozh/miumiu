@@ -1,0 +1,563 @@
+use super::*;
+use miumiu_core::{
+    llm::{Capabilities, Modalities, ProviderId},
+    model::{KeySource, ModelSource},
+    permission::RuntimeMode,
+};
+use serde::de::DeserializeOwned;
+use std::io::ErrorKind;
+
+#[track_caller]
+fn round_trip<T: Serialize + DeserializeOwned>(frame: T) {
+    let bytes = postcard::to_allocvec(&frame).unwrap();
+    let (decoded, rest) = postcard::take_from_bytes::<T>(&bytes).unwrap();
+    assert!(rest.is_empty());
+    assert_eq!(postcard::to_allocvec(&decoded).unwrap(), bytes);
+}
+
+fn format() -> crate::LayoutFormat {
+    "desktop.v1".to_owned().try_into().unwrap()
+}
+
+fn profile() -> Profile {
+    Profile {
+        id: "test".into(),
+        driver: Driver::Grok(Launch::default(), AcpModes::default()),
+    }
+}
+
+fn model_route() -> ModelRoute {
+    ModelRoute {
+        provider: "openai".into(),
+        model: "local".into(),
+        reasoning_effort: None,
+    }
+}
+
+#[test]
+fn all_client_frames_and_commands() {
+    use Request::*;
+    let id = Uuid::nil();
+    let stream_id = 42;
+    round_trip(ClientFrame::Hello {
+        protocol_version: PROTOCOL_VERSION,
+        data_root: "/root".into(),
+    });
+    round_trip(ClientFrame::Cancel { id: 1 });
+    for topic in [
+        StreamTopic::SessionWatch {
+            session_id: id,
+            from: Some(crate::Cursor {
+                era: "era".into(),
+                cursor: 3,
+            }),
+        },
+        StreamTopic::InboxWatch { from: None },
+    ] {
+        round_trip(ClientFrame::Subscribe { stream_id, topic });
+    }
+    round_trip(ClientFrame::StreamCredit {
+        stream_id,
+        permits: 1,
+    });
+    round_trip(ClientFrame::Unsubscribe { stream_id });
+    let commands = [
+        Shutdown,
+        ReloadProviders,
+        ResetState { confirm: true },
+        SetupStatus,
+        ApplySetup(crate::SetupRequest {
+            provider: ProviderId::OpenAi,
+            api_key: String::new(),
+            base_url: String::new(),
+            model: "test".into(),
+            add_cua_mcp: true,
+            cua_path: Some("/bin/test".into()),
+        }),
+        SkipSetup,
+        Bootstrap,
+        GetSettings,
+        UpdateSettings(SettingsPatch {
+            keymap: Some(Some(RawJson(b"[]".to_vec()))),
+            language: Some(Language::En),
+            workspace_root: Some(None),
+            providers: [(
+                "openai".into(),
+                ProviderPatch {
+                    base_url: Some(None),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        }),
+        SetChatRoute(model_route()),
+        ListCatalog { provider: None },
+        RefreshCatalog,
+        DiffCatalog,
+        ResetCatalog,
+        ListProfiles,
+        SaveProfile(profile()),
+        ListCandidates,
+        ListProjects,
+        CreateProject(crate::CreateProjectRequest {
+            name: "p".into(),
+            workspace_root: None,
+            instructions: None,
+        }),
+        UpdateProject {
+            id: "p".into(),
+            expected_revision: 2,
+            patch: ProjectPatch {
+                instructions: Some(None),
+                ..Default::default()
+            },
+        },
+        DeleteProject {
+            id: "p".into(),
+            expected_revision: 3,
+        },
+        ReadLayout,
+        PutLayout {
+            format: format(),
+            expected_revision: 0,
+            value: RawJson(br#"{"v":1}"#.to_vec()),
+        },
+        DeleteLayout {
+            expected_revision: 1,
+        },
+        WorkspaceFiles(Default::default()),
+        ListSessions,
+        OpenSession(Open {
+            fork: Some(crate::ForkRequest {
+                session: id,
+                at: None,
+            }),
+            options: Some(Options {
+                agent: Agent::Pinned {
+                    provider: ProviderId::OpenAi,
+                    model: "m".into(),
+                },
+                ..Default::default()
+            }),
+        }),
+        GetSession { session_id: id },
+        SetSessionTitle {
+            session_id: id,
+            title: None,
+        },
+        SessionHistory {
+            session_id: id,
+            query: crate::HistoryQuery {
+                before: None,
+                limit: Some(42),
+            },
+        },
+        SendInput {
+            session_id: id,
+            input: Input {
+                receipt_id: id,
+                parts: vec![
+                    InputPart::Text("你好".into()),
+                    InputPart::Image(vec![0, 255]),
+                    InputPart::File {
+                        name: "file".into(),
+                        path: "path".into(),
+                    },
+                ],
+                reply_to: None,
+                when_busy: crate::WhenBusy::Queue,
+                self_contained: true,
+            },
+        },
+        WithdrawInput {
+            session_id: id,
+            receipt_id: id,
+        },
+        StopTurn { session_id: id },
+        ChangeMode {
+            session_id: id,
+            mode: Default::default(),
+        },
+        PreviewPurge { session_id: id },
+        PurgeSession {
+            session_id: id,
+            digest: "digest".into(),
+        },
+        ReadSessionBlob {
+            session_id: id,
+            key: "key".into(),
+        },
+        SubmitGate {
+            id,
+            command: GateCommand::Answer {
+                revision: 1,
+                answer: crate::Answer::Accept,
+            },
+        },
+        SubmitGate {
+            id,
+            command: GateCommand::Resolve {
+                evidence: "done".into(),
+                resolution: crate::Resolution::Applied,
+            },
+        },
+        ListMemories(Default::default()),
+        GetMemory { id },
+        Remember(crate::Remember {
+            operation: id,
+            class: crate::MemoryClass::Feedback,
+            scope: crate::Scope::Global,
+            text: "t".into(),
+        }),
+        ConfirmMemory {
+            id,
+            operation: id,
+            expected_revision: 4,
+            text: None,
+        },
+        ReviseMemory {
+            id,
+            body: crate::Revise {
+                operation: id,
+                expected_revision: 4,
+                text: "r".into(),
+            },
+        },
+        ForgetMemory {
+            id,
+            body: crate::Forget {
+                operation: id,
+                expected_revision: 4,
+            },
+        },
+        ClearMemory,
+    ];
+    for body in commands {
+        round_trip(ClientFrame::Request { id: u64::MAX, body });
+    }
+}
+
+fn settings() -> Settings {
+    Settings {
+        appearance: "system".into(),
+        language: Language::Zh,
+        keymap: Some(RawJson(b"[]".to_vec())),
+        workspace_root: "/".into(),
+        chat_route: None,
+        providers: vec![ProviderSettings {
+            id: "openai".into(),
+            label: "provider".into(),
+            uses_subscription: false,
+            default_base_url: String::new(),
+            default_model: String::new(),
+            base_url: None,
+            has_api_key: false,
+            api_key_masked: None,
+            enabled: true,
+            authenticated: false,
+            key_source: KeySource::None,
+        }],
+        data_root: "/root".into(),
+    }
+}
+
+fn entry() -> Entry {
+    Entry {
+        seq: 1,
+        turn: 1,
+        at_ms: 7,
+        content: RawJson(br#"{"kind":"model","arguments":{"x":4}}"#.to_vec()),
+    }
+}
+
+fn session() -> Session {
+    let id = Uuid::nil();
+    Session {
+        head: crate::Head {
+            id,
+            parent: None,
+            project_id: None,
+            workspace_root: "/".into(),
+            agent: "a".into(),
+            model: "m".into(),
+            ceiling: Default::default(),
+            forked_from: Some(crate::Fork { session: id, at: 0 }),
+            epoch: 0,
+            visible_from: 1,
+        },
+        root: id,
+        title: None,
+        mode: Default::default(),
+        through: 0,
+        last_turn: 0,
+        state: Some(crate::TurnState::Ended(crate::Outcome::Completed)),
+        pending: vec![],
+        last_activity_ms: 0,
+        expired_at_ms: None,
+        recovery_blocked: false,
+    }
+}
+
+#[test]
+fn all_response_payloads() {
+    let id = Uuid::nil();
+    let memory = crate::Memory {
+        id,
+        class: crate::MemoryClass::Project,
+        revision: 2,
+        tier: crate::Tier::OwnerStated,
+        scope: crate::Scope::Project("p".into()),
+        text: "m".into(),
+        forgotten: false,
+        revised_at_ms: 1,
+        sources: vec![crate::Source {
+            session: id,
+            seq: 1,
+        }],
+    };
+    let project = Project {
+        revision: 1,
+        id: "p".into(),
+        name: "p".into(),
+        workspace_root: None,
+        instructions: None,
+        created_at_ts: 0,
+        updated_at_ts: 1,
+    };
+    let responses = [
+        Response::Unit,
+        Response::Phase(CorePhase::Ready),
+        Response::SetupStatus(SetupStatus {
+            data_root: "/".into(),
+            needs_setup: true,
+            appearance: "system".into(),
+            language: Language::System,
+            setup_providers: vec![],
+        }),
+        Response::Setup(crate::SetupResponse {
+            saved: true,
+            restart_required: false,
+        }),
+        Response::Bootstrap(Box::new(Bootstrap {
+            runtime_modes: RuntimeMode::ALL.to_vec(),
+            process_id: 1,
+            data_root: "/".into(),
+            workspace_root: "/".into(),
+            features: vec![],
+            projects: vec![],
+            sessions: vec![session()],
+            providers: vec![crate::ProviderSummary {
+                id: ProviderId::Codex,
+                key_source: KeySource::Subscription,
+                enabled: true,
+                authenticated: true,
+                model_count: 1,
+            }],
+            mcp: vec![],
+            skills: vec![],
+            models: vec![],
+            chat_route: None,
+        })),
+        Response::Settings(settings()),
+        Response::SettingsUpdated {
+            saved: true,
+            restart_required: true,
+            settings: settings(),
+        },
+        Response::ChatRoute(Route {
+            primary: model_route(),
+            fallbacks: vec![model_route()],
+        }),
+        Response::Catalog(vec![Model {
+            id: "m".into(),
+            provider: ProviderId::Anthropic,
+            name: "test".into(),
+            family: None,
+            context: 10,
+            output: 2,
+            input: None,
+            capabilities: Capabilities {
+                tools: true,
+                reasoning: false,
+                attachment: false,
+                modalities: Modalities {
+                    input: vec![],
+                    output: vec![],
+                },
+            },
+            cost: None,
+            source: ModelSource::Catalog,
+            selectable: true,
+        }]),
+        Response::CatalogDiff(crate::CatalogDiff {
+            added: vec![],
+            updated: vec![],
+            removed: vec![],
+            total: 0,
+        }),
+        Response::Profiles(vec![profile()]),
+        Response::Candidates(vec![Candidate {
+            id: "a".into(),
+            modes: DriverModes::Runtime(RuntimeMode::ALL.to_vec()),
+        }]),
+        Response::Projects(vec![]),
+        Response::Project(project),
+        Response::Revision(5),
+        Response::Layout {
+            format: format(),
+            revision: 3,
+            value: RawJson(b"null".to_vec()),
+        },
+        Response::WorkspaceFiles(crate::WorkspaceFiles {
+            files: vec!["a".into()],
+        }),
+        Response::Sessions(vec![]),
+        Response::SessionOpened(id),
+        Response::Session(session()),
+        Response::History {
+            entries: vec![entry()],
+            before: None,
+        },
+        Response::Receipt(Receipt::Accepted { seq: 1 }),
+        Response::ModeChange(ModeChange::NeedsBranch {
+            mode: Default::default(),
+        }),
+        Response::Purge(crate::Purge {
+            root: id,
+            sessions: vec![id],
+            forks: vec![],
+            memories: [(id, 5)].into(),
+            blocked: vec![],
+            digest: "x".into(),
+            visibility_epoch: 1,
+            purged: false,
+        }),
+        Response::Blob(vec![255, 0]),
+        Response::Memories(crate::MemoryPage {
+            distillation: crate::DistillationState::Active,
+            memories: vec![memory.clone()],
+            next: None,
+        }),
+        Response::MemoryDetail {
+            memory: memory.clone(),
+            evidence: vec![Evidence::Available(entry()), Evidence::Expired(3)],
+        },
+        Response::Memory(memory),
+        Response::Cleared(3),
+    ];
+    for response in responses {
+        round_trip(ServerFrame::Response {
+            id: 1,
+            result: Ok(response),
+        });
+    }
+}
+
+#[test]
+fn handshake_stream_events_and_structured_errors() {
+    let id = Uuid::nil();
+    for phase in [
+        CorePhase::Setup {
+            reason: "setup".into(),
+        },
+        CorePhase::Recovery {
+            reason: "recover".into(),
+        },
+        CorePhase::Ready,
+    ] {
+        round_trip(ServerFrame::HelloAck {
+            protocol_version: PROTOCOL_VERSION,
+            data_root: "/".into(),
+            pid: 1,
+            phase,
+        });
+    }
+    for error in [
+        RpcError::NotFound("missing".into()),
+        RpcError::Denied("denied".into()),
+        RpcError::Gone("gone".into()),
+        RpcError::Conflict {
+            message: "stale".into(),
+            revision: Some(42),
+        },
+        RpcError::InvalidInput("invalid".into()),
+        RpcError::Unavailable("down".into()),
+        RpcError::Internal("internal".into()),
+    ] {
+        round_trip(ServerFrame::Response {
+            id: 2,
+            result: Err(error),
+        });
+    }
+    for reason in [
+        StreamEndReason::Finished,
+        StreamEndReason::Cancelled,
+        StreamEndReason::Error(RpcError::Gone("expired".into())),
+    ] {
+        round_trip(ServerFrame::StreamEnd {
+            stream_id: 7,
+            reason,
+        });
+    }
+    for item in [
+        StreamEvent::Session(crate::Frame {
+            era: "e".into(),
+            cursor: 1,
+            previous: None,
+            data: SessionUpdate {
+                head: Some(session().head),
+                entries: vec![entry()],
+                draft: Some(crate::Draft {
+                    turn: 1,
+                    text: "a".into(),
+                }),
+            },
+        }),
+        StreamEvent::Inbox(crate::Frame {
+            era: "e".into(),
+            cursor: 2,
+            previous: Some(1),
+            data: InboxUpdate {
+                gates: vec![Gate {
+                    id,
+                    root: id,
+                    session: id,
+                    turn: 1,
+                    revision: 2,
+                    ask: Ask::Question { text: "?".into() },
+                    closed: false,
+                }],
+                hints: Default::default(),
+            },
+        }),
+    ] {
+        round_trip(ServerFrame::StreamItem { stream_id: 7, item });
+    }
+}
+
+#[tokio::test]
+async fn rejects_oversize_before_reading_body_or_writing_header_and_rejects_trailing_bytes() {
+    let mut bytes = ((MAX_FRAME_BYTES + 1) as u32).to_le_bytes().to_vec();
+    assert_eq!(
+        read_frame::<ServerFrame>(&mut &bytes[..])
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidData
+    );
+    bytes.clear();
+    let big = ServerFrame::Response {
+        id: 1,
+        result: Ok(Response::Blob(vec![0; MAX_FRAME_BYTES + 1])),
+    };
+    assert!(write_frame(&mut bytes, &big).await.is_err());
+    assert!(bytes.is_empty());
+    write_frame(&mut bytes, &Response::Unit).await.unwrap();
+    assert_eq!(&bytes[..4], &1u32.to_le_bytes());
+    bytes[0] += 1;
+    bytes.push(0);
+    assert!(read_frame::<Response>(&mut &bytes[..]).await.is_err());
+    assert!(postcard::to_allocvec(&RawJson(vec![255])).is_err());
+    assert!(postcard::from_bytes::<RawJson>(&[1, 255]).is_err());
+}

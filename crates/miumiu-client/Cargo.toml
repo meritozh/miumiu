@@ -9,6 +9,7 @@ description = "Shared local MiuMiu protocol and daemon client"
 plugin-config = { path = "../plugin-config" }
 serde.workspace = true
 serde_json.workspace = true
+postcard.workspace = true
 miumiu-core = { path = "../miumiu-core" }
 uuid = { version = "1", features = ["v4", "serde"] }
 anyhow.workspace = true
@@ -17,7 +18,7 @@ bytes = "1"
 futures = "0.3"
 thiserror = "2"
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "stream"] }
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["time", "net", "io-util", "sync", "rt", "macros", "process"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

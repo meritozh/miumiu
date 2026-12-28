@@ -3,6 +3,7 @@ mod commands;
 mod connection;
 pub mod daemon;
 mod desktop_layout;
+pub mod rpc;
 mod session;
 mod settings;
 mod stream;

@@ -3598,6 +3598,7 @@ dependencies = [
  "libc",
  "miumiu-core",
  "plugin-config",
+ "postcard",
  "reqwest",
  "serde",
  "serde_json",
