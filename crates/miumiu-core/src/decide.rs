@@ -2,6 +2,7 @@
 //! affected rows and append, never a copy of the log. The actor applies it
 //! after the store acknowledges the expected revision (including for
 //! queue, stop and draft changes which do not advance the log).
+use crate::permission::EffectiveMode;
 use crate::{budget::Budget, entry::*, render::Compaction, session::*};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -99,6 +100,9 @@ pub struct TurnRecord {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionState {
     pub version: u64,
+    /// Projection of the last mode entry. None uses the frozen ceiling.
+    #[serde(default)]
+    pub mode: Option<EffectiveMode>,
     pub seq: Seq,
     pub last_turn: Turn,
     pub queue: VecDeque<Submission>,
@@ -132,6 +136,7 @@ pub struct Supplied {
 
 #[derive(Debug)]
 pub enum Command {
+    ChangeMode(EffectiveMode),
     Submit(Submission),
     Withdraw(ReceiptId),
     /// Consume the earliest steer at a safe point, or start the oldest
@@ -253,7 +258,36 @@ pub enum Rejection {
     Overflow,
 }
 
+impl SessionState {
+    /// A fork inherits the mode at its cut, never a later change.
+    pub fn mode_at(records: &[Record]) -> Result<Option<EffectiveMode>, Rejection> {
+        records
+            .iter()
+            .rev()
+            .find_map(|record| match &record.entry {
+                Entry::Context {
+                    kind: ContextKind::ModeChanged,
+                    text,
+                } => Some(serde_json::from_str(text).map_err(|_| Rejection::InvalidInput)),
+                _ => None,
+            })
+            .transpose()
+    }
+}
+
 impl SessionView {
+    pub fn mode(&self) -> EffectiveMode {
+        self.state.mode.unwrap_or(self.head.spec.mode_ceiling)
+    }
+
+    /// A turn and all its children see only the current authority.
+    pub fn effective_spec(&self) -> SessionSpec {
+        SessionSpec {
+            mode_ceiling: self.mode(),
+            ..self.head.spec.clone()
+        }
+    }
+
     pub fn new(head: HeadRecord) -> Self {
         Self {
             head,
@@ -335,6 +369,7 @@ pub fn decide_in_tree(
 ) -> Result<ChangeSet, Rejection> {
     let mut decision = Decision::new(view, root, env);
     match cmd {
+        Command::ChangeMode(mode) => decision.change_mode(mode)?,
         Command::Submit(input) => decision.submit(input)?,
         Command::Withdraw(id) => decision.withdraw(id)?,
         Command::Consume => decision.consume()?,
@@ -407,6 +442,28 @@ impl<'a> Decision<'a> {
         Ok(())
     }
 
+    fn change_mode(&mut self, mode: EffectiveMode) -> Result<(), Rejection> {
+        let spec = &self.view.head.spec;
+        if !matches!(spec.kind, SessionKind::Chat)
+            || mode.runtime > spec.mode_ceiling.runtime
+            || mode.interaction > spec.mode_ceiling.interaction
+        {
+            return Err(Rejection::Denied);
+        }
+        if self.view.active().is_some() || !self.view.state.queue.is_empty() {
+            return Err(Rejection::Busy);
+        }
+        self.change.state.mode = Some(mode);
+        self.change.state.grants.clear();
+        self.append(
+            self.view.state.last_turn,
+            Entry::Context {
+                kind: ContextKind::ModeChanged,
+                text: serde_json::to_string(&mode).expect("typed effective mode"),
+            },
+        )
+    }
+
     fn turn(&mut self) -> Result<&mut TurnRecord, Rejection> {
         self.change
             .turn
@@ -461,6 +518,7 @@ impl<'a> Decision<'a> {
             return Err(Rejection::NotRunning);
         }
         match obs.event {
+            Event::Context(ContextKind::ModeChanged, _) => Err(Rejection::Denied),
             Event::Context(kind, text) => {
                 self.ready()?;
                 self.append(obs.turn, Entry::Context { kind, text })

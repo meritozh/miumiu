@@ -112,6 +112,7 @@ pub(super) fn fork(db: &ReadView, id: SessionId, at: Seq) -> Result<(SessionId, 
     let fork = SessionId(Uuid::now_v7());
     let mut batch = vec![ChangeSet::open(&head.fork(fork, at))];
     let mut records = Vec::new();
+    let mut mode = None;
     for record in db.records(id, 0).take(at as usize) {
         let record = record?;
         let (seq, number) = (record.seq, record.turn);
@@ -126,6 +127,7 @@ pub(super) fn fork(db: &ReadView, id: SessionId, at: Seq) -> Result<(SessionId, 
         if !matches!(turn.state, TurnState::Ended(_)) || !turn.claims.is_empty() {
             return Err(Rejection::Busy.into());
         }
+        mode = SessionState::mode_at(&records)?.or(mode);
         let version = batch.len() as u64;
         batch.push(ChangeSet {
             session: fork,
@@ -133,6 +135,7 @@ pub(super) fn fork(db: &ReadView, id: SessionId, at: Seq) -> Result<(SessionId, 
             head: None,
             state: SessionState {
                 version,
+                mode,
                 seq,
                 last_turn: number,
                 ..Default::default()
@@ -151,11 +154,17 @@ pub(super) fn fork(db: &ReadView, id: SessionId, at: Seq) -> Result<(SessionId, 
         && records.iter().all(|r| {
             matches!(
                 r.entry,
-                Entry::Verdict { .. } | Entry::WithdrawnOnRestart { .. }
+                Entry::Verdict { .. }
+                    | Entry::WithdrawnOnRestart { .. }
+                    | Entry::Context {
+                        kind: miumiu_core::entry::ContextKind::ModeChanged,
+                        ..
+                    }
             )
         })
     {
         let tail = batch.last_mut().unwrap();
+        tail.state.mode = SessionState::mode_at(&records)?.or(mode);
         tail.state.seq = records.last().unwrap().seq;
         tail.entries.extend(records);
     }

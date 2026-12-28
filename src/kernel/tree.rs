@@ -18,6 +18,7 @@ use miumiu_core::{
         Submission, Supplied, TurnState, WhenBusy,
     },
     entry::{Answer, Ask, Entry, Intent, ModelItem, Outcome, Part, Resolution},
+    permission::EffectiveMode,
     render::render,
     session::{
         AgentRef, CallId, GateId, GateRevision, ReceiptId, Seq, SessionHead, SessionId, Turn,
@@ -42,6 +43,7 @@ pub(super) enum Next {
 enum Action {
     Fork(Seq, Reply<SessionId>),
     Purge(Option<PreviewDigest>, Reply<PurgeReport>),
+    ChangeMode(EffectiveMode, Reply<()>),
     Stop(Reply<()>),
     Expire(Turn, Option<GateId>),
     Answer(GateId, GateRevision, Answer, Reply<()>),
@@ -83,6 +85,10 @@ impl Mailbox {
 
     pub async fn purge(&self, confirm: Option<PreviewDigest>) -> Result<PurgeReport> {
         self.request(|reply| Action::Purge(confirm, reply)).await
+    }
+
+    pub async fn change_mode(&self, mode: EffectiveMode) -> Result<()> {
+        self.request(|reply| Action::ChangeMode(mode, reply)).await
     }
 
     pub async fn stop(&self) -> Result<()> {
@@ -252,6 +258,10 @@ impl Tree {
                     }
                     let _ = reply.send(result);
                 }
+                Action::ChangeMode(mode, reply) => {
+                    let s = self.sessions.get_mut(&id).unwrap();
+                    let _ = reply.send(s.apply(Command::ChangeMode(mode)).await.map(drop));
+                }
                 Action::Stop(reply) => {
                     let _ = reply.send(self.stop(id).await);
                 }
@@ -341,6 +351,7 @@ impl Action {
             }
             Self::Expire(..) => {}
             Self::Stop(tx)
+            | Self::ChangeMode(_, tx)
             | Self::Answer(_, _, _, tx)
             | Self::Resolve(_, _, _, tx)
             | Self::Withdraw(_, tx)
@@ -491,6 +502,7 @@ impl Session {
             return;
         }
         let worker = builtin::Worker {
+            session: self.view.effective_spec(),
             turn: turn.id,
             head: self.head.clone(),
             mailbox: self.mailbox.clone(),
@@ -618,10 +630,11 @@ impl Session {
                 _ => None,
             })
             .ok_or(Rejection::CallMismatch)?;
-        let offer = builtin::offer(&self.head, &self.drivers, tool)?;
+        let spec = self.view.effective_spec();
+        let offer = builtin::offer(&self.head, &spec, &self.drivers, tool)?;
         Ok(builtin::Dispatch {
             effect: offer.effect,
-            intent: builtin::authorize(&self.head, root_profile, offer, call, tool, args)?,
+            intent: builtin::authorize(&spec, root_profile, offer, call, tool, args)?,
             arguments: args.clone(),
             step,
             deadline: active.budget.deadline_ms,

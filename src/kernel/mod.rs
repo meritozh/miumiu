@@ -246,6 +246,10 @@ impl Kernel {
         self.reader.read(|db| Ok(db.visibility_epoch()?)).await
     }
 
+    pub async fn change_mode(&self, session: SessionId, mode: EffectiveMode) -> Result<()> {
+        self.mailbox(session).await?.change_mode(mode).await
+    }
+
     pub async fn stop(&self, session: SessionId) -> Result<()> {
         self.mailbox(session).await?.stop().await
     }

@@ -23,7 +23,7 @@ use miumiu_core::{
     },
     permission::exposes,
     render::{Message, RequestPlan},
-    session::{CallId, EffectKey, Model, ReasoningEffort, SessionHead, Turn},
+    session::{CallId, EffectKey, Model, ReasoningEffort, SessionHead, SessionSpec, Turn},
     tool::ApprovalClass,
     EffectClass, RunContext, RunKind,
 };
@@ -35,6 +35,7 @@ use uuid::Uuid;
 pub(super) struct Worker {
     pub turn: Turn,
     pub head: Arc<SessionHead>,
+    pub session: SessionSpec,
     pub mailbox: Mailbox,
     pub drivers: Drivers,
     pub reader: Reader,
@@ -215,7 +216,7 @@ impl Worker {
     }
 
     async fn invoke(&self, dispatch: Dispatch) -> Completion {
-        let spec = self.head.spec();
+        let spec = &self.session;
         let intent = &dispatch.intent;
         if self.stop.is_cancelled()
             || dispatch
@@ -226,7 +227,7 @@ impl Worker {
         }
         // A host may rotate or revoke its live binding while the writer
         // syncs. A stale permit can settle, but it must never run.
-        match offer(&self.head, &self.drivers, &intent.policy.tool) {
+        match offer(&self.head, spec, &self.drivers, &intent.policy.tool) {
             Ok(tool)
                 if tool.revision == intent.policy.revision
                     && tool.execution == intent.policy.execution
@@ -295,28 +296,32 @@ impl Dispatch {
     }
 }
 
-pub(super) fn offer(head: &SessionHead, drivers: &Drivers, name: &str) -> Result<ToolOffer> {
+pub(super) fn offer(
+    head: &SessionHead,
+    spec: &SessionSpec,
+    drivers: &Drivers,
+    name: &str,
+) -> Result<ToolOffer> {
     let offered = drivers
         .tools
-        .snapshot(head.spec())?
+        .snapshot(spec)?
         .into_iter()
         .find(|tool| tool.definition.name == name && head.tools().contains(&tool.definition))
         .ok_or(Rejection::Denied)?;
-    if !exposes(&offered.effect, &head.spec().mode_ceiling) {
+    if !exposes(&offered.effect, &spec.mode_ceiling) {
         return Err(Rejection::Denied.into());
     }
     Ok(offered)
 }
 
 pub(super) fn authorize(
-    head: &SessionHead,
+    spec: &SessionSpec,
     root_profile: &str,
     tool: ToolOffer,
     call: CallId,
     name: &str,
     arguments: &Value,
 ) -> Result<Intent> {
-    let spec = head.spec();
     let effect = tool.effect.effect_class;
     let claim = match (tool.execution, effect) {
         _ if tool.effect.approval == ApprovalClass::Child => None,

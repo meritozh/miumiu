@@ -471,3 +471,39 @@ async fn a_refused_resume_opens_only_for_an_explicit_self_contained_new_task() {
         kernel.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn a_narrower_mode_changes_the_external_brief_and_breaks_continuation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (drivers, agent) = peer(
+        dir.path(),
+        Script::answering([answer("one"), answer("two")]),
+    );
+    let kernel = Kernel::start(
+        mmdb::Store::create(dir.path().join("store")).unwrap(),
+        drivers,
+    )
+    .unwrap();
+    let open = expert(dir.path());
+    let mut plan = open.mode;
+    plan.interaction = miumiu_core::permission::InteractionMode::Plan;
+    let id = kernel.open(open).await.unwrap();
+    kernel
+        .submit(id, input("one", WhenBusy::Reject))
+        .await
+        .unwrap();
+    through_turn(&mut kernel.watch(id, None), 1).await;
+    kernel.change_mode(id, plan).await.unwrap();
+    kernel
+        .submit(id, input("two", WhenBusy::Reject))
+        .await
+        .unwrap();
+    through_turn(&mut kernel.watch(id, None), 2).await;
+    {
+        let seen = agent.seen.lock().unwrap();
+        assert_eq!(seen.new_sessions.len(), 2);
+        assert!(seen.loaded.is_empty());
+        assert!(seen.prompts[1].contains("plan"));
+    }
+    kernel.shutdown().await.unwrap();
+}

@@ -644,3 +644,46 @@ fn absent_fences_overlapping_retries_across_argument_and_epoch_changes() {
     retry.effect = EffectClass::ReadOnly;
     assert!(decide(&view, event(Event::Intent(retry)), &env()).is_ok());
 }
+
+#[test]
+fn mode_changes_are_owner_only_idle_and_bounded_and_bind_receipts() {
+    let mut view = started();
+    let ceiling = view.head.spec.mode_ceiling;
+    let plan = EffectiveMode {
+        interaction: crate::permission::InteractionMode::Plan,
+        ..ceiling
+    };
+    assert_eq!(
+        decide(&view, Command::ChangeMode(plan), &env()),
+        Err(Rejection::Busy)
+    );
+    assert_eq!(
+        decide(
+            &view,
+            event(Event::Context(ContextKind::ModeChanged, "invented".into())),
+            &env()
+        ),
+        Err(Rejection::Denied)
+    );
+    commit(&mut view, finish(Outcome::Completed));
+    commit(&mut view, Command::Grant([11; 32]));
+    commit(&mut view, Command::ChangeMode(plan));
+    assert!(view.state.grants.is_empty());
+    assert_eq!(view.mode(), plan);
+    assert_eq!(view.head.spec.mode_ceiling, ceiling);
+    assert_eq!(SessionState::mode_at(&view.window), Ok(Some(plan)));
+    assert_eq!(
+        decide(&view, Command::Submit(input(1, WhenBusy::Reject)), &env()),
+        Err(Rejection::Conflict)
+    );
+    let mut limited = view.head.clone();
+    limited.spec.mode_ceiling = plan;
+    assert_eq!(
+        decide(
+            &SessionView::new(limited),
+            Command::ChangeMode(ceiling),
+            &env()
+        ),
+        Err(Rejection::Denied)
+    );
+}

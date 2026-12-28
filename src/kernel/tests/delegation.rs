@@ -840,3 +840,22 @@ async fn a_child_call_its_caller_stops_waiting_for_is_cancelled() {
     live.kernel.stop(live.child).await.unwrap();
     live.settled(Outcome::Completed).await;
 }
+
+#[tokio::test]
+async fn delegation_attenuates_to_the_current_mode_even_with_a_wider_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let (kernel, root, _) = start(chat(dir.path()), [vec![delegate()], done(), done()]).await;
+    let plan = EffectiveMode {
+        interaction: InteractionMode::Plan,
+        ..Default::default()
+    };
+    kernel.change_mode(root, plan).await.unwrap();
+    let rows = run(&kernel, root).await;
+    let (id, _) = child(&rows);
+    assert_eq!(kernel.head(id).await.unwrap().head.spec.mode_ceiling, plan);
+    assert!(matches!(
+        kernel.change_mode(id, plan).await,
+        Err(Error::Rejected(Rejection::Denied))
+    ));
+    kernel.shutdown().await.unwrap();
+}

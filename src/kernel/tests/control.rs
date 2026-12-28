@@ -370,3 +370,96 @@ async fn absent_requires_an_explicit_verdict_for_a_reworded_write_after_reopen()
         kernel.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn changing_mode_keeps_frozen_tools_but_restricts_live_dispatch_and_forks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("store");
+    let model = MockModel::from_stream_turns([
+        vec![Mock::text("first")],
+        vec![Mock::tool_call("x", "echo", json!({"text":"blocked"}))],
+        vec![Mock::text("refused")],
+        vec![Mock::tool_call("y", "echo", json!({"text":"ask"}))],
+        vec![Mock::text("ok")],
+    ]);
+    let echo = Arc::new(Echo::default());
+    let kernel = Kernel::start(
+        mmdb::Store::create(&root).unwrap(),
+        Drivers {
+            tools: echo.clone(),
+            ..drivers(dir.path(), model.clone())
+        },
+    )
+    .unwrap();
+    let id = kernel.open(chat(dir.path())).await.unwrap();
+    kernel
+        .submit(id, input("hello", WhenBusy::Reject))
+        .await
+        .unwrap();
+    let at = through_turn(&mut kernel.watch(id, None), 1)
+        .await
+        .last()
+        .unwrap()
+        .seq;
+    let mut mode = required(dir.path()).mode;
+    mode.interaction = miumiu_core::permission::InteractionMode::Plan;
+    kernel.change_mode(id, mode).await.unwrap();
+    let page = kernel.watch(id, Some(at)).next().await.unwrap();
+    assert!(matches!(
+        page.records.as_slice(),
+        [Record {
+            entry: Entry::Context {
+                kind: ContextKind::ModeChanged,
+                ..
+            },
+            ..
+        }]
+    ));
+    let kernel = kernel.reopen(root).await.unwrap();
+    assert_eq!(kernel.head(id).await.unwrap().mode, mode);
+    let branch = kernel.fork(id, page.through).await.unwrap();
+    assert_eq!(kernel.head(branch).await.unwrap().mode, mode);
+    let prior = kernel.fork(id, at).await.unwrap();
+    assert_eq!(
+        kernel.head(prior).await.unwrap().mode,
+        EffectiveMode::default()
+    );
+    kernel
+        .submit(id, input("write", WhenBusy::Reject))
+        .await
+        .unwrap();
+    let rows = through_turn(&mut kernel.watch(id, Some(page.through)), 2).await;
+    assert!(!rows.iter().any(|r| matches!(r.entry, Entry::Intent(_))));
+    assert!(echo.calls.lock().unwrap().is_empty());
+    let requests = model.requests();
+    assert_eq!(requests[0].system, requests[1].system);
+    assert_eq!(requests[0].tools, requests[1].tools);
+    assert_eq!(
+        requests[0].messages,
+        requests[1].messages[..requests[0].messages.len()]
+    );
+    assert!(requests[1]
+        .messages
+        .iter()
+        .any(|m| m.text_estimate().contains("plan")));
+    kernel
+        .change_mode(id, required(dir.path()).mode)
+        .await
+        .unwrap();
+    kernel
+        .submit(id, input("ask", WhenBusy::Reject))
+        .await
+        .unwrap();
+    let (gate, row) = approval(&mut kernel.inbox(None)).await;
+    assert!(matches!(
+        kernel.change_mode(id, EffectiveMode::default()).await,
+        Err(Error::Rejected(Rejection::Busy))
+    ));
+    kernel
+        .answer(gate, row.gate.revision, Answer::Accept)
+        .await
+        .unwrap();
+    through_turn(&mut kernel.watch(id, None), 3).await;
+    assert_eq!(echo.calls.lock().unwrap().as_slice(), ["ask"]);
+    kernel.shutdown().await.unwrap();
+}

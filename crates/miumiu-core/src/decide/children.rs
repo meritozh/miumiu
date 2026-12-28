@@ -23,8 +23,8 @@ pub fn delegate(
                 call: intent.call,
             })
         || spec.cwd != source.cwd
-        || spec.mode_ceiling.runtime > source.mode_ceiling.runtime
-        || spec.mode_ceiling.interaction > source.mode_ceiling.interaction
+        || spec.mode_ceiling.runtime > parent.mode().runtime
+        || spec.mode_ceiling.interaction > parent.mode().interaction
         || spec.features.ensure_attenuates(&source.features).is_err()
         || env.ids.child != Some(spec.id)
         || !matches!(turn.pending.front(), Some(PendingCall::Proposed { .. }))

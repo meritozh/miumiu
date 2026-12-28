@@ -100,9 +100,9 @@ pub(super) fn child_brief(parent: &SessionView, spec: &SessionSpec, task: &str) 
         .map_err(|_| Rejection::Denied.into())
 }
 
-fn first_prompt(view: &SessionView) -> Result<Disclosure> {
+fn first_prompt(view: &SessionView, spec: &SessionSpec) -> Result<Disclosure> {
     if !matches!(view.head.spec.kind, SessionKind::Child { .. }) {
-        return package(view, &view.head.spec, None);
+        return package(view, spec, None);
     }
     // Reuse the committed Child bytes. The child's delivery cursor is local.
     let input = view.window.last().ok_or(Rejection::InvalidInput)?;
@@ -198,10 +198,11 @@ impl Worker {
     ) -> Self {
         let epoch = *visibility.borrow_and_update();
         let turn = view.active().expect("committed turn");
+        let session = view.effective_spec();
         Self {
-            session: view.head.spec.clone(),
+            input: first_prompt(view, &session),
+            session,
             turn: turn.id,
-            input: first_prompt(view),
             previous: Continuation::from_view(view, epoch),
             self_contained: turn.self_contained,
             agent,

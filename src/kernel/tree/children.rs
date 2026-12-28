@@ -24,7 +24,7 @@ impl Tree {
         dispatch: builtin::Dispatch,
     ) -> Result<Next> {
         let caller = &self.sessions[&parent];
-        let mut spec = caller.head.spec().clone();
+        let mut spec = caller.view.effective_spec();
         let id = SessionId(Uuid::now_v7());
         let request: Request =
             serde_json::from_value(dispatch.arguments).map_err(|_| Rejection::Denied)?;

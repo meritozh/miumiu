@@ -103,7 +103,7 @@ impl Tree {
         if dispatch.effect.approval == miumiu_core::tool::ApprovalClass::Child {
             return self.open_child(id, dispatch).await;
         }
-        let mode = &session.head.spec().mode_ceiling;
+        let mode = &session.view.mode();
         let policy = builtin_gate(&dispatch.effect, mode, false);
         if let Some(subject) = session
             .view

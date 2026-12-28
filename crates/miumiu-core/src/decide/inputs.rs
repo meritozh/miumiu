@@ -26,7 +26,7 @@ impl Submission {
 impl Decision<'_> {
     pub(super) fn submit(&mut self, input: Submission) -> Result<(), Rejection> {
         let spec = &self.view.head.spec;
-        let digest = input.digest(spec);
+        let digest = input.digest(&self.view.effective_spec());
         if let Some(receipt) = self.view.receipts.get(&input.receipt) {
             if receipt.status == ReceiptStatus::Tombstone {
                 return Err(Rejection::Gone);
@@ -113,7 +113,7 @@ impl Decision<'_> {
             .get(&input.receipt)
             .ok_or(Rejection::NotPending)?;
         if receipt.status != ReceiptStatus::Pending
-            || input.digest(&self.view.head.spec) != receipt.digest
+            || input.digest(&self.view.effective_spec()) != receipt.digest
         {
             return Err(Rejection::Stale);
         }

@@ -11,6 +11,7 @@ use mmdb::{store::GateProjection, ReadView, StoreError};
 #[derive(Debug, PartialEq, Eq)]
 pub struct SessionSummary {
     pub head: HeadRecord,
+    pub mode: miumiu_core::permission::EffectiveMode,
     pub root: SessionId,
     pub title: Option<String>,
     pub through: Seq,
@@ -128,6 +129,7 @@ fn summary(
             .at_ms
     };
     Ok(SessionSummary {
+        mode: state.mode.unwrap_or(head.spec.mode_ceiling),
         head,
         root,
         title: db.title(id)?,
