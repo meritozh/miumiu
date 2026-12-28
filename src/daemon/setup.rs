@@ -6,8 +6,7 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-use miumiu_client::{ControlStatus, SetupRequest, API_VERSION};
-use miumiu_contracts::daemon::SetupProviderOption;
+use miumiu_client::{ControlStatus, SetupProviderOption, SetupRequest, API_VERSION};
 use crate::llm::types::ProviderId;
 use crate::memory::paths::RuntimePaths;
 
@@ -468,13 +467,13 @@ mod tests {
                 miumiu_client::API_VERSION
             );
             let capability =
-                miumiu_contracts::daemon::read_capability(&paths.memory_operator_capability())
+                miumiu_client::daemon::read_capability(&paths.memory_operator_capability())
                     .unwrap();
             for prefix in ["v1", "v3"] {
                 let response = http
                     .get(format!("{url}/{prefix}/bootstrap"))
                     .header(
-                        miumiu_contracts::daemon::MEMORY_OPERATOR_CAPABILITY_HEADER,
+                        miumiu_client::daemon::MEMORY_OPERATOR_CAPABILITY_HEADER,
                         &capability,
                     )
                     .header(

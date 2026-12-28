@@ -1,6 +1,6 @@
 use axum::{http::HeaderMap, routing::get, Json, Router};
 use miumiu_client::{Client, Error, Health, API_VERSION};
-use miumiu_contracts::daemon::{DAEMON_HEALTH_NONCE_HEADER, MEMORY_OPERATOR_CAPABILITY_HEADER};
+use miumiu_client::daemon::{DAEMON_HEALTH_NONCE_HEADER, MEMORY_OPERATOR_CAPABILITY_HEADER};
 use plugin_config::RuntimePaths;
 use std::os::unix::fs::PermissionsExt;
 use tokio::net::TcpListener;
@@ -49,7 +49,7 @@ async fn unproven_or_stale_listener_receives_no_credentials() {
 #[tokio::test]
 async fn startup_reproves_identity_through_bootstrap_then_rejects_a_wrong_root() {
     use axum::{http::StatusCode, response::IntoResponse};
-    use miumiu_contracts::daemon::{daemon_identity_proof, DAEMON_IDENTITY_PROOF_HEADER};
+    use miumiu_client::daemon::{daemon_identity_proof, DAEMON_IDENTITY_PROOF_HEADER};
     use std::{
         path::Path,
         sync::{

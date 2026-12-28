@@ -1,5 +1,5 @@
 use base64::Engine;
-use miumiu_contracts::session::{mime_type_for_path, AttachmentRef};
+use miumiu_client::AttachmentRef;
 use std::path::{Path, PathBuf};
 
 const MAX_IMAGE_DATA_URL_BYTES: u64 = 10 * 1024 * 1024;
@@ -38,7 +38,7 @@ pub(crate) fn read_image_data_url(
     if trimmed.is_empty() || ws_trimmed.is_empty() {
         return Ok(None);
     }
-    let Some(canonical) = miumiu_contracts::session::confine_existing_to_workspace(
+    let Some(canonical) = confine_existing_to_workspace(
         Path::new(trimmed),
         Path::new(ws_trimmed),
     ) else {
@@ -63,16 +63,85 @@ pub(crate) fn resolve_confined_open_path(
     path: &str,
     workspace_root: &str,
 ) -> Result<PathBuf, String> {
-    miumiu_contracts::session::confine_existing_to_workspace(
+    confine_existing_to_workspace(
         std::path::Path::new(path.trim()),
         std::path::Path::new(workspace_root.trim()),
     )
     .ok_or_else(|| "refusing to open path outside the active workspace".to_string())
 }
 
+fn mime_type_for_path(path: &Path) -> (Option<String>, bool) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("png") => (Some("image/png".to_string()), true),
+        Some("jpg" | "jpeg") => (Some("image/jpeg".to_string()), true),
+        Some("gif") => (Some("image/gif".to_string()), true),
+        Some("webp") => (Some("image/webp".to_string()), true),
+        Some("svg") => (Some("image/svg+xml".to_string()), false),
+        Some("pdf") => (Some("application/pdf".to_string()), false),
+        Some("md") => (Some("text/markdown".to_string()), false),
+        Some("txt" | "log") => (Some("text/plain".to_string()), false),
+        Some("json") => (Some("application/json".to_string()), false),
+        Some("html" | "htm") => (Some("text/html".to_string()), false),
+        Some("csv") => (Some("text/csv".to_string()), false),
+        _ => (None, false),
+    }
+}
+
+/// Resolves an existing path inside `workspace_root`, rejecting any missing path,
+/// workspace root itself, `..` traversal, or symlink escaping outside `workspace_root`.
+fn confine_existing_to_workspace(candidate: &Path, workspace_root: &Path) -> Option<PathBuf> {
+    if candidate.as_os_str().is_empty() || workspace_root.as_os_str().is_empty() {
+        return None;
+    }
+    let canonical_root = std::fs::canonicalize(workspace_root).ok()?;
+    if !canonical_root.is_dir() {
+        return None;
+    }
+    let canonical = canonical_root.join(candidate).canonicalize().ok()?;
+    (canonical != canonical_root && canonical.starts_with(&canonical_root)).then_some(canonical)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_attachments_must_resolve_inside_the_workspace() {
+        let base = tempfile::tempdir().unwrap();
+        let ws = base.path().join("workspace");
+        let outside = base.path().join("outside");
+        std::fs::create_dir(&ws).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        let inside_png = ws.join("inside.png");
+        let outside_png = outside.join("secret.png");
+        std::fs::write(&inside_png, b"png").unwrap();
+        std::fs::write(&outside_png, b"secret").unwrap();
+
+        let resolve = |path: &str| confine_existing_to_workspace(Path::new(path), &ws);
+        assert_eq!(
+            resolve("inside.png"),
+            Some(inside_png.canonicalize().unwrap())
+        );
+        assert_eq!(
+            confine_existing_to_workspace(&inside_png, &ws),
+            resolve("inside.png")
+        );
+        assert!(confine_existing_to_workspace(&ws, &ws).is_none());
+        assert!(confine_existing_to_workspace(&outside_png, &ws).is_none());
+        assert!(resolve("../outside/secret.png").is_none());
+        assert!(resolve("missing.png").is_none());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_png, ws.join("link-file.png")).unwrap();
+            std::os::unix::fs::symlink(&outside, ws.join("link-dir")).unwrap();
+            assert!(resolve("link-file.png").is_none());
+            assert!(resolve("link-dir/secret.png").is_none());
+        }
+    }
 
     #[test]
     fn attachments_and_preview_paths_stay_confined() {

@@ -22,7 +22,7 @@ pub async fn run_daemon_loop(paths: RuntimePaths, shutdown: CancellationToken) -
     writeln!(pid_file, "{pid}")?;
     pid_file.persist(&paths.pid_file)?;
     let result = serve(&paths, shutdown).await;
-    miumiu_contracts::daemon::try_remove_pid_file_if_matches(paths.pid_file.as_ref(), pid);
+    miumiu_client::daemon::try_remove_pid_file_if_matches(paths.pid_file.as_ref(), pid);
     result
 }
 

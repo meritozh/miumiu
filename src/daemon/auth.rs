@@ -11,7 +11,7 @@ use axum::{
     response::Response,
 };
 use miumiu_client::{API_VERSION, API_VERSION_HEADER};
-use miumiu_contracts::daemon::{
+use miumiu_client::daemon::{
     capability_matches, daemon_identity_proof, is_valid_health_nonce, read_capability,
     DAEMON_HEALTH_NONCE_HEADER, DAEMON_IDENTITY_PROOF_HEADER, MEMORY_OPERATOR_CAPABILITY_HEADER,
 };

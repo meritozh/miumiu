@@ -6,7 +6,7 @@ use axum::{
     Json, Router,
 };
 use miumiu_client::{Expected, WorkspaceFilesQuery, API_VERSION, API_VERSION_HEADER};
-use miumiu_contracts::daemon::{
+use miumiu_client::daemon::{
     daemon_identity_proof, DAEMON_HEALTH_NONCE_HEADER, DAEMON_IDENTITY_PROOF_HEADER,
     MEMORY_OPERATOR_CAPABILITY_HEADER,
 };

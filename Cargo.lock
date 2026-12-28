@@ -3555,7 +3555,6 @@ dependencies = [
  "jsonschema",
  "libc",
  "miumiu-client",
- "miumiu-contracts",
  "miumiu-core",
  "miumiu-native",
  "mmdb",
@@ -3593,9 +3592,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "blake3",
  "bytes",
  "futures",
- "miumiu-contracts",
+ "libc",
  "miumiu-core",
  "plugin-config",
  "reqwest",
@@ -3605,18 +3605,6 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "uuid",
-]
-
-[[package]]
-name = "miumiu-contracts"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "blake3",
- "libc",
- "serde",
- "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -3643,7 +3631,6 @@ dependencies = [
  "base64 0.23.1",
  "futures",
  "miumiu-client",
- "miumiu-contracts",
  "nsh-base",
  "nsh-bundler",
  "nsh-core",

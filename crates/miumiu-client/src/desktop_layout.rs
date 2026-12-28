@@ -43,12 +43,6 @@ pub struct PutDesktopLayout {
     pub value: Value,
 }
 
-/// The committed revision on success or the current revision on conflict (zero if absent).
-#[derive(Debug, Serialize, Deserialize)]
-pub struct DesktopLayoutRevision {
-    pub revision: u64,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

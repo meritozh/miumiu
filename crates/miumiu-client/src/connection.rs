@@ -1,5 +1,5 @@
 use crate::{Failure, Health, API_VERSION, API_VERSION_HEADER};
-use miumiu_contracts::daemon::{
+use crate::daemon::{
     is_pid_alive, read_capability, read_pid_file, spawn_daemon_process,
     verify_daemon_identity_proof, SpawnedDaemonChild, DAEMON_HEALTH_NONCE_HEADER,
     DAEMON_IDENTITY_PROOF_HEADER, DAEMON_MAX_HEALTH_BODY_BYTES, MEMORY_OPERATOR_CAPABILITY_HEADER,

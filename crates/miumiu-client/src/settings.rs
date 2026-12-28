@@ -1,4 +1,3 @@
-use miumiu_contracts::daemon::SetupProviderOption;
 use miumiu_core::{
     llm::{ModelInfo, ProviderId, ReasoningEffort, RouteConfig},
     model::{KeySource, ModelSource},
@@ -6,6 +5,16 @@ use miumiu_core::{
 use plugin_config::DesktopLanguage;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupProviderOption {
+    pub id: String,
+    pub label: String,
+    pub uses_subscription: bool,
+    pub default_base_url: String,
+    pub default_model: String,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

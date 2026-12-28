@@ -6,7 +6,6 @@ use futures::{
     stream::{self, BoxStream},
     StreamExt,
 };
-use miumiu_contracts::daemon::sse_fields;
 use reqwest::{Method, Response};
 use serde::de::DeserializeOwned;
 use std::time::Duration;
@@ -162,6 +161,34 @@ impl Subscription {
         }
         self.reader.as_mut().expect("connected").read().await
     }
+}
+
+fn sse_fields(frame: &str) -> (&str, Option<String>) {
+    let mut event_type = "";
+    let mut data: Option<String> = None;
+    for line in frame.split('\n') {
+        if let Some(value) = line.strip_prefix("event:") {
+            event_type = value.trim();
+        } else if let Some(value) = line
+            .strip_prefix("data:")
+            .or_else(|| (line == "data").then_some(""))
+        {
+            let value = value.strip_prefix(' ').unwrap_or(value);
+            match &mut data {
+                Some(existing) => {
+                    existing.push('\n');
+                    existing.push_str(value);
+                }
+                None => data = Some(value.to_owned()),
+            }
+        }
+    }
+    // Axum omits the data field entirely for `.data("")`. Only these
+    // payload types permit an empty value; unnamed heartbeats stay ignored.
+    if data.is_none() && matches!(event_type, "text_delta" | "reasoning") {
+        data = Some(String::new());
+    }
+    (event_type, data)
 }
 
 struct Reader {

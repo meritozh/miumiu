@@ -6,18 +6,21 @@ publish = false
 description = "Shared local MiuMiu protocol and daemon client"
 
 [dependencies]
-miumiu-contracts = { path = "../miumiu-contracts" }
 plugin-config = { path = "../plugin-config" }
 serde.workspace = true
 serde_json.workspace = true
 miumiu-core = { path = "../miumiu-core" }
 uuid = { version = "1", features = ["v4", "serde"] }
 anyhow.workspace = true
+blake3.workspace = true
 bytes = "1"
 futures = "0.3"
 thiserror = "2"
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "stream"] }
 tokio = { version = "1", features = ["time"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 axum = "0.8"

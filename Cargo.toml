@@ -43,7 +43,6 @@ desktop = ["dep:miumiu-native", "dep:nsh-core", "dep:nsh-base", "dep:nsh-bundler
 # Composition and domain contracts
 miumiu-client = { path = "crates/miumiu-client" }
 plugin-config = { path = "crates/plugin-config" }
-miumiu-contracts = { path = "crates/miumiu-contracts" }
 miumiu-core = { path = "crates/miumiu-core" }
 
 # Async runtime

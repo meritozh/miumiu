@@ -3,7 +3,6 @@ use crate::{
     connection::{bounded, command, successful},
     *,
 };
-use miumiu_contracts::daemon::path_segment;
 use miumiu_core::llm::RouteConfig;
 use reqwest::Method;
 use uuid::Uuid;
@@ -215,5 +214,41 @@ impl Client {
                 .query(request),
         )
         .await
+    }
+}
+
+fn path_segment(value: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        !value.is_empty() && !matches!(value, "." | "..") && !value.chars().any(char::is_control),
+        "invalid path component"
+    );
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        let keep = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'_' | b'.' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*'
+                    | b'+' | b',' | b';' | b'=' | b':' | b'@'
+            );
+        if keep {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_segment;
+
+    #[test]
+    fn path_segments_are_encoded_without_traversal() {
+        assert_eq!(path_segment("a b/c").unwrap(), "a%20b%2Fc");
+        assert!(path_segment("..").is_err());
     }
 }

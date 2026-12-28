@@ -1,12 +1,14 @@
-use miumiu_contracts::daemon::{
+use miumiu_client::daemon::{
     is_pid_alive, read_pid_file, reap_spawned_children, try_remove_pid_file_if_matches,
-    DAEMON_STOP_TIMEOUT,
 };
 use plugin_config::RuntimePaths;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tokio::signal::unix::{signal, SignalKind};
 use tokio_util::sync::CancellationToken;
+
+/// Budget for graceful shutdown before reporting a timeout to the CLI.
+const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// Foreground service entry shared by the CLI and the desktop subprocess.
 pub async fn run_foreground(paths: RuntimePaths) -> anyhow::Result<()> {

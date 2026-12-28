@@ -10,7 +10,6 @@ anyhow.workspace = true
 base64 = "0.23"
 futures = "0.3"
 miumiu-client = { path = "../miumiu-client" }
-miumiu-contracts = { path = "../miumiu-contracts" }
 nsh-core.workspace = true
 plugin-config = { path = "../plugin-config" }
 serde.workspace = true

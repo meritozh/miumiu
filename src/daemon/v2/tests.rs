@@ -2,7 +2,7 @@ mod interop;
 use super::*;
 use axum::http::StatusCode;
 use miumiu_client::Client;
-use miumiu_contracts::daemon::MEMORY_OPERATOR_CAPABILITY_HEADER;
+use miumiu_client::daemon::MEMORY_OPERATOR_CAPABILITY_HEADER;
 use serde_json::json;
 use std::{fs, path::Path, time::Duration};
 use tokio::{net::TcpListener, time::timeout};

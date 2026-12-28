@@ -1,7 +1,7 @@
 use axum::{extract::Query, http::HeaderMap, routing::get, Json, Router};
 use futures::StreamExt;
 use miumiu_client::*;
-use miumiu_contracts::daemon::{
+use miumiu_client::daemon::{
     daemon_identity_proof, DAEMON_HEALTH_NONCE_HEADER, DAEMON_IDENTITY_PROOF_HEADER,
 };
 use plugin_config::RuntimePaths;

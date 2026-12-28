@@ -1,24 +1,16 @@
-//! Shared daemon HTTP wire constants, local capability reading, and setup types.
+//! Local daemon identity, installation capability and process lifecycle.
 
+use anyhow::Context;
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, ExitStatus};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use anyhow::Context;
-use serde::{Deserialize, Serialize};
-
-pub const DAEMON_API_VERSION: u32 = 2;
-pub const DAEMON_API_VERSION_HEADER: &str = "x-miumiu-api-version";
 pub const DAEMON_HEALTH_NONCE_HEADER: &str = "x-miumiu-health-nonce";
 pub const DAEMON_IDENTITY_PROOF_HEADER: &str = "x-miumiu-identity-proof";
 pub const MEMORY_OPERATOR_CAPABILITY_HEADER: &str = "x-miumiu-memory-capability";
-pub const DAEMON_MAX_HEALTH_BODY_BYTES: usize = 64 * 1024;
-/// Budget for graceful shutdown before reporting a timeout to the CLI.
-pub const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(25);
-
+pub(crate) const DAEMON_MAX_HEALTH_BODY_BYTES: usize = 64 * 1024;
 const MAX_CAPABILITY_BYTES: u64 = 256;
 
 /// Validates a caller-supplied nonce sent on `GET /health` to verify daemon identity.
@@ -49,7 +41,7 @@ pub fn daemon_identity_proof(
 
 /// Verifies a daemon identity proof returned from `GET /health` against the
 /// local `0600` capability, expected API version, and data root.
-pub fn verify_daemon_identity_proof(
+pub(crate) fn verify_daemon_identity_proof(
     capability: &str,
     api_version: u32,
     data_root: &str,
@@ -67,60 +59,7 @@ pub fn capability_matches(expected: &str, presented: &str) -> bool {
     blake3::hash(expected.as_bytes()) == blake3::hash(presented.as_bytes())
 }
 
-pub fn path_segment(value: &str) -> anyhow::Result<String> {
-    anyhow::ensure!(
-        !value.is_empty() && !matches!(value, "." | "..") && !value.chars().any(char::is_control),
-        "invalid path component"
-    );
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        let keep = byte.is_ascii_alphanumeric()
-            || matches!(
-                byte,
-                b'-' | b'_' | b'.' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*'
-                    | b'+' | b',' | b';' | b'=' | b':' | b'@'
-            );
-        if keep {
-            out.push(byte as char);
-        } else {
-            out.push('%');
-            out.push(HEX[(byte >> 4) as usize] as char);
-            out.push(HEX[(byte & 0x0f) as usize] as char);
-        }
-    }
-    Ok(out)
-}
-
-pub fn sse_fields(frame: &str) -> (&str, Option<String>) {
-    let mut event_type = "";
-    let mut data: Option<String> = None;
-    for line in frame.split('\n') {
-        if let Some(value) = line.strip_prefix("event:") {
-            event_type = value.trim();
-        } else if let Some(value) = line
-            .strip_prefix("data:")
-            .or_else(|| (line == "data").then_some(""))
-        {
-            let value = value.strip_prefix(' ').unwrap_or(value);
-            match &mut data {
-                Some(existing) => {
-                    existing.push('\n');
-                    existing.push_str(value);
-                }
-                None => data = Some(value.to_owned()),
-            }
-        }
-    }
-    // Axum omits the data field entirely for `.data("")`. Only these
-    // payload types permit an empty value; unnamed heartbeats stay ignored.
-    if data.is_none() && matches!(event_type, "text_delta" | "reasoning") {
-        data = Some(String::new());
-    }
-    (event_type, data)
-}
-
-pub fn spawn_daemon_process(exe: &Path, data_root: &str, daemon_log: &str) -> anyhow::Result<Child> {
+pub(crate) fn spawn_daemon_process(exe: &Path, data_root: &str, daemon_log: &str) -> anyhow::Result<Child> {
     let log_path = Path::new(daemon_log);
     if let Some(parent) = log_path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -156,16 +95,6 @@ pub fn spawn_daemon_process(exe: &Path, data_root: &str, daemon_log: &str) -> an
 
     cmd.spawn()
         .with_context(|| format!("failed to launch daemon `{}`", exe.display()))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SetupProviderOption {
-    pub id: String,
-    pub label: String,
-    pub uses_subscription: bool,
-    pub default_base_url: String,
-    pub default_model: String,
 }
 
 /// Reads and validates the per-install local capability token from `path`.
@@ -229,7 +158,7 @@ pub fn reap_spawned_children() {
 /// Dropping a child that is still running spawns a lightweight background reaper thread
 /// (with a fallback list drained by [`reap_spawned_children`]) so an exited daemon does not
 /// linger as a zombie and keep `kill(pid, 0)` returning alive during restarts.
-pub struct SpawnedDaemonChild(Option<Child>);
+pub(crate) struct SpawnedDaemonChild(Option<Child>);
 
 impl SpawnedDaemonChild {
     pub fn new(child: Child) -> Self {
@@ -316,6 +245,7 @@ pub fn is_pid_alive(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::API_VERSION;
 
     #[test]
     fn daemon_identity_proof_binds_capability_version_root_and_nonce() {
@@ -324,24 +254,18 @@ mod tests {
             "/tmp/miumiu-root",
             "nonce_0123456789abcdef",
         );
-        let proof = daemon_identity_proof(cap, DAEMON_API_VERSION, root, nonce);
+        let proof = daemon_identity_proof(cap, API_VERSION, root, nonce);
         assert_eq!(proof.len(), 64);
-        assert!(verify_daemon_identity_proof(cap, DAEMON_API_VERSION, root, nonce, &proof));
+        assert!(verify_daemon_identity_proof(cap, API_VERSION, root, nonce, &proof));
         for (c, v, r, n) in [
-            ("wrong-cap-0123456789abcdef0123456789abcdef", DAEMON_API_VERSION, root, nonce),
-            (cap, DAEMON_API_VERSION + 1, root, nonce),
-            (cap, DAEMON_API_VERSION, "/tmp/other-root", nonce),
-            (cap, DAEMON_API_VERSION, root, "other_nonce_0123456789"),
-            (cap, DAEMON_API_VERSION, root, "short"),
-            (cap, DAEMON_API_VERSION, root, "bad nonce with spaces!!"),
+            ("wrong-cap-0123456789abcdef0123456789abcdef", API_VERSION, root, nonce),
+            (cap, API_VERSION + 1, root, nonce),
+            (cap, API_VERSION, "/tmp/other-root", nonce),
+            (cap, API_VERSION, root, "other_nonce_0123456789"),
+            (cap, API_VERSION, root, "short"),
+            (cap, API_VERSION, root, "bad nonce with spaces!!"),
         ] {
             assert!(!verify_daemon_identity_proof(c, v, r, n, &proof));
         }
-    }
-
-    #[test]
-    fn path_segments_are_encoded_without_traversal() {
-        assert_eq!(path_segment("a b/c").unwrap(), "a%20b%2Fc");
-        assert!(path_segment("..").is_err());
     }
 }
