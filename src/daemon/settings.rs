@@ -1,4 +1,5 @@
 use super::error::{sanitize_error, ApiError};
+use super::setup::ensure_obj;
 use crate::llm::{
     registry::Registry,
     types::{ProviderId, TaskType},
@@ -8,7 +9,7 @@ use miumiu_client::{
     UpdateSettingsRequest,
 };
 use plugin_config::RuntimePaths;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::path::Path;
 
 fn mask_api_key(key: &str) -> String {
@@ -111,7 +112,7 @@ pub(super) fn build_settings_snapshot(
 }
 
 fn first_authenticated_patched_provider(
-    llm: &serde_json::Map<String, Value>,
+    llm: &Map<String, Value>,
     normalized_providers: &[(ProviderId, ProviderSettingsPatch)],
 ) -> Option<ProviderId> {
     let cfg =
@@ -150,7 +151,7 @@ fn first_authenticated_patched_provider(
 }
 
 pub(super) fn apply_chat_route_update(
-    llm: &mut serde_json::Map<String, Value>,
+    llm: &mut Map<String, Value>,
     route: &ModelRouteRequest,
 ) -> anyhow::Result<()> {
     let canonical_provider = ProviderId::from_route_name(&route.provider)
@@ -158,9 +159,9 @@ pub(super) fn apply_chat_route_update(
         .unwrap_or_else(|| route.provider.clone());
     let model_id = route.model.trim().to_string();
 
-    let routing = super::setup::ensure_obj(llm, "routing", "llm.routing")?;
+    let routing = ensure_obj(llm, "routing", "llm.routing")?;
     {
-        let chat = super::setup::ensure_obj(routing, "chat", "llm.routing.chat")?;
+        let chat = ensure_obj(routing, "chat", "llm.routing.chat")?;
         chat.insert("provider".into(), json!(canonical_provider));
         chat.insert("model".into(), json!(model_id));
         match route.reasoning_effort {
@@ -224,120 +225,142 @@ pub(super) fn persist_settings(
         }
     }
 
-    let providers_changed = !normalized_providers.is_empty();
     let mut workspace_changed = false;
-    let runtime_root = workspace.to_path_buf();
     super::setup::update_config_json(paths, true, |root, _| {
-        if let Some(keymap) = &request.keymap {
-            let desktop = super::setup::ensure_obj(root, "desktop", "desktop configuration")?;
-            let value = serde_json::to_value(keymap)?;
-            if value
-                .as_array()
-                .is_some_and(|sections| !sections.is_empty())
-            {
-                desktop.insert("keymap".into(), value);
-            } else {
-                desktop.remove("keymap");
-            }
+        apply_desktop(root, request)?;
+        if let Some(target) = &validated_workspace {
+            workspace_changed = set_workspace(root, workspace, target.as_deref());
         }
-        if let Some(ref appearance) = request.appearance {
-            super::setup::ensure_obj(root, "desktop", "desktop configuration")?
-                .insert("appearance".into(), json!(appearance));
-        }
-        if let Some(language) = request.language {
-            super::setup::ensure_obj(root, "desktop", "desktop configuration")?
-                .insert("language".into(), json!(language));
-        }
-        if let Some(ref target) = validated_workspace {
-            match target {
-                Some(canonical) => {
-                    workspace_changed = canonical.as_path() != runtime_root.as_path();
-                    root.insert(
-                        "workspaceRoot".into(),
-                        json!(canonical.to_string_lossy().into_owned()),
-                    );
-                }
-                None => {
-                    workspace_changed = root
-                        .remove("workspaceRoot")
-                        .and_then(|v| v.as_str().map(|s| !s.trim().is_empty()))
-                        .unwrap_or(false);
-                }
-            }
-        }
-        if providers_changed || request.chat_route.is_some() {
-            let llm = super::setup::ensure_obj(root, "llm", "llm configuration")?;
-            if providers_changed {
-                let providers = super::setup::ensure_obj(llm, "providers", "llm.providers")?;
-                for (pid, patch) in &normalized_providers {
-                    let entry =
-                        super::setup::ensure_obj(providers, pid.as_route_name(), "provider entry")?;
-                    if !pid.uses_subscription() {
-                        if patch.clear_api_key {
-                            entry.remove("apiKey");
-                        } else if let Some(trimmed) = patch
-                            .api_key
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            entry.insert("apiKey".into(), json!(trimmed));
-                        }
-                        if let Some(ref base_url) = patch.base_url {
-                            match base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                                Some(url) => {
-                                    entry.insert("baseUrl".into(), json!(url));
-                                }
-                                None => {
-                                    entry.remove("baseUrl");
-                                }
-                            }
-                        }
-                    }
-                }
-                for (pid, patch) in &normalized_providers {
-                    let key = pid.as_route_name();
-                    if let Some(enabled) = patch.enabled {
-                        if let Some(Value::Array(disabled)) = llm.get_mut("disabled_providers") {
-                            disabled.retain(|v| v.as_str() != Some(key));
-                            if !enabled {
-                                disabled.push(json!(key));
-                            }
-                        } else if !enabled {
-                            llm.insert("disabled_providers".into(), json!([key]));
-                        }
-                        if let Some(Value::Array(allow)) = llm.get_mut("enabled_providers") {
-                            allow.retain(|v| v.as_str() != Some(key));
-                            if enabled {
-                                allow.push(json!(key));
-                            }
-                        }
-                    }
-                }
-            }
-            let has_existing_routes = llm
-                .get("routing")
-                .and_then(Value::as_object)
-                .is_some_and(|r| !r.is_empty());
-            if let Some(ref route) = request.chat_route {
-                apply_chat_route_update(llm, route)?;
-            } else if providers_changed && !has_existing_routes {
-                if let Some(pid) = first_authenticated_patched_provider(llm, &normalized_providers)
-                {
-                    let model_id = pid.meta().default_model;
-                    let routing = super::setup::ensure_obj(llm, "routing", "llm.routing")?;
-                    for task in ["chat", "general"] {
-                        routing.insert(
-                            task.into(),
-                            json!({ "provider": pid.as_route_name(), "model": model_id }),
-                        );
-                    }
-                }
+        if !normalized_providers.is_empty() || request.chat_route.is_some() {
+            let llm = ensure_obj(root, "llm", "llm configuration")?;
+            apply_providers(llm, &normalized_providers)?;
+            match &request.chat_route {
+                Some(route) => apply_chat_route_update(llm, route)?,
+                None => seed_routes(llm, &normalized_providers)?,
             }
         }
         Ok(())
     })
     .map_err(|error| ApiError::bad_request(sanitize_error(&error)))?;
-
     Ok(workspace_changed)
+}
+
+fn apply_desktop(
+    root: &mut Map<String, Value>,
+    request: &UpdateSettingsRequest,
+) -> anyhow::Result<()> {
+    if request.keymap.is_none() && request.appearance.is_none() && request.language.is_none() {
+        return Ok(());
+    }
+    let desktop = ensure_obj(root, "desktop", "desktop configuration")?;
+    if let Some(keymap) = &request.keymap {
+        let value = serde_json::to_value(keymap)?;
+        if value
+            .as_array()
+            .is_some_and(|sections| !sections.is_empty())
+        {
+            desktop.insert("keymap".into(), value);
+        } else {
+            desktop.remove("keymap");
+        }
+    }
+    if let Some(appearance) = &request.appearance {
+        desktop.insert("appearance".into(), json!(appearance));
+    }
+    if let Some(language) = request.language {
+        desktop.insert("language".into(), json!(language));
+    }
+    Ok(())
+}
+
+fn set_workspace(root: &mut Map<String, Value>, live: &Path, target: Option<&Path>) -> bool {
+    if let Some(path) = target {
+        root.insert("workspaceRoot".into(), json!(path.to_string_lossy()));
+        return path != live;
+    }
+    root.remove("workspaceRoot")
+        .is_some_and(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+}
+
+fn apply_providers(
+    llm: &mut Map<String, Value>,
+    patches: &[(ProviderId, ProviderSettingsPatch)],
+) -> anyhow::Result<()> {
+    if patches.is_empty() {
+        return Ok(());
+    }
+    let providers = ensure_obj(llm, "providers", "llm.providers")?;
+    for (pid, patch) in patches {
+        let entry = ensure_obj(providers, pid.as_route_name(), "provider entry")?;
+        if !pid.uses_subscription() {
+            apply_connection(entry, patch);
+        }
+    }
+    for (pid, patch) in patches {
+        if let Some(enabled) = patch.enabled {
+            set_enabled(llm, pid.as_route_name(), enabled);
+        }
+    }
+    Ok(())
+}
+
+fn apply_connection(entry: &mut Map<String, Value>, patch: &ProviderSettingsPatch) {
+    if patch.clear_api_key {
+        entry.remove("apiKey");
+    } else if let Some(key) = patch
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        entry.insert("apiKey".into(), json!(key));
+    }
+    let Some(base_url) = &patch.base_url else {
+        return;
+    };
+    match base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(url) => entry.insert("baseUrl".into(), json!(url)),
+        None => entry.remove("baseUrl"),
+    };
+}
+
+fn set_enabled(llm: &mut Map<String, Value>, key: &str, enabled: bool) {
+    if let Some(Value::Array(disabled)) = llm.get_mut("disabled_providers") {
+        disabled.retain(|v| v.as_str() != Some(key));
+        if !enabled {
+            disabled.push(json!(key));
+        }
+    } else if !enabled {
+        llm.insert("disabled_providers".into(), json!([key]));
+    }
+    if let Some(Value::Array(allow)) = llm.get_mut("enabled_providers") {
+        allow.retain(|v| v.as_str() != Some(key));
+        if enabled {
+            allow.push(json!(key));
+        }
+    }
+}
+
+fn seed_routes(
+    llm: &mut Map<String, Value>,
+    patches: &[(ProviderId, ProviderSettingsPatch)],
+) -> anyhow::Result<()> {
+    if llm
+        .get("routing")
+        .and_then(Value::as_object)
+        .is_some_and(|r| !r.is_empty())
+    {
+        return Ok(());
+    }
+    let Some(pid) = first_authenticated_patched_provider(llm, patches) else {
+        return Ok(());
+    };
+    let routing = ensure_obj(llm, "routing", "llm.routing")?;
+    for task in ["chat", "general"] {
+        routing.insert(
+            task.into(),
+            json!({ "provider": pid.as_route_name(), "model": pid.meta().default_model }),
+        );
+    }
+    Ok(())
 }
