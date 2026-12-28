@@ -65,7 +65,8 @@ pub struct RpcClient {
     pid: u32,
     phase: CorePhase,
     pending: Arc<Mutex<Pending>>,
-    writer: mpsc::Sender<ClientFrame>,
+    control: mpsc::Sender<ClientFrame>,
+    subscriptions: mpsc::Sender<ClientFrame>,
     close: watch::Sender<()>,
 }
 
@@ -99,7 +100,10 @@ impl RpcClient {
         };
 
         let pending = Arc::new(Mutex::new(Pending::default()));
-        let (writer, mut queue) = mpsc::channel(128);
+        // A long-lived watch reserves an unsubscribe slot. Isolate those
+        // reservations and all credit traffic from control admission.
+        let (control, mut calls) = mpsc::channel(128);
+        let (subscriptions, mut watches) = mpsc::channel(128);
         let (close, mut closing) = watch::channel(());
         let active = pending.clone();
         tokio::spawn(async move {
@@ -116,19 +120,29 @@ impl RpcClient {
                 }
             };
             let write = async {
-                while let Some(frame) = queue.recv().await {
-                    write_frame(&mut writer, &frame).await.map_err(transport)?;
+                loop {
+                    let frame = tokio::select! {
+                        biased;
+                        frame = calls.recv() => frame,
+                        frame = watches.recv() => frame,
+                    };
+                    let Some(frame) = frame else {
+                        break disconnected();
+                    };
+                    if let Err(error) = write_frame(&mut writer, &frame).await {
+                        break transport(error);
+                    }
                 }
-                Ok::<(), RpcError>(())
             };
             // Either half failing retires the entire connection, including
             // queued writes. No pending operation crosses a helper generation.
             let error = tokio::select! {
                 _ = closing.changed() => disconnected(),
                 error = read => error,
-                result = write => result.err().unwrap_or_else(disconnected),
+                error = write => error,
             };
-            drop(queue);
+            drop(calls);
+            drop(watches);
             let mut active = active.lock().unwrap();
             for (_, reply) in active.requests.drain() {
                 let _ = reply.send(Err(error.clone()));
@@ -139,7 +153,8 @@ impl RpcClient {
             pid,
             phase,
             pending,
-            writer,
+            control,
+            subscriptions,
             close,
         })
     }
@@ -158,12 +173,12 @@ impl RpcClient {
     }
 
     pub async fn closed(&self) {
-        self.writer.closed().await;
+        self.control.closed().await;
     }
 
     pub async fn request(&self, body: Request) -> Reply {
         let (tx, rx) = oneshot::channel();
-        let _call = self.register(|pending, id| {
+        let _call = self.register(&self.control, |pending, id| {
             pending.requests.insert(id, tx);
             ClientFrame::Request { id, body }
         })?;
@@ -173,13 +188,13 @@ impl RpcClient {
     /// The server waits for demand from recv before reading the next page.
     pub fn subscribe(&self, topic: StreamTopic) -> Result<RpcStream, RpcError> {
         let (tx, rx) = mpsc::channel(2);
-        let registration = self.register(|pending, stream_id| {
+        let registration = self.register(&self.subscriptions, |pending, stream_id| {
             pending.streams.insert(stream_id, tx);
             ClientFrame::Subscribe { stream_id, topic }
         })?;
         Ok(RpcStream {
             registration,
-            writer: self.writer.clone(),
+            writer: self.subscriptions.clone(),
             rx,
             state: Demand::Idle,
         })
@@ -189,23 +204,20 @@ impl RpcClient {
     // burst Drop can cancel synchronously, without a detached task or retry.
     fn register(
         &self,
+        writer: &mpsc::Sender<ClientFrame>,
         start: impl FnOnce(&mut Pending, u64) -> ClientFrame,
     ) -> Result<Registration, RpcError> {
         let busy = || {
-            if self.writer.is_closed() {
+            if writer.is_closed() {
                 disconnected()
             } else {
                 RpcError::Unavailable("RPC queue full".into())
             }
         };
-        let cancel = self
-            .writer
-            .clone()
-            .try_reserve_owned()
-            .map_err(|_| busy())?;
-        let slot = self.writer.try_reserve().map_err(|_| busy())?;
+        let cancel = writer.clone().try_reserve_owned().map_err(|_| busy())?;
+        let slot = writer.try_reserve().map_err(|_| busy())?;
         let mut pending = self.pending.lock().unwrap();
-        if self.writer.is_closed() {
+        if writer.is_closed() {
             return Err(disconnected());
         }
         pending.next += 1;

@@ -741,3 +741,39 @@ async fn disconnect_fails_ambiguous_and_pending_writes_without_retry() {
         assert!(matches!(reply, Err(RpcError::Unavailable(_))));
     }
 }
+
+#[tokio::test]
+async fn subscriptions_cannot_reserve_the_last_control_slot() {
+    let (client, mut server) = pair().await;
+    let mut subscriptions = Vec::new();
+    // Do not read the socket while filling the subscription queue.
+    while let Ok(stream) = client.subscribe(StreamTopic::InboxWatch { from: None }) {
+        subscriptions.push(stream);
+        assert!(subscriptions.len() <= 128);
+    }
+    assert!(!subscriptions.is_empty());
+    let mut stop = Box::pin(client.request(Request::Shutdown));
+    assert!(futures::poll!(&mut stop).is_pending());
+    // At most a frame already in flight can precede the shutdown.
+    let mut frame = next(&mut server).await;
+    if matches!(frame, ClientFrame::Subscribe { .. }) {
+        frame = next(&mut server).await;
+    }
+    let ClientFrame::Request {
+        id,
+        body: Request::Shutdown,
+    } = frame
+    else {
+        panic!("stream queue starved shutdown")
+    };
+    write_frame(
+        &mut server,
+        &ServerFrame::Response {
+            id,
+            result: Ok(Response::Unit),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(stop.await, Ok(Response::Unit)));
+}
