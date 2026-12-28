@@ -14,6 +14,9 @@ pub struct SessionSummary {
     pub mode: miumiu_core::permission::EffectiveMode,
     pub root: SessionId,
     pub title: Option<String>,
+    /// Compare this version when expiring a previously inspected tree.
+    pub version: u64,
+    pub expired_at_ms: Option<u64>,
     pub through: Seq,
     pub last_turn: Turn,
     pub state: Option<TurnState>,
@@ -49,7 +52,7 @@ impl Kernel {
         let fenced = self.writer.fenced.clone();
         self.reader
             .read(move |db| {
-                let (head, _) = db.session_tip(id)?.ok_or(Error::NotFound)?;
+                let head = db.head_record(id)?.ok_or(Error::NotFound)?;
                 summary(db, head, &fenced)
             })
             .await
@@ -133,6 +136,8 @@ fn summary(
         head,
         root,
         title: db.title(id)?,
+        version: state.version,
+        expired_at_ms: db.expired_at(id)?,
         through: state.seq,
         last_turn: state.last_turn,
         state: turn,

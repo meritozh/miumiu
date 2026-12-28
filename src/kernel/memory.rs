@@ -10,7 +10,42 @@ pub use mmdb::store::memory::{
     MAX_MEMORY_SOURCES, MAX_MEMORY_TEXT_BYTES,
 };
 
+#[derive(Debug)]
+pub enum SourceContent {
+    Available(miumiu_core::entry::Record),
+    Expired { at_ms: u64 },
+}
+
 impl Kernel {
+    /// Fetch only the cited entries in this revision and one snapshot.
+    /// Expiry strips originals. A purge removes the whole fact.
+    pub async fn memory_detail(&self, id: Uuid) -> Result<(Memory, Vec<SourceContent>)> {
+        self.reader
+            .read(move |db| {
+                let memory = db.memory(id)?.ok_or(Error::NotFound)?;
+                let mut sources = Vec::with_capacity(memory.sources.len());
+                for source in &memory.sources {
+                    if let Some(at_ms) = db.expired_at(source.session)? {
+                        sources.push(SourceContent::Expired { at_ms });
+                        continue;
+                    }
+                    let (head, _) = db.session_tip(source.session)?.ok_or(Error::NotFound)?;
+                    if source.seq < head.spec.visible_from {
+                        return Err(Error::NotFound);
+                    }
+                    let record = db
+                        .records(source.session, source.seq.saturating_sub(1))
+                        .next()
+                        .transpose()?
+                        .filter(|r| r.seq == source.seq)
+                        .ok_or(mmdb::StoreError::Corrupt("missing cited memory source"))?;
+                    sources.push(SourceContent::Available(record));
+                }
+                Ok((memory, sources))
+            })
+            .await
+    }
+
     pub async fn memories(
         &self,
         class: Option<MemoryClass>,
@@ -89,7 +124,7 @@ impl Kernel {
     pub async fn distilled_through(&self, id: SessionId) -> Result<u64> {
         self.reader
             .read(move |db| {
-                db.session_tip(id)?.ok_or(Error::NotFound)?;
+                db.head_record(id)?.ok_or(Error::NotFound)?;
                 Ok(db.distilled_through(id)?)
             })
             .await

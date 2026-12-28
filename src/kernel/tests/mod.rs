@@ -6,6 +6,13 @@ use std::path::Path;
 // Fault injectors intercept session batches only.
 macro_rules! auxiliary_writes {
     ($store:ident) => {
+        fn expire(
+            &self,
+            sessions: &[(miumiu_core::session::SessionId, u64)],
+            at_ms: u64,
+        ) -> Result<CommitCursor, StoreError> {
+            self.$store.expire(sessions, at_ms)
+        }
         fn commit_memory(
             &self,
             mutation: &mmdb::store::memory::Mutation,

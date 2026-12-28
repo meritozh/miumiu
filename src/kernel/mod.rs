@@ -242,6 +242,12 @@ impl Kernel {
         self.mailbox(session).await?.fork(at, Some(open)).await
     }
 
+    /// Expire the idle tree only if no session activity raced the upkeep
+    /// decision. Source references and derived memories remain purgeable.
+    pub async fn expire_session(&self, id: SessionId, version: u64) -> Result<()> {
+        self.mailbox(id).await?.expire_session(version).await
+    }
+
     pub async fn purge(
         &self,
         session: SessionId,

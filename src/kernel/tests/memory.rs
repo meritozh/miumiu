@@ -163,3 +163,84 @@ async fn a_purge_confirms_the_current_facts_and_stale_distillation_cannot_revive
         .is_empty());
     kernel.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn expiry_checks_activity_and_leaves_sources_marked_until_owner_purge() {
+    use crate::kernel::memory::SourceContent;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    let model = MockModel::from_stream_turns([vec![Mock::text("answer")]]);
+    let kernel = Kernel::start(
+        mmdb::Store::create(&path).unwrap(),
+        drivers(dir.path(), model),
+    )
+    .unwrap();
+    let id = kernel.open(chat(dir.path())).await.unwrap();
+    kernel.set_title(id, Some("past".into())).await.unwrap();
+    let stale = kernel.head(id).await.unwrap().version;
+    kernel
+        .submit(id, input("tea", WhenBusy::Reject))
+        .await
+        .unwrap();
+    through_turn(&mut kernel.watch(id, None), 1).await;
+    let session = kernel.head(id).await.unwrap();
+    assert!(matches!(
+        kernel.expire_session(id, stale).await,
+        Err(Error::Rejected(Rejection::Stale))
+    ));
+    kernel
+        .distill(Distillation {
+            session: id,
+            from: 0,
+            through: session.through,
+            changes: vec![DistilledChange::Add {
+                class: Personal,
+                text: "tea".into(),
+                sources: vec![1],
+            }],
+        })
+        .await
+        .unwrap();
+    let item = kernel
+        .memories(None, None, 10)
+        .await
+        .unwrap()
+        .memories
+        .remove(0);
+    assert!(matches!(
+        kernel.memory_detail(item.id).await.unwrap().1.as_slice(),
+        [SourceContent::Available(Record {
+            entry: Entry::Input { .. },
+            ..
+        })]
+    ));
+    kernel.expire_session(id, session.version).await.unwrap();
+    assert!(matches!(
+        kernel.submit(id, input("another", WhenBusy::Reject)).await,
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        kernel.history(id, None, 1).await,
+        Err(Error::NotFound)
+    ));
+    let kernel = kernel.reopen(path).await.unwrap();
+    let summary = kernel.head(id).await.unwrap();
+    assert_eq!(summary.expired_at_ms, Some(500));
+    assert_eq!(summary.title.as_deref(), Some("past"));
+    assert_eq!(kernel.sessions().await.unwrap(), [summary]);
+    let (kept, sources) = kernel.memory_detail(item.id).await.unwrap();
+    assert_eq!(kept, item);
+    assert!(matches!(
+        sources.as_slice(),
+        [SourceContent::Expired { at_ms: 500 }]
+    ));
+    let preview = kernel.purge(id, None).await.unwrap();
+    assert_eq!(preview.memories.get(&item.id), Some(&1));
+    kernel.purge(id, Some(preview.digest)).await.unwrap();
+    assert!(matches!(
+        kernel.memory_detail(item.id).await,
+        Err(Error::NotFound)
+    ));
+    assert!(kernel.sessions().await.unwrap().is_empty());
+    kernel.shutdown().await.unwrap();
+}

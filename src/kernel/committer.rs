@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::{history, PreviewDigest, PurgeReport, SessionId};
 
 enum Write {
+    Expire(SessionId, u64, u64, oneshot::Sender<Result<()>>),
     Memory(Mutation, u64, oneshot::Sender<Result<Applied>>),
     Title(SessionId, Option<String>, oneshot::Sender<Result<()>>),
     Setting(
@@ -126,6 +127,11 @@ impl Committer {
             .await
     }
 
+    pub async fn expire_session(&self, id: SessionId, version: u64, at_ms: u64) -> Result<()> {
+        self.request(|reply| Write::Expire(id, version, at_ms, reply))
+            .await
+    }
+
     pub async fn purge(
         &self,
         id: SessionId,
@@ -194,6 +200,13 @@ fn write_loop(
                     .commit_setting(key, expected, value.as_ref())
                     .map(|(cursor, revision)| (Some(cursor), revision))
                     .map_err(Error::request);
+                publish(result, reply, &notify, &stop);
+            }
+            Write::Expire(id, version, at_ms, reply) => {
+                let result = history::expire(&*store, id, version, at_ms).map(|cursor| {
+                    visibility.send_replace(cursor);
+                    (Some(cursor), ())
+                });
                 publish(result, reply, &notify, &stop);
             }
             Write::Purge(id, confirm, reply) => {

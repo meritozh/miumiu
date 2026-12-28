@@ -43,6 +43,7 @@ pub(super) enum Next {
 enum Action {
     Fork(Seq, Option<Box<super::OpenSession>>, Reply<SessionId>),
     Purge(Option<PreviewDigest>, Reply<PurgeReport>),
+    ExpireSession(u64, Reply<()>),
     ChangeMode(EffectiveMode, Reply<()>),
     Stop(Reply<()>),
     Expire(Turn, Option<GateId>),
@@ -81,6 +82,11 @@ impl Mailbox {
 
     pub async fn fork(&self, at: Seq, open: Option<super::OpenSession>) -> Result<SessionId> {
         self.request(|reply| Action::Fork(at, open.map(Box::new), reply))
+            .await
+    }
+
+    pub async fn expire_session(&self, version: u64) -> Result<()> {
+        self.request(|reply| Action::ExpireSession(version, reply))
             .await
     }
 
@@ -236,9 +242,13 @@ impl Tree {
                 _ = stop.cancelled() => break,
                 msg = rx.recv() => match msg { Some(msg) => msg, None => break },
             };
-            if let Err(error) = self.session(id).await {
-                action.reject(error);
-                continue;
+            // A retired session has no live head to hydrate. Its metadata
+            // still identifies the actor that serializes a later purge.
+            if !matches!(action, Action::Purge(..) | Action::ExpireSession(..)) {
+                if let Err(error) = self.session(id).await {
+                    action.reject(error);
+                    continue;
+                }
             }
             match action {
                 Action::Answer(gate, revision, answer, reply) => {
@@ -254,6 +264,16 @@ impl Tree {
                         Ok((fork, batch)) => self.writer.commit(batch).await.map(|_| fork),
                         Err(error) => Err(error),
                     };
+                    let _ = reply.send(result);
+                }
+                Action::ExpireSession(version, reply) => {
+                    let result = self
+                        .writer
+                        .expire_session(id, version, self.drivers.clock.now_ms())
+                        .await;
+                    if result.is_ok() {
+                        self.sessions.clear();
+                    }
                     let _ = reply.send(result);
                 }
                 Action::Purge(confirm, reply) => {
@@ -356,6 +376,7 @@ impl Action {
             }
             Self::Expire(..) => {}
             Self::Stop(tx)
+            | Self::ExpireSession(_, tx)
             | Self::ChangeMode(_, tx)
             | Self::Answer(_, _, _, tx)
             | Self::Resolve(_, _, _, tx)

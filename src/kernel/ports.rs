@@ -20,6 +20,11 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 pub trait Store: Send + Sync {
+    fn expire(
+        &self,
+        sessions: &[(miumiu_core::session::SessionId, u64)],
+        at_ms: u64,
+    ) -> Result<CommitCursor, StoreError>;
     fn commit_memory(
         &self,
         mutation: &mmdb::store::memory::Mutation,
@@ -45,6 +50,14 @@ pub trait Store: Send + Sync {
 }
 
 impl Store for mmdb::Store {
+    fn expire(
+        &self,
+        sessions: &[(miumiu_core::session::SessionId, u64)],
+        at_ms: u64,
+    ) -> Result<CommitCursor, StoreError> {
+        self.expire(sessions, at_ms)
+    }
+
     fn commit_memory(
         &self,
         mutation: &mmdb::store::memory::Mutation,

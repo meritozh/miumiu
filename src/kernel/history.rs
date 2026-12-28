@@ -35,33 +35,11 @@ pub(super) fn purge(
     confirm: Option<PreviewDigest>,
 ) -> Result<PurgeReport> {
     let db = store.snapshot();
-    if db.actor_root(root)?.ok_or(Error::NotFound)? != root {
-        return Err(Rejection::Denied.into());
-    }
-    let mut versions = BTreeMap::new();
-    let mut blocked = BTreeSet::new();
-    let mut branches = Vec::new();
-    for row in db.sessions() {
-        let spec = row?.spec;
-        let id = spec.id;
-        if db.actor_root(id)? != Some(root) {
-            if let Some((source, _)) = spec.forked_from {
-                branches.push((source, id));
-            }
-            continue;
-        }
-        let state = db.state(id)?.ok_or(Error::NotFound)?;
-        versions.insert(id, state.version);
-        if !state.queue.is_empty() || active(&db, id, &state)? {
-            blocked.insert(id);
-        }
-    }
-    for row in db.gates() {
-        let (_, gate) = row?;
-        if gate.root == root && gate.gate.answer.is_none() {
-            blocked.insert(gate.session);
-        }
-    }
+    let Scope {
+        versions,
+        blocked,
+        branches,
+    } = scope(&db, root)?;
     let forks = branches
         .into_iter()
         .filter_map(|(source, id)| versions.contains_key(&source).then_some(id))
@@ -103,6 +81,65 @@ pub(super) fn purge(
     report.visibility_epoch = store.purge(&versions)?;
     report.purged = true;
     Ok(report)
+}
+
+struct Scope {
+    versions: BTreeMap<SessionId, u64>,
+    blocked: BTreeSet<SessionId>,
+    branches: Vec<(SessionId, SessionId)>,
+}
+
+fn scope(db: &ReadView, root: SessionId) -> Result<Scope> {
+    if db.actor_root(root)?.ok_or(Error::NotFound)? != root {
+        return Err(Rejection::Denied.into());
+    }
+    let mut versions = BTreeMap::new();
+    let mut blocked = BTreeSet::new();
+    let mut branches = Vec::new();
+    for row in db.sessions() {
+        let spec = row?.spec;
+        let id = spec.id;
+        if db.actor_root(id)? != Some(root) {
+            if let Some((source, _)) = spec.forked_from {
+                branches.push((source, id));
+            }
+            continue;
+        }
+        let state = db.state(id)?.ok_or(Error::NotFound)?;
+        versions.insert(id, state.version);
+        if !state.queue.is_empty() || active(db, id, &state)? {
+            blocked.insert(id);
+        }
+    }
+    for row in db.gates() {
+        let (_, gate) = row?;
+        if gate.root == root && gate.gate.answer.is_none() {
+            blocked.insert(gate.session);
+        }
+    }
+    Ok(Scope {
+        versions,
+        blocked,
+        branches,
+    })
+}
+
+pub(super) fn expire(
+    store: &dyn Store,
+    root: SessionId,
+    version: u64,
+    at_ms: u64,
+) -> Result<CommitCursor> {
+    let db = store.snapshot();
+    let scope = scope(&db, root)?;
+    if scope.versions.get(&root) != Some(&version) || db.expired_at(root)?.is_some() {
+        return Err(Rejection::Stale.into());
+    }
+    if !scope.blocked.is_empty() {
+        return Err(Rejection::Busy.into());
+    }
+    let versions = scope.versions.into_iter().collect::<Vec<_>>();
+    store.expire(&versions, at_ms).map_err(Error::request)
 }
 
 fn active(db: &ReadView, id: SessionId, state: &SessionState) -> Result<bool> {
