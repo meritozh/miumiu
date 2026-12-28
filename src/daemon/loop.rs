@@ -118,7 +118,6 @@ mod tests {
         assert!(error.to_string().contains("workspace/reed"), "{error}");
         assert!(!Path::new(&paths.pid_file).exists());
         assert!(!paths.memory_operator_capability().exists());
-        assert!(!Path::new(&paths.runtime_store_dir).exists());
-        assert!(!Path::new(&paths.memory_store_dir).exists());
+        assert_eq!(std::fs::read_dir(&paths.state_dir).unwrap().count(), 0);
     }
 }

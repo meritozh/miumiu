@@ -489,8 +489,7 @@ mod tests {
             assert!(std::path::Path::new(&paths.store_dir)
                 .join("version")
                 .exists());
-            assert!(!std::path::Path::new(&paths.memory_store_dir).exists());
-            assert!(!std::path::Path::new(&paths.runtime_store_dir).exists());
+            crate::composition::reset::check_store_formats(&paths).unwrap();
             use futures::StreamExt;
             let mut inbox = client.inbox(None);
             assert!(inbox.next().await.unwrap().unwrap().is_snapshot());

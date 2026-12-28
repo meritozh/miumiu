@@ -68,8 +68,12 @@ async fn tracked_writers_drain_before_the_kernel_and_mcp_disconnect() {
     let paths = fixture(&dir, cfg);
     let app = Composition::start(&paths).await.unwrap();
     assert!(Path::new(&paths.store_dir).join("version").exists());
-    assert!(!Path::new(&paths.runtime_store_dir).exists());
-    assert!(!Path::new(&paths.memory_store_dir).exists());
+    let stores: Vec<_> = fs::read_dir(&paths.state_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .collect();
+    assert_eq!(stores, [Path::new(&paths.store_dir)]);
     let era = app.kernel().era().clone();
     let manager = app.mcp.manager.clone();
     assert_eq!(manager.list_tools().await.len(), 1);
@@ -118,12 +122,12 @@ async fn startup_refuses_legacy_or_damaged_state_without_adopting_it() {
     for legacy in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let paths = fixture(&dir, json!({"llm":{"providers":{},"routing":{}}}));
-        let prior = Path::new(if legacy {
-            &paths.memory_store_dir
+        let prior = if legacy {
+            Path::new(&paths.state_dir).join("content-v2")
         } else {
-            &paths.store_dir
-        });
-        fs::create_dir(prior).unwrap();
+            Path::new(&paths.store_dir).to_owned()
+        };
+        fs::create_dir(&prior).unwrap();
         fs::write(prior.join("keep"), "untouched").unwrap();
         let error = Composition::start(&paths)
             .await
