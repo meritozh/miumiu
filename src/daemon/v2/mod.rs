@@ -9,9 +9,8 @@ mod streams;
 mod view;
 
 use super::{
-    auth::{auth_middleware, AuthState},
+    auth::{auth_middleware, load_or_create_capability, AuthState},
     error::{sanitize_error, ApiError},
-    protocol::load_or_create_capability,
     setup,
 };
 use axum::{
@@ -133,13 +132,6 @@ fn protect(paths: &RuntimePaths, routes: Router, status: &'static str) -> anyhow
         )))
 }
 
-fn control_status(paths: &RuntimePaths, needs_setup: bool) -> Json<wire::ControlStatus> {
-    Json(wire::ControlStatus {
-        api_version: wire::API_VERSION,
-        ..setup::build_control_status(paths, needs_setup)
-    })
-}
-
 /// The caller drains this listener on configured.cancelled() and retains
 /// the socket for the full router. Failed writes leave onboarding active.
 pub fn setup_router(paths: &RuntimePaths, configured: CancellationToken) -> anyhow::Result<Router> {
@@ -150,7 +142,7 @@ pub fn setup_router(paths: &RuntimePaths, configured: CancellationToken) -> anyh
     let routes = Router::new()
         .route(
             "/v2/setup/status",
-            get(move || async move { control_status(&status, true) }),
+            get(move || async move { Json(setup::build_control_status(&status, true)) }),
         )
         .route(
             "/v2/setup",

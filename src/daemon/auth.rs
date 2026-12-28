@@ -1,9 +1,16 @@
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+
+use anyhow::Context;
 use axum::{
     extract::{ConnectInfo, Request, State},
     http::{header, HeaderValue, StatusCode},
     middleware::Next,
     response::Response,
 };
+use miumiu_contracts::daemon::read_capability;
 use miumiu_contracts::daemon::{
     capability_matches, daemon_identity_proof, is_valid_health_nonce, DAEMON_API_VERSION_HEADER,
     DAEMON_HEALTH_NONCE_HEADER, DAEMON_IDENTITY_PROOF_HEADER, MEMORY_OPERATOR_CAPABILITY_HEADER,
@@ -95,4 +102,87 @@ pub(super) async fn auth_middleware(
         }
     }
     Ok(next.run(req).await)
+}
+
+pub(super) fn load_or_create_capability(path: &Path) -> anyhow::Result<String> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("memory operator capability path has no parent"))?;
+    std::fs::create_dir_all(parent).with_context(|| {
+        format!(
+            "cannot create memory operator capability directory `{}`",
+            parent.display()
+        )
+    })?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("memory operator capability path has no file name"))?
+        .to_string_lossy();
+    let staging = parent.join(format!(
+        ".{file_name}.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let capability = format!(
+        "{}.{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let mut staged = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&staging)
+        .with_context(|| format!("cannot stage capability beside `{}`", path.display()))?;
+    staged.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    staged.write_all(capability.as_bytes())?;
+    staged.write_all(b"\n")?;
+    staged.sync_all()?;
+    drop(staged);
+
+    match std::fs::hard_link(&staging, path) {
+        Ok(()) => {
+            std::fs::remove_file(&staging)?;
+            std::fs::File::open(parent)?.sync_all()?;
+            Ok(capability)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::remove_file(&staging)?;
+            read_capability(path)
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&staging);
+            Err(error).with_context(|| {
+                format!(
+                    "cannot install memory operator capability `{}`",
+                    path.display()
+                )
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capability_is_stable_private_and_rejects_symlinks() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("memory-operator.capability");
+        assert!(read_capability(&path).is_err());
+        assert!(!path.exists(), "a read-only client must not mint authority");
+        let first = load_or_create_capability(&path).unwrap();
+        let second = load_or_create_capability(&path).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let symlink = temp.path().join("symlink.capability");
+        std::os::unix::fs::symlink(&path, &symlink).unwrap();
+        assert!(read_capability(&symlink).is_err());
+    }
 }

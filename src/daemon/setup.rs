@@ -6,7 +6,8 @@ use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
-use crate::daemon::protocol::{ControlStatus, SetupProviderOption, SetupRequest, DAEMON_API_VERSION};
+use miumiu_client::{ControlStatus, SetupRequest, API_VERSION};
+use miumiu_contracts::daemon::SetupProviderOption;
 use crate::llm::types::ProviderId;
 use crate::memory::paths::RuntimePaths;
 
@@ -35,7 +36,7 @@ pub(crate) fn read_configured_appearance(paths: &RuntimePaths) -> String {
 
 pub(crate) fn build_control_status(paths: &RuntimePaths, needs_setup: bool) -> ControlStatus {
     ControlStatus {
-        api_version: DAEMON_API_VERSION,
+        api_version: API_VERSION,
         data_root: paths.root.clone(),
         needs_setup,
         appearance: read_configured_appearance(paths),

@@ -1,4 +1,4 @@
-use super::{control_status, invalid, projects, sessions, setup, wire, ApiError, App, Reply};
+use super::{invalid, projects, sessions, setup, wire, ApiError, App, Reply};
 use crate::{
     daemon::settings,
     llm::{
@@ -81,10 +81,10 @@ fn models(app: &App, provider: Option<ProviderId>) -> Vec<wire::ModelSummary> {
 }
 
 async fn status(State(app): State<App>) -> Json<wire::ControlStatus> {
-    control_status(
+    Json(setup::build_control_status(
         app.paths(),
         setup::validate_runtime_configuration(app.paths()).is_err(),
-    )
+    ))
 }
 
 fn reload_requires_restart(app: &App, preserve: bool) -> bool {

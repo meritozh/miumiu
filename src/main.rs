@@ -633,8 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn capability_is_private_and_daemon_config_is_read() {
-        use std::os::unix::fs::PermissionsExt;
+    fn daemon_config_is_read() {
         let dir = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(dir.path().to_string_lossy().as_ref());
         paths.bootstrap_directories().unwrap();
@@ -644,22 +643,6 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        let installed = miumiu::daemon::protocol::load_or_create_capability(
-            &paths.memory_operator_capability(),
-        )
-        .unwrap();
-        assert_eq!(
-            miumiu::daemon::protocol::read_capability(&paths.memory_operator_capability()).unwrap(),
-            installed
-        );
-        assert_eq!(
-            std::fs::metadata(paths.memory_operator_capability())
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
         let daemon = load_daemon_config(&paths).unwrap();
         assert_eq!(
             (daemon.port, daemon.effective_auth_token().as_deref()),
