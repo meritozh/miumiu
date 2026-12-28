@@ -293,3 +293,33 @@ async fn failed_call_withdraws_offers_until_fresh_discovery() {
     task.await.unwrap();
     assert!(offers().list_tools().is_empty());
 }
+
+#[tokio::test]
+async fn malformed_initialize_cannot_trace_reflected_authorization() {
+    let logs = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(logs.reopen().unwrap())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cfg = config(
+        dir.path(),
+        format!("http://{}/mcp", listener.local_addr().unwrap()),
+    );
+    let app = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(|headers: HeaderMap| async move {
+            let reflected = headers["authorization"].to_str().unwrap().to_owned();
+            assert_eq!(reflected, format!("Bearer {SECRET}"));
+            ([("content-type", "application/json")], reflected)
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    assert!(discover(&cfg).await.is_none());
+    server.abort();
+    let logs = fs::read_to_string(logs.path()).unwrap();
+    assert!(logs.contains("worker quit with fatal"));
+    assert!(!logs.contains(SECRET));
+}

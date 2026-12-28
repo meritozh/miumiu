@@ -18,7 +18,7 @@ use std::{
     path::Path,
 };
 
-type Http = StreamableHttpClientTransport<BoundedMcpHttpClient>;
+type Http = StreamableHttpClientTransport<super::http::PrivateHttp>;
 
 pub(super) struct Authenticated {
     http: Http,
@@ -66,7 +66,7 @@ impl Authenticated {
             .custom_headers([(AUTHORIZATION, authorization.clone())].into());
         // In particular, never send a loopback HTTP bearer via a proxy.
         let client = BoundedMcpHttpClient::new(|| reqwest::Client::builder().no_proxy()).ok()?;
-        let http = Http::with_client(client, options);
+        let http = Http::with_client(super::http::PrivateHttp(client), options);
         Some(Self {
             http,
             authorization,

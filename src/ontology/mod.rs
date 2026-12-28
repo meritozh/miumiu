@@ -1,5 +1,6 @@
 //! Optional curated knowledge. Only sessions opened after discovery freeze
 //! these definitions. The registry never holds the endpoint or its credential.
+mod http;
 mod tools;
 mod transport;
 
