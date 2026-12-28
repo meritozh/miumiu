@@ -11,6 +11,7 @@ mod purge;
 pub mod protocol;
 pub mod server;
 pub mod service;
+pub mod v2;
 pub(crate) mod setup;
 #[cfg(test)]
 pub(crate) mod testing;

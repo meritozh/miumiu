@@ -19,7 +19,8 @@ pub(super) struct AuthState {
 }
 
 fn requires_daemon_api_version(path: &str) -> bool {
-    path.starts_with("/v1/")
+    path.starts_with("/v2/")
+        || path.starts_with("/v1/")
         || path.starts_with("/context/")
         || path.starts_with("/memory/")
         || path.starts_with("/chat")
