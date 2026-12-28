@@ -1,8 +1,9 @@
 //! One tracked task per subscription. A stalled socket can hold one
 //! frame in the queue. The kernel coalesces previews and reads the next
 //! durable page after the last sequence, even if notifications collapsed.
-use super::{view, wire, ApiError, App};
+use super::{wire, ApiError, App};
 use crate::kernel;
+use crate::rpc::watch as frames;
 use axum::response::{IntoResponse, Response};
 use axum::{
     extract::{Path, Query, State},
@@ -10,7 +11,7 @@ use axum::{
     routing::get,
     Router,
 };
-use futures::{stream, Stream, StreamExt};
+use futures::{Stream, StreamExt};
 use miumiu_core::session::SessionId;
 use serde::Serialize;
 use std::convert::Infallible;
@@ -24,10 +25,11 @@ pub(super) fn routes() -> Router<App> {
         .route("/v2/inbox/watch", get(inbox))
 }
 
-fn from(app: &App, query: wire::WatchQuery) -> Option<u64> {
-    query
-        .from
-        .filter(|_| query.era.as_deref() == Some(app.kernel().era().as_str()))
+fn cursor(query: wire::WatchQuery) -> Option<wire::Cursor> {
+    Some(wire::Cursor {
+        era: query.era?,
+        cursor: query.from?,
+    })
 }
 
 async fn watch(
@@ -36,37 +38,15 @@ async fn watch(
     Query(q): Query<wire::WatchQuery>,
 ) -> Result<Response, ApiError> {
     let id = SessionId(id);
-    app.kernel().head(id).await?;
-    let watch = app.kernel().watch(id, from(&app, q));
-    let frames = stream::try_unfold(watch, |mut watch| async move {
-        let frame = view::watch(watch.next_with_drafts().await?);
-        Ok(Some((frame, watch)))
-    });
-    Ok(feed(&app, frames))
+    app.kernel()
+        .head(id)
+        .await
+        .map_err(wire::rpc::RpcError::from)?;
+    Ok(feed(&app, frames::session(&app, id, cursor(q))))
 }
 
 async fn inbox(State(app): State<App>, Query(q): Query<wire::WatchQuery>) -> Response {
-    let revisions = app.settings_revision();
-    let inbox = app.kernel().inbox(from(&app, q).map(mmdb::CommitCursor));
-    let frames = stream::try_unfold(
-        (inbox, revisions, true),
-        |(mut inbox, mut revisions, initial)| async move {
-            let page = if initial {
-                inbox.current().await?
-            } else {
-                tokio::select! {
-                    changed=revisions.changed()=>{
-                        changed.map_err(|_|kernel::Error::Stopped)?;
-                        inbox.current().await?
-                    }
-                    page=inbox.next()=>page?,
-                }
-            };
-            let frame = view::inbox(page, *revisions.borrow_and_update());
-            Ok(Some((frame, (inbox, revisions, false))))
-        },
-    );
-    feed(&app, frames)
+    feed(&app, frames::inbox(&app, cursor(q)))
 }
 
 fn feed<T: Serialize + Send + 'static>(

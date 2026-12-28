@@ -9,6 +9,7 @@ pub mod memory;
 mod ontology;
 pub mod prompt;
 mod rooted_file;
+pub mod rpc;
 pub mod skills;
 pub mod tools;
 pub mod transport;

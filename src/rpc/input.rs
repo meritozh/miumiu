@@ -1,7 +1,6 @@
 //! Session input is immutable. Never defer a file read to model dispatch
 //! and never accept a blob handle as authority to attach existing bytes.
-use super::{invalid, wire, ApiError};
-use base64::{engine::general_purpose::STANDARD, Engine};
+use super::{invalid, wire, RpcError};
 use miumiu_core::{
     decide::{Submission, WhenBusy},
     entry::{Author, Part},
@@ -9,30 +8,27 @@ use miumiu_core::{
 };
 use std::{collections::BTreeMap, path::Path};
 
-pub(super) const BODY_LIMIT: usize = wire::MAX_MEDIA_BYTES * 4 / 3 + 128 * 1024;
-
 pub(super) struct Upload {
     pub input: Submission,
     pub media: BTreeMap<BlobRef, Vec<u8>>,
 }
 
-pub(super) fn normalize(request: wire::Input) -> Result<Upload, ApiError> {
+pub(super) fn normalize(request: wire::rpc::Input) -> Result<Upload, RpcError> {
     let mut media = BTreeMap::new();
     let mut parts = Vec::new();
     let mut text_bytes = 0;
     let mut media_bytes = 0;
     if request.parts.len() > 64 {
-        return Err(ApiError::bad_request("too many input parts"));
+        return Err(RpcError::InvalidInput("too many input parts".into()));
     }
     for part in request.parts {
         let part = match part {
-            wire::InputPart::Text { text } => Part::Text(text),
-            wire::InputPart::File { name, path } => file_reference(&name, &path)?,
-            wire::InputPart::Image { base64 } => {
-                let bytes = STANDARD.decode(base64).map_err(invalid)?;
+            wire::rpc::InputPart::Text(text) => Part::Text(text),
+            wire::rpc::InputPart::File { name, path } => file_reference(&name, &path)?,
+            wire::rpc::InputPart::Image(bytes) => {
                 media_bytes += bytes.len();
                 if media_bytes > wire::MAX_MEDIA_BYTES {
-                    return Err(ApiError::bad_request("images exceed 32 MiB"));
+                    return Err(RpcError::InvalidInput("images exceed 32 MiB".into()));
                 }
                 let mime = infer::get(&bytes)
                     .map(|kind| kind.mime_type())
@@ -42,7 +38,7 @@ pub(super) fn normalize(request: wire::Input) -> Result<Upload, ApiError> {
                             "image/png" | "image/jpeg" | "image/gif" | "image/webp"
                         )
                     })
-                    .ok_or_else(|| ApiError::bad_request("unsupported image"))?;
+                    .ok_or_else(|| RpcError::InvalidInput("unsupported image".into()))?;
                 let blob = BlobRef::of(&bytes);
                 media.insert(blob, bytes);
                 Part::Media {
@@ -57,7 +53,7 @@ pub(super) fn normalize(request: wire::Input) -> Result<Upload, ApiError> {
         parts.push(part);
     }
     if text_bytes > 64 * 1024 {
-        return Err(ApiError::bad_request("input text exceeds 64 KiB"));
+        return Err(RpcError::InvalidInput("input text exceeds 64 KiB".into()));
     }
     let when_busy = match request.when_busy {
         wire::WhenBusy::Queue => WhenBusy::Queue,
@@ -80,10 +76,10 @@ pub(super) fn normalize(request: wire::Input) -> Result<Upload, ApiError> {
 
 /// Non-image attachments retain the existing textual reference semantics.
 /// This names a path, never grants read access to it.
-fn file_reference(name: &str, path: &str) -> Result<Part, ApiError> {
+fn file_reference(name: &str, path: &str) -> Result<Part, RpcError> {
     let target = Path::new(path).canonicalize().map_err(invalid)?;
     if !target.is_file() || name.contains(['/', '\n', '\r']) {
-        return Err(ApiError::bad_request("invalid file attachment"));
+        return Err(RpcError::InvalidInput("invalid file attachment".into()));
     }
     Ok(Part::Text(format!(
         "[Attached file: {name} ({})]",

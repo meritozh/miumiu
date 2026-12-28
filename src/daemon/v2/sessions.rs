@@ -1,20 +1,12 @@
-use super::{input, invalid, view, wire, ApiError, App, Reply};
-use crate::{
-    composition::{SessionAgent, SessionOptions},
-    kernel::PreviewDigest,
-};
+use super::ApiError;
+use super::{wire, App, Reply};
+use crate::rpc::sessions;
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     routing::{get, post},
     Json, Router,
 };
-use miumiu_core::{
-    entry::{Answer, Resolution},
-    permission::Asked,
-    session::{BlobRef, GateId, ReceiptId, SessionId},
-};
 use uuid::Uuid;
-
 pub(super) fn routes() -> Router<App> {
     Router::new()
         .route("/v2/sessions", get(list).post(open))
@@ -29,72 +21,46 @@ pub(super) fn routes() -> Router<App> {
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .route(
             "/v2/sessions/{id}/input",
-            post(submit).layer(DefaultBodyLimit::max(input::BODY_LIMIT)),
+            post(submit).layer(DefaultBodyLimit::max(
+                wire::MAX_MEDIA_BYTES * 4 / 3 + 128 * 1024,
+            )),
         )
+}
+fn decode(input: wire::Input) -> Result<wire::rpc::Input, ApiError> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use wire::rpc::InputPart;
+    let parts = input
+        .parts
+        .into_iter()
+        .map(|part| {
+            Ok(match part {
+                wire::InputPart::Text { text } => InputPart::Text(text),
+                wire::InputPart::File { name, path } => InputPart::File { name, path },
+                wire::InputPart::Image { base64 } => {
+                    InputPart::Image(STANDARD.decode(base64).map_err(super::invalid)?)
+                }
+            })
+        })
+        .collect::<Result<_, ApiError>>()?;
+    Ok(wire::rpc::Input {
+        receipt_id: input.receipt_id,
+        parts,
+        reply_to: input.reply_to,
+        when_busy: input.when_busy,
+        self_contained: input.self_contained,
+    })
 }
 
 async fn list(State(app): State<App>) -> Reply<Vec<wire::Session>> {
-    all(&app).await.map(Json)
-}
-
-pub(super) async fn all(app: &App) -> Result<Vec<wire::Session>, ApiError> {
-    Ok(app
-        .kernel()
-        .sessions()
-        .await?
-        .into_iter()
-        .map(view::session)
-        .collect())
+    Ok(Json(sessions::all(&app).await?))
 }
 
 async fn read(State(app): State<App>, Path(id): Path<Uuid>) -> Reply<wire::Session> {
-    Ok(Json(view::session(app.kernel().head(SessionId(id)).await?)))
-}
-
-fn asked(mode: wire::Mode) -> Asked {
-    Asked {
-        runtime: mode.runtime,
-        interaction: mode.interaction,
-    }
+    Ok(Json(sessions::read(&app, id).await?))
 }
 
 async fn open(State(app): State<App>, Json(request): Json<wire::Open>) -> Reply<Uuid> {
-    if let (Some(fork), None) = (&request.fork, &request.options) {
-        return Ok(Json(
-            app.kernel().fork(SessionId(fork.session), fork.at).await?.0,
-        ));
-    }
-    let options = request.options.unwrap_or_default();
-    let project = match options.project_id {
-        Some(id) => Some(app.project(id).await?.record),
-        None => None,
-    };
-    let agent = match &options.agent {
-        wire::Agent::Builtin => SessionAgent::Builtin,
-        wire::Agent::Pinned { provider, model } => SessionAgent::Pinned {
-            provider: *provider,
-            model,
-        },
-        wire::Agent::External { profile } => SessionAgent::External(profile),
-    };
-    let open = app
-        .prepare_session(SessionOptions {
-            agent,
-            mode: asked(options.mode),
-            project: project.as_ref(),
-            workspace: None,
-        })
-        .await
-        .map_err(invalid)?;
-    let id = match request.fork {
-        Some(fork) => {
-            app.kernel()
-                .fork_with(SessionId(fork.session), fork.at, open)
-                .await?
-        }
-        None => app.kernel().open(open).await?,
-    };
-    Ok(Json(id.0))
+    Ok(Json(sessions::open(&app, request).await?))
 }
 
 async fn title(
@@ -102,9 +68,7 @@ async fn title(
     Path(id): Path<Uuid>,
     Json(body): Json<wire::Title>,
 ) -> Reply<()> {
-    Ok(Json(
-        app.kernel().set_title(SessionId(id), body.title).await?,
-    ))
+    Ok(Json(sessions::title(&app, id, body).await?))
 }
 
 async fn history(
@@ -112,27 +76,14 @@ async fn history(
     Path(id): Path<Uuid>,
     Query(q): Query<wire::HistoryQuery>,
 ) -> Reply<wire::History> {
-    let page = app
-        .kernel()
-        .history(SessionId(id), q.before, q.limit.unwrap_or(64))
-        .await?;
-    Ok(Json(view::history(page)))
-}
-
-fn digest(value: &str) -> Result<[u8; 32], ApiError> {
-    let mut raw = [0; 32];
-    hex::decode_to_slice(value, &mut raw).map_err(invalid)?;
-    Ok(raw)
+    Ok(Json(sessions::history(&app, id, q).await?))
 }
 
 async fn blob(
     State(app): State<App>,
     Path((id, key)): Path<(Uuid, String)>,
 ) -> Result<Vec<u8>, ApiError> {
-    Ok(app
-        .kernel()
-        .blob(SessionId(id), BlobRef(digest(&key)?))
-        .await?)
+    Ok(sessions::blob(&app, id, key).await?)
 }
 
 async fn submit(
@@ -140,14 +91,10 @@ async fn submit(
     Path(id): Path<Uuid>,
     Json(body): Json<wire::Input>,
 ) -> Reply<wire::Receipt> {
-    let upload = tokio::task::spawn_blocking(move || input::normalize(body))
+    let input = tokio::task::spawn_blocking(move || decode(body))
         .await
-        .map_err(|e| ApiError::internal("normalize", &e.into()))??;
-    let receipt = app
-        .kernel()
-        .submit_with_media(SessionId(id), upload.input, upload.media)
-        .await?;
-    Ok(Json(view::receipt(receipt.status)))
+        .map_err(super::invalid)??;
+    Ok(Json(sessions::submit(&app, id, input).await?))
 }
 
 async fn withdraw(
@@ -155,15 +102,11 @@ async fn withdraw(
     Path(id): Path<Uuid>,
     Json(body): Json<wire::Withdraw>,
 ) -> Reply<()> {
-    Ok(Json(
-        app.kernel()
-            .withdraw(SessionId(id), ReceiptId(body.receipt_id))
-            .await?,
-    ))
+    Ok(Json(sessions::withdraw(&app, id, body).await?))
 }
 
 async fn stop(State(app): State<App>, Path(id): Path<Uuid>) -> Reply<()> {
-    Ok(Json(app.kernel().stop(SessionId(id)).await?))
+    Ok(Json(sessions::stop(&app, id).await?))
 }
 
 async fn change_mode(
@@ -171,20 +114,11 @@ async fn change_mode(
     Path(id): Path<Uuid>,
     Json(mode): Json<wire::Mode>,
 ) -> Reply<wire::ModeChange> {
-    use miumiu_core::decide::Rejection;
-    match app.kernel().change_mode(SessionId(id), asked(mode)).await {
-        Ok(()) => Ok(Json(wire::ModeChange::Applied)),
-        Err(crate::kernel::Error::Rejected(Rejection::NeedsBranch(mode))) => {
-            Ok(Json(wire::ModeChange::NeedsBranch { mode }))
-        }
-        Err(error) => Err(error.into()),
-    }
+    Ok(Json(sessions::change_mode(&app, id, mode).await?))
 }
 
 async fn preview(State(app): State<App>, Path(id): Path<Uuid>) -> Reply<wire::Purge> {
-    Ok(Json(view::purge(
-        app.kernel().purge(SessionId(id), None).await?,
-    )))
+    Ok(Json(sessions::preview(&app, id).await?))
 }
 
 async fn purge(
@@ -192,10 +126,7 @@ async fn purge(
     Path(id): Path<Uuid>,
     Json(body): Json<wire::Confirm>,
 ) -> Reply<wire::Purge> {
-    let confirm = PreviewDigest(digest(&body.digest)?);
-    Ok(Json(view::purge(
-        app.kernel().purge(SessionId(id), Some(confirm)).await?,
-    )))
+    Ok(Json(sessions::purge(&app, id, body).await?))
 }
 
 async fn gate(
@@ -203,28 +134,5 @@ async fn gate(
     Path(id): Path<Uuid>,
     Json(action): Json<wire::GateCommand>,
 ) -> Reply<()> {
-    match action {
-        wire::GateCommand::Answer { revision, answer } => {
-            let choice = match answer {
-                wire::Answer::Accept => Answer::Accept,
-                wire::Answer::AcceptForSession => Answer::AcceptForSession,
-                wire::Answer::Decline => Answer::Decline,
-                wire::Answer::Cancel => Answer::Cancel,
-                wire::Answer::Text(text) => Answer::Text(text),
-            };
-            app.kernel().answer(GateId(id), revision, choice).await?;
-        }
-        wire::GateCommand::Resolve {
-            evidence,
-            resolution,
-        } => {
-            let result = match resolution {
-                wire::Resolution::Applied => Resolution::Applied,
-                wire::Resolution::Absent => Resolution::Absent,
-                wire::Resolution::AbandonedWithRisk => Resolution::AbandonedWithRisk,
-            };
-            app.kernel().resolve(GateId(id), evidence, result).await?;
-        }
-    }
-    Ok(Json(()))
+    Ok(Json(sessions::gate(&app, id, action).await?))
 }

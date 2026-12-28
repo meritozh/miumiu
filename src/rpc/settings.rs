@@ -1,5 +1,5 @@
-use super::error::{sanitize_error, ApiError};
 use super::setup::ensure_obj;
+use super::{error::sanitize_error, RpcError};
 use crate::llm::{
     registry::Registry,
     types::{ProviderId, TaskType},
@@ -182,19 +182,19 @@ pub(super) fn apply_chat_route_update(
     Ok(())
 }
 
-pub(super) fn resolve_provider(raw_id: &str) -> Result<ProviderId, ApiError> {
+pub(super) fn resolve_provider(raw_id: &str) -> Result<ProviderId, RpcError> {
     ProviderId::from_route_name(raw_id)
-        .ok_or_else(|| ApiError::bad_request(format!("unknown provider `{raw_id}`")))
+        .ok_or_else(|| RpcError::InvalidInput(format!("unknown provider `{raw_id}`")))
 }
 
 pub(super) fn persist_settings(
     paths: &RuntimePaths,
     workspace: &Path,
     request: &UpdateSettingsRequest,
-) -> Result<bool, ApiError> {
+) -> Result<bool, RpcError> {
     if let Some(ref appearance) = request.appearance {
         if !matches!(appearance.as_str(), "system" | "light" | "dark") {
-            return Err(ApiError::bad_request(format!(
+            return Err(RpcError::InvalidInput(format!(
                 "appearance must be 'system', 'light', or 'dark', got '{appearance}'"
             )));
         }
@@ -202,7 +202,7 @@ pub(super) fn persist_settings(
     let validated_workspace = match &request.workspace_root {
         Some(Some(root)) => Some(Some(
             plugin_config::validate_workspace_root(root)
-                .map_err(|e| ApiError::bad_request(e.to_string()))?,
+                .map_err(|e| RpcError::InvalidInput(e.to_string()))?,
         )),
         Some(None) => Some(None),
         None => None,
@@ -221,7 +221,9 @@ pub(super) fn persist_settings(
     if let Some(ref route) = request.chat_route {
         resolve_provider(&route.provider)?;
         if route.model.trim().is_empty() {
-            return Err(ApiError::bad_request("chatRoute.model must not be empty"));
+            return Err(RpcError::InvalidInput(
+                "chatRoute.model must not be empty".into(),
+            ));
         }
     }
 
@@ -241,7 +243,7 @@ pub(super) fn persist_settings(
         }
         Ok(())
     })
-    .map_err(|error| ApiError::bad_request(sanitize_error(&error)))?;
+    .map_err(|error| RpcError::InvalidInput(sanitize_error(&error)))?;
     Ok(workspace_changed)
 }
 

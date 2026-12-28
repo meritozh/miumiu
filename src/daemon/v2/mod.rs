@@ -1,16 +1,14 @@
 //! API 4. Router construction is separate from the listener and lifecycle.
 //! Only the setup router is valid before acquiring the kernel lease.
 mod control;
-mod input;
 mod memory;
 mod projects;
 mod sessions;
 mod streams;
-mod view;
 
 use super::{
     auth::{auth_middleware, load_or_create_capability, AuthState},
-    error::{sanitize_error, ApiError},
+    error::ApiError,
     setup,
 };
 use axum::{
@@ -23,9 +21,8 @@ use miumiu_client as wire;
 use plugin_config::RuntimePaths;
 use tokio_util::sync::CancellationToken;
 
-use crate::{composition::Composition, kernel};
+use crate::composition::Composition;
 use axum::http::StatusCode;
-use miumiu_core::decide::Rejection;
 use std::sync::Arc;
 
 // Axum can signal graceful completion just before dropping the connection's
@@ -46,41 +43,6 @@ impl std::ops::Deref for App {
 
 type Reply<T> = Result<Json<T>, ApiError>;
 
-impl From<kernel::Error> for ApiError {
-    fn from(error: kernel::Error) -> Self {
-        use kernel::Error as K;
-        let status = match &error {
-            K::NotFound => StatusCode::NOT_FOUND,
-            K::Rejected(Rejection::Denied) => StatusCode::FORBIDDEN,
-            K::Rejected(Rejection::Gone) => StatusCode::GONE,
-            K::Rejected(
-                Rejection::Stale
-                | Rejection::StaleGate
-                | Rejection::Conflict
-                | Rejection::Busy
-                | Rejection::NotPending
-                | Rejection::NotRunning,
-            ) => StatusCode::CONFLICT,
-            K::Rejected(_) | K::Head(_) | K::Mode(_) => StatusCode::BAD_REQUEST,
-            K::MemoryConflict { current } | K::SettingConflict { current } => {
-                return ApiError(
-                    StatusCode::CONFLICT,
-                    serde_json::json!({"error":error.to_string(),"revision":current}),
-                )
-            }
-            K::Stopped | K::RecoveryBlocked(_) => StatusCode::SERVICE_UNAVAILABLE,
-            K::Host(_) | K::Store(_) | K::Worker(_) => {
-                return ApiError::internal("kernel", &error.into())
-            }
-        };
-        ApiError::status(status, sanitize_error(&error))
-    }
-}
-
-fn encoding(error: serde_json::Error) -> ApiError {
-    ApiError::internal("setting", &error.into())
-}
-
 /// The authenticated router for a running kernel.
 pub fn router(app: Arc<Composition>) -> anyhow::Result<Router> {
     let app = App {
@@ -99,7 +61,7 @@ pub fn router(app: Arc<Composition>) -> anyhow::Result<Router> {
 }
 
 fn invalid(error: impl std::fmt::Display) -> ApiError {
-    ApiError::bad_request(sanitize_error(&error))
+    crate::rpc::invalid(error).into()
 }
 
 fn protect(
@@ -123,12 +85,15 @@ fn protect(
                     (StatusCode::OK, status)
                 };
                 async move {
-                    (code, Json(wire::Health {
-                        status: status.into(),
-                        version: env!("CARGO_PKG_VERSION").into(),
-                        api_version: wire::API_VERSION,
-                        pid: std::process::id(),
-                    }))
+                    (
+                        code,
+                        Json(wire::Health {
+                            status: status.into(),
+                            version: env!("CARGO_PKG_VERSION").into(),
+                            api_version: wire::API_VERSION,
+                            pid: std::process::id(),
+                        }),
+                    )
                 }
             }),
         )

@@ -1,17 +1,11 @@
-//! Only the composition's granted memory feature may expose owner controls.
-//! Operations, expected revisions and citations are interpreted by Kernel.
-use super::{invalid, view, wire, ApiError, App, Reply};
-use crate::kernel::Kernel;
+use super::{wire, App, Reply};
+use crate::rpc::memory;
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
     routing::{get, post},
     Json, Router,
 };
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use miumiu_core::profiles::KNOWLEDGE_MEMORY;
 use uuid::Uuid;
-
 pub(super) fn routes() -> Router<App> {
     Router::new()
         .route("/v2/memory", get(list).post(remember))
@@ -20,53 +14,19 @@ pub(super) fn routes() -> Router<App> {
         .route("/v2/memory/{id}", get(detail).patch(revise).delete(forget))
 }
 
-fn granted(app: &App) -> Result<&Kernel, ApiError> {
-    if !app.features().contains_feature_id(KNOWLEDGE_MEMORY) {
-        return Err(ApiError::status(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "knowledge/memory is not enabled",
-        ));
-    }
-    Ok(app.kernel())
-}
-
 async fn list(
     State(app): State<App>,
     Query(query): Query<wire::MemoryQuery>,
 ) -> Reply<wire::MemoryPage> {
-    let kernel = granted(&app)?;
-    let after = query
-        .after
-        .map(|token| {
-            let raw = URL_SAFE_NO_PAD.decode(token).map_err(invalid)?;
-            serde_json::from_slice(&raw).map_err(invalid)
-        })
-        .transpose()?;
-    let page = kernel
-        .memory_page(query.class, query.review, after, query.limit.unwrap_or(50))
-        .await?;
-    let next = page
-        .next
-        .map(|cursor| serde_json::to_vec(&cursor).map(|v| URL_SAFE_NO_PAD.encode(v)))
-        .transpose()
-        .map_err(super::encoding)?;
-    Ok(Json(wire::MemoryPage {
-        distillation: app.distillation_state(),
-        memories: page.memories.into_iter().map(view::memory).collect(),
-        next,
-    }))
+    Ok(Json(memory::list(&app, query).await?))
 }
 
 async fn detail(State(app): State<App>, Path(id): Path<Uuid>) -> Reply<wire::MemoryDetail> {
-    let (memory, sources) = granted(&app)?.memory_detail(id).await?;
-    Ok(Json(view::memory_detail(memory, sources)))
+    Ok(Json(memory::detail(&app, id).await?))
 }
 
 async fn remember(State(app): State<App>, Json(body): Json<wire::Remember>) -> Reply<wire::Memory> {
-    let memory = granted(&app)?
-        .remember(body.operation, body.class, body.scope, body.text)
-        .await?;
-    Ok(Json(view::memory(memory)))
+    Ok(Json(memory::remember(&app, body).await?))
 }
 
 async fn confirm(
@@ -74,10 +34,7 @@ async fn confirm(
     Path(id): Path<Uuid>,
     Json(body): Json<wire::ConfirmMemory>,
 ) -> Reply<wire::Memory> {
-    let memory = granted(&app)?
-        .confirm(body.operation, id, body.expected_revision, body.text)
-        .await?;
-    Ok(Json(view::memory(memory)))
+    Ok(Json(memory::confirm(&app, id, body).await?))
 }
 
 async fn revise(
@@ -85,10 +42,7 @@ async fn revise(
     Path(id): Path<Uuid>,
     Json(body): Json<wire::Revise>,
 ) -> Reply<wire::Memory> {
-    let memory = granted(&app)?
-        .revise(body.operation, id, Some(body.expected_revision), body.text)
-        .await?;
-    Ok(Json(view::memory(memory)))
+    Ok(Json(memory::revise(&app, id, body).await?))
 }
 
 async fn forget(
@@ -96,12 +50,9 @@ async fn forget(
     Path(id): Path<Uuid>,
     Query(body): Query<wire::Forget>,
 ) -> Reply<wire::Memory> {
-    let memory = granted(&app)?
-        .forget(body.operation, id, Some(body.expected_revision))
-        .await?;
-    Ok(Json(view::memory(memory)))
+    Ok(Json(memory::forget(&app, id, body).await?))
 }
 
 async fn clear(State(app): State<App>) -> Reply<usize> {
-    Ok(Json(granted(&app)?.clear_memory().await?))
+    Ok(Json(memory::clear(&app).await?))
 }

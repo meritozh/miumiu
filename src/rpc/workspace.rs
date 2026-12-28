@@ -1,10 +1,10 @@
-use super::error::ApiError;
+use super::{internal, RpcError};
 use miumiu_client::{WorkspaceFiles, WorkspaceFilesQuery};
 
 pub(super) async fn files(
     root: std::path::PathBuf,
     query: WorkspaceFilesQuery,
-) -> Result<WorkspaceFiles, ApiError> {
+) -> Result<WorkspaceFiles, RpcError> {
     // Matching happens during the walk, so the result cap applies to matches, not to
     // the first files walked (a large repository would otherwise hide later matches).
     fn collect(
@@ -65,7 +65,7 @@ pub(super) async fn files(
         files
     })
     .await
-    .map_err(|e| ApiError::internal("walkWorkspace", &anyhow::anyhow!(e)))?;
+    .map_err(|e| internal("walkWorkspace", &anyhow::anyhow!(e)))?;
     files.sort();
     files.dedup();
     if let Some(limit) = query.limit {
