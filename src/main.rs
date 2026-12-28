@@ -216,13 +216,32 @@ fn run_config() -> Result<()> {
 async fn run_memory(client: &Client, subcommand: MemoryCommands) -> Result<()> {
     match subcommand {
         MemoryCommands::List { class, json } => {
-            list_memories(client, class.map(Into::into), json).await?
+            list_memories(client, class.map(Into::into), false, json).await?
+        }
+        MemoryCommands::Review { class, json } => {
+            list_memories(client, class.map(Into::into), true, json).await?
+        }
+        MemoryCommands::Confirm {
+            id,
+            expected_revision,
+            text,
+        } => {
+            let request = miumiu_client::ConfirmMemory {
+                operation: Uuid::new_v4(),
+                expected_revision,
+                text,
+            };
+            print_memory(&client.confirm_memory(id, &request).await?);
         }
         MemoryCommands::Show { id, json } => show_memory(client, id, json).await?,
-        MemoryCommands::Add { class, text } => {
+        MemoryCommands::Add {
+            class,
+            project,
+            text,
+        } => {
             let request = Remember {
                 class: class.into(),
-                scope: Scope::Global,
+                scope: project.map_or(Scope::Global, Scope::Project),
                 text,
                 operation: Uuid::new_v4(),
             };
@@ -253,14 +272,14 @@ async fn run_memory(client: &Client, subcommand: MemoryCommands) -> Result<()> {
         }
         MemoryCommands::Clear { yes } => {
             if !yes {
-                print!("This forgets every distilled memory; the ones you wrote or rewrote stay.\nType `clear` to continue: ");
+                print!("This clears unconfirmed suggestions. They may be proposed again.\nType `clear` to continue: ");
                 io::stdout().flush()?;
                 let mut confirmation = String::new();
                 io::stdin().read_line(&mut confirmation)?;
                 anyhow::ensure!(confirmation.trim() == "clear", "nothing was forgotten");
             }
             let cleared = client.clear_memory().await?;
-            println!("{} distilled memories forgotten", cleared);
+            println!("{} suggestions cleared", cleared);
         }
     }
     Ok(())
@@ -273,11 +292,16 @@ async fn revision(client: &Client, id: Uuid, expected: Option<u64>) -> Result<u6
     }
 }
 
-async fn list_memories(client: &Client, class: Option<MemoryClass>, json: bool) -> Result<()> {
+async fn list_memories(
+    client: &Client,
+    class: Option<MemoryClass>,
+    review: bool,
+    json: bool,
+) -> Result<()> {
     use miumiu_client::DistillationState;
     use serde::ser::{SerializeSeq, Serializer};
     let mut query = MemoryQuery {
-        review: false,
+        review,
         class,
         after: None,
         limit: Some(100),

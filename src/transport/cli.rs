@@ -196,6 +196,21 @@ pub enum MemoryCommands {
         #[arg(long)]
         json: bool,
     },
+    /// List pending observed and inferred memories, newest first.
+    Review {
+        #[arg(long, value_enum)]
+        class: Option<MemoryClassArg>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Confirm the proposal you reviewed, optionally editing its text.
+    Confirm {
+        id: Uuid,
+        #[arg(long)]
+        expected_revision: u64,
+        #[arg(long)]
+        text: Option<String>,
+    },
     /// Show one memory and what became of the conversations it came from.
     Show {
         id: Uuid,
@@ -206,6 +221,9 @@ pub enum MemoryCommands {
     Add {
         #[arg(long, value_enum)]
         class: MemoryClassArg,
+        /// Scope this memory to a project ID. Required for the project class.
+        #[arg(long, required_if_eq("class", "project"))]
+        project: Option<String>,
         text: String,
     },
     /// Rewrite a memory: the new revision is yours and has no sources.
@@ -222,7 +240,7 @@ pub enum MemoryCommands {
         #[arg(long)]
         expected_revision: Option<u64>,
     },
-    /// Forget every distilled memory; the ones you wrote or rewrote stay.
+    /// Clear unconfirmed suggestions. They may be proposed again.
     Clear {
         /// Skip the confirmation prompt.
         #[arg(long)]
@@ -234,6 +252,10 @@ pub enum MemoryCommands {
 pub enum MemoryClassArg {
     /// About you. Eligible for trusted new builtin sessions.
     Personal,
+    /// Corrections and preferred practices.
+    Feedback,
+    /// Conventions specific to a project.
+    Project,
     /// About the world.
     Knowledge,
 }
@@ -242,6 +264,8 @@ impl From<MemoryClassArg> for miumiu_client::MemoryClass {
     fn from(class: MemoryClassArg) -> Self {
         match class {
             MemoryClassArg::Personal => Self::Personal,
+            MemoryClassArg::Feedback => Self::Feedback,
+            MemoryClassArg::Project => Self::Project,
             MemoryClassArg::Knowledge => Self::Knowledge,
         }
     }
@@ -484,9 +508,31 @@ mod tests {
 
     #[test]
     fn memory_owner_commands_parse() {
+        let id = "00000000-0000-4000-8000-000000000001";
+        assert!(Cli::try_parse_from(["miumiu", "memory", "confirm", id]).is_err());
+        assert!(
+            Cli::try_parse_from(["miumiu", "memory", "add", "--class", "project", "tabs"]).is_err()
+        );
+        assert!(matches!(
+            parse(&["miumiu", "memory", "confirm", id, "--expected-revision", "7", "--text", "tabs"]).command,
+            Commands::Memory { subcommand: MemoryCommands::Confirm { expected_revision: 7, text: Some(text), .. } } if text == "tabs"
+        ));
+        assert!(matches!(
+            parse(&["miumiu", "memory", "add", "--class", "project", "--project", "notes", "tabs"]).command,
+            Commands::Memory { subcommand: MemoryCommands::Add { class: MemoryClassArg::Project, project: Some(id), .. } } if id == "notes"
+        ));
+        assert!(matches!(
+            parse(&["miumiu", "memory", "review", "--class", "feedback", "--json"]).command,
+            Commands::Memory {
+                subcommand: MemoryCommands::Review {
+                    class: Some(MemoryClassArg::Feedback),
+                    json: true
+                }
+            }
+        ));
         assert!(matches!(
             parse(&["miumiu", "memory", "add", "--class", "personal", "I am vegetarian"]).command,
-            Commands::Memory { subcommand: MemoryCommands::Add { class: MemoryClassArg::Personal, text } } if text == "I am vegetarian"
+            Commands::Memory { subcommand: MemoryCommands::Add { class: MemoryClassArg::Personal, project: None, text } } if text == "I am vegetarian"
         ));
         assert!(matches!(
             parse(&["miumiu", "memory", "list", "--class", "knowledge", "--json"]).command,
