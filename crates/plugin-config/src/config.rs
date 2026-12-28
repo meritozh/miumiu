@@ -1,5 +1,5 @@
 use crate::load_llm_config;
-use crate::RuntimePaths;
+use crate::{MagpieConfig, RuntimePaths};
 use miumiu_core::llm::{LlmConfig, LlmProviderConfig, ProviderId, RouteConfig, TaskType};
 use miumiu_core::mcp::McpServerConfig;
 use miumiu_core::permission::RuntimeMode;
@@ -114,6 +114,8 @@ pub struct AppConfig {
     pub harnesses: BTreeMap<String, HarnessEntry>,
     #[serde(default, rename = "shadowPlannerEnabled")]
     pub shadow_planner_enabled: bool,
+    #[serde(default, skip_serializing_if = "MagpieConfig::is_empty")]
+    pub magpie: MagpieConfig,
     pub llm: miumiu_core::llm::LlmConfig,
     pub agents: AgentProfilesConfig,
     /// Filesystem root that the LLM-driven file tools (`read`, `write`, `edit`,
@@ -621,6 +623,7 @@ pub fn stub_config_json() -> serde_json::Value {
         shell_env: Vec::new(),
         harnesses: BTreeMap::new(),
         shadow_planner_enabled: false,
+        magpie: MagpieConfig::default(),
         llm: LlmConfig {
             providers: HashMap::from([(
                 "openai".into(),
@@ -678,6 +681,7 @@ struct RawAppConfig {
     shell_env: Vec<String>,
     harnesses: BTreeMap<String, HarnessEntry>,
     shadow_planner_enabled: bool,
+    magpie: MagpieConfig,
     agents: Option<AgentProfilesConfig>,
     workspace_root: Option<String>,
     desktop: DesktopConfig,
@@ -811,6 +815,7 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
         shell_env: raw_cfg.shell_env,
         harnesses: raw_cfg.harnesses,
         shadow_planner_enabled: raw_cfg.shadow_planner_enabled,
+        magpie: raw_cfg.magpie,
         llm,
         agents,
         workspace_root: raw_cfg.workspace_root,
@@ -894,6 +899,7 @@ mod tests {
     #[test]
     fn stub_env_and_run_budget_helpers() {
         let stub = stub_config_json();
+        assert!(stub.get("magpie").is_none());
         let config: LlmConfig = serde_json::from_value(stub["llm"].clone()).unwrap();
         assert_eq!((config.routing.len(), config.providers.contains_key("openai"), config.memory_inference.trusted_providers.is_empty()), (2, true, true));
         assert_eq!(ProviderId::OpenAi.api_key_env_var(), Some("OPENAI_API_KEY"));
