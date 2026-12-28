@@ -221,76 +221,177 @@ async fn gate(State(peer): State<Shared>, Id(id): Id<String>, Json(body): Json<V
     Json(Value::Null).into_response()
 }
 
+async fn setup_status(State(peer): State<Shared>) -> Json<Value> {
+    let p = peer.lock().unwrap();
+    Json(json!({
+        "apiVersion": 3,
+        "dataRoot": p.bootstrap["dataRoot"],
+        "needsSetup": p.setup,
+        "setupProviders": [{
+            "id": "openai", "label": "Offline", "usesSubscription": false,
+            "defaultBaseUrl": "http://127.0.0.1", "defaultModel": "fixture"
+        }]
+    }))
+}
+
+fn control_routes() -> Router<Shared> {
+    Router::new()
+        .route(
+            "/v2/bootstrap",
+            get(|State(p): State<Shared>| async move { Json(p.lock().unwrap().bootstrap.clone()) }),
+        )
+        .route("/v2/setup/status", get(setup_status))
+        .route("/v2/setup", post(setup))
+        .route(
+            "/v2/settings",
+            get(|State(p): State<Shared>| async move { Json(p.lock().unwrap().settings.clone()) })
+                .post(settings),
+        )
+        .route(
+            "/v2/settings/chat-route",
+            post(
+                |State(p): State<Shared>, Json(body): Json<Value>| async move {
+                    p.lock().unwrap().record("route", body.clone());
+                    Json(body)
+                },
+            ),
+        )
+}
+
+fn session_routes() -> Router<Shared> {
+    Router::new()
+        .route(
+            "/v2/sessions",
+            get(|State(p): State<Shared>| async move {
+                Json(p.lock().unwrap().bootstrap["sessions"].clone())
+            })
+            .post(open),
+        )
+        .route(
+            "/v2/sessions/{id}",
+            get(|State(p): State<Shared>, Id(id): Id<String>| async move {
+                let p = p.lock().unwrap();
+                Json(
+                    p.bootstrap["sessions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|s| s["head"]["id"] == id)
+                        .unwrap()
+                        .clone(),
+                )
+            }),
+        )
+        .route("/v2/sessions/{id}/watch", get(watch))
+        .route("/v2/inbox/watch", get(inbox))
+        .route("/v2/gates/{id}", post(gate))
+}
+
+fn turn_routes() -> Router<Shared> {
+    Router::new()
+        .route(
+            "/v2/sessions/{id}/mode",
+            post(
+                |State(p): State<Shared>, Json(body): Json<Value>| async move {
+                    let mut peer = p.lock().unwrap();
+                    peer.bootstrap["sessions"][0]["mode"]["interaction"] =
+                        body["interaction"].clone();
+                    peer.record("mode", body);
+                    Json(Value::Null)
+                },
+            ),
+        )
+        .route(
+            "/v2/sessions/{id}/stop",
+            post(|State(p): State<Shared>, Id(id): Id<String>| async move {
+                let mut peer = p.lock().unwrap();
+                peer.record("stop", json!(id));
+                peer.stopped();
+                Json(Value::Null)
+            }),
+        )
+        .route(
+            "/v2/sessions/{id}/input",
+            post(
+                |State(p): State<Shared>, Json(body): Json<Value>| async move {
+                    let mut peer = p.lock().unwrap();
+                    peer.record("input", body.clone());
+                    peer.bootstrap["sessions"][0]["pending"] = json!([body["receiptId"]]);
+                    Json(json!({"status":"pending"}))
+                },
+            ),
+        )
+        .route(
+            "/v2/sessions/{id}/withdraw",
+            post(
+                |State(p): State<Shared>, Json(body): Json<Value>| async move {
+                    let mut peer = p.lock().unwrap();
+                    peer.record("withdraw", body);
+                    peer.bootstrap["sessions"][0]["pending"] = json!([]);
+                    Json(Value::Null)
+                },
+            ),
+        )
+}
+
+async fn create_project(State(peer): State<Shared>, Json(body): Json<Value>) -> Json<Value> {
+    let project = json!({
+        "id": "trip", "name": body["name"], "revision": 1,
+        "createdAtTs": 7, "updatedAtTs": 7
+    });
+    peer.lock().unwrap().bootstrap["projects"] = json!([project]);
+    Json(project)
+}
+
+async fn workspace_files(Query(q): Query<WorkspaceFilesQuery>) -> Json<Value> {
+    let files: Vec<_> = ["notes.md", "guide.pdf"]
+        .into_iter()
+        .filter(|f| f.contains(q.query.as_deref().unwrap_or("")))
+        .collect();
+    Json(json!({ "files": files }))
+}
+
+async fn memories(State(peer): State<Shared>) -> Json<Value> {
+    let p = peer.lock().unwrap();
+    Json(json!({ "memories": p.memory, "next": null, "distillation": "active" }))
+}
+
+async fn forget(State(peer): State<Shared>, Query(q): Query<Forget>) -> Json<Value> {
+    let mut p = peer.lock().unwrap();
+    p.record("forget", json!(q));
+    Json(p.memory.remove(0))
+}
+
+async fn read_layout(State(peer): State<Shared>) -> Result<Json<Value>, StatusCode> {
+    peer.lock()
+        .unwrap()
+        .layout
+        .clone()
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+async fn put_layout(State(peer): State<Shared>, Json(body): Json<Value>) -> Json<Value> {
+    peer.lock().unwrap().record("layout", body);
+    Json(json!({ "revision": 8 }))
+}
+
 fn routes(peer: Shared) -> Router {
     Router::new()
-        .route("/v2/bootstrap",get(|State(p):State<Shared>| async move {Json(p.lock().unwrap().bootstrap.clone())}))
-        .route("/v2/setup/status",get(|State(p):State<Shared>| async move {
-            let p=p.lock().unwrap();
-            Json(json!({"apiVersion":3,"dataRoot":p.bootstrap["dataRoot"],"needsSetup":p.setup,
-                "setupProviders":[{"id":"openai","label":"Offline","usesSubscription":false,"defaultBaseUrl":"http://127.0.0.1","defaultModel":"fixture"}]}))
-        }))
-        .route("/v2/setup",post(setup))
-        .route("/v2/settings",get(|State(p):State<Shared>| async move { Json(p.lock().unwrap().settings.clone()) }).post(settings))
-        .route("/v2/settings/chat-route",post(|State(p):State<Shared>,Json(body):Json<Value>| async move {
-            p.lock().unwrap().record("route",body.clone());
-            Json(body)
-        }))
-        .route("/v2/sessions",get(|State(p):State<Shared>| async move {Json(p.lock().unwrap().bootstrap["sessions"].clone())}).post(open))
-        .route("/v2/sessions/{id}",get(|State(p):State<Shared>,Id(id):Id<String>| async move {
-            let p=p.lock().unwrap();
-            Json(p.bootstrap["sessions"].as_array().unwrap().iter().find(|s| s["head"]["id"]==id).unwrap().clone())
-        }))
-        .route("/v2/sessions/{id}/watch",get(watch))
-        .route("/v2/inbox/watch",get(inbox))
-        .route("/v2/gates/{id}",post(gate))
-        .route("/v2/sessions/{id}/mode",post(|State(p):State<Shared>,Json(body):Json<Value>|async move{
-            let mut peer=p.lock().unwrap();
-            peer.bootstrap["sessions"][0]["mode"]["interaction"]=body["interaction"].clone();
-            peer.record("mode",body);
-            Json(Value::Null)
-        }))
-        .route("/v2/sessions/{id}/stop",post(|State(p):State<Shared>,Id(id):Id<String>|async move{
-            let mut peer=p.lock().unwrap();
-            peer.record("stop",json!(id));
-            peer.stopped();
-            Json(Value::Null)
-        }))
-        .route("/v2/sessions/{id}/input",post(|State(p):State<Shared>,Json(body):Json<Value>|async move{
-            let mut peer=p.lock().unwrap();
-            peer.record("input",body.clone());
-            peer.bootstrap["sessions"][0]["pending"]=json!([body["receiptId"]]);
-            Json(json!({"status":"pending"}))
-        }))
-        .route("/v2/sessions/{id}/withdraw",post(|State(p):State<Shared>,Json(body):Json<Value>|async move{
-            let mut peer=p.lock().unwrap();
-            peer.record("withdraw",body);
-            peer.bootstrap["sessions"][0]["pending"]=json!([]);
-            Json(Value::Null)
-        }))
-        .route("/v2/projects",get(|State(p):State<Shared>|async move{Json(p.lock().unwrap().bootstrap["projects"].clone())})
-            .post(|State(p):State<Shared>,Json(body):Json<Value>|async move{
-                let project=json!({"id":"trip","name":body["name"],"revision":1,"createdAtTs":7,"updatedAtTs":7});
-                p.lock().unwrap().bootstrap["projects"]=json!([project]);
-                Json(project)
-            }))
-        .route("/v2/workspace/files",get(|Query(q):Query<WorkspaceFilesQuery>|async move{
-            let files: Vec<_>=["notes.md","guide.pdf"].into_iter().filter(|f| f.contains(q.query.as_deref().unwrap_or(""))).collect();
-            Json(json!({"files":files}))
-        }))
-        .route("/v2/memory",get(|State(p):State<Shared>|async move{
-            Json(json!({"memories":p.lock().unwrap().memory,"next":null,"distillation":"active"}))
-        }))
-        .route("/v2/memory/{id}",axum::routing::delete(|State(p):State<Shared>,Query(q):Query<Forget>|async move{
-            let mut peer=p.lock().unwrap();
-            peer.record("forget",json!(q));
-            Json(peer.memory.remove(0))
-        }))
-        .route("/v2/ui/layout",get(|State(p):State<Shared>|async move{
-            p.lock().unwrap().layout.clone().map(Json).ok_or(StatusCode::NOT_FOUND)
-        }).put(|State(p):State<Shared>,Json(body):Json<Value>|async move{
-            p.lock().unwrap().record("layout",body);
-            Json(json!({"revision":8}))
-        }))
+        .merge(control_routes())
+        .merge(session_routes())
+        .merge(turn_routes())
+        .route(
+            "/v2/projects",
+            get(|State(p): State<Shared>| async move {
+                Json(p.lock().unwrap().bootstrap["projects"].clone())
+            })
+            .post(create_project),
+        )
+        .route("/v2/workspace/files", get(workspace_files))
+        .route("/v2/memory", get(memories))
+        .route("/v2/memory/{id}", axum::routing::delete(forget))
+        .route("/v2/ui/layout", get(read_layout).put(put_layout))
         .with_state(peer)
 }
 
