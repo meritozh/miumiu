@@ -1,0 +1,414 @@
+use miumiu_contracts::llm::ProviderId;
+use miumiu_core::permission::{EffectiveMode, InteractionMode, RuntimeMode};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Open {
+    pub fork: Option<Fork>,
+    /// Absent on an exact fork. Supplying options freezes a complete new head.
+    pub options: Option<Options>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fork {
+    pub session: Uuid,
+    pub at: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Options {
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub agent: Agent,
+    #[serde(default)]
+    pub mode: Mode,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum Agent {
+    #[default]
+    Builtin,
+    Pinned {
+        provider: ProviderId,
+        model: String,
+    },
+    External {
+        profile: String,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mode {
+    pub runtime: Option<RuntimeMode>,
+    pub interaction: Option<InteractionMode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Title {
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Head {
+    pub id: Uuid,
+    pub parent: Option<Uuid>,
+    pub project_id: Option<String>,
+    pub workspace_root: String,
+    pub agent: String,
+    pub model: String,
+    pub ceiling: EffectiveMode,
+    pub forked_from: Option<Fork>,
+    pub epoch: u64,
+    pub visible_from: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Session {
+    pub head: Head,
+    pub root: Uuid,
+    pub title: Option<String>,
+    pub mode: EffectiveMode,
+    pub through: u64,
+    pub last_turn: u64,
+    pub state: Option<TurnState>,
+    pub queued: usize,
+    pub last_activity_ms: u64,
+    pub expired_at_ms: Option<u64>,
+    pub recovery_blocked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TurnState {
+    Running,
+    Stopping,
+    Ended(Outcome),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Input {
+    pub receipt_id: Uuid,
+    pub parts: Vec<InputPart>,
+    pub reply_to: Option<u64>,
+    pub when_busy: WhenBusy,
+    #[serde(default)]
+    pub self_contained: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum InputPart {
+    Text {
+        text: String,
+    },
+    /// File bytes, never a client-supplied storage handle or server path.
+    Image {
+        base64: String,
+    },
+    File {
+        name: String,
+        path: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WhenBusy {
+    Queue,
+    Steer,
+    Reject,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Withdraw {
+    pub receipt_id: Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum Receipt {
+    Pending,
+    Accepted { seq: u64 },
+    Withdrawn,
+    Tombstone,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum GateCommand {
+    Answer {
+        revision: u64,
+        answer: Answer,
+    },
+    Resolve {
+        evidence: String,
+        resolution: Resolution,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Answer {
+    Accept,
+    AcceptForSession,
+    Decline,
+    Cancel,
+    Text(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Resolution {
+    Applied,
+    Absent,
+    AbandonedWithRisk,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Ask {
+    Approval { call: Uuid, description: String },
+    Question { text: String },
+    ConfirmEffect { call: Uuid, claim: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Gate {
+    pub id: Uuid,
+    pub root: Uuid,
+    pub session: Uuid,
+    pub turn: u64,
+    pub revision: u64,
+    pub ask: Ask,
+    pub closed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Confirm {
+    pub digest: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Purge {
+    pub root: Uuid,
+    pub sessions: Vec<Uuid>,
+    pub forks: Vec<Uuid>,
+    pub memories: std::collections::BTreeMap<Uuid, u64>,
+    pub blocked: Vec<Uuid>,
+    pub digest: String,
+    pub visibility_epoch: u64,
+    pub purged: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct History {
+    pub entries: Vec<Entry>,
+    pub before: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Entry {
+    pub seq: u64,
+    pub turn: u64,
+    pub at_ms: u64,
+    #[serde(flatten)]
+    pub content: Content,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum Content {
+    WithdrawnOnRestart {
+        receipt_id: Uuid,
+    },
+    Input {
+        receipt_id: Uuid,
+        author: Author,
+        parts: Vec<Part>,
+    },
+    Context {
+        category: ContextKind,
+        text: String,
+    },
+    Model {
+        step: u32,
+        items: Vec<ModelItem>,
+        usage: Usage,
+    },
+    Intent {
+        call: Uuid,
+        attempt: u32,
+        tool: String,
+        target: String,
+    },
+    ExternalPrompt {
+        call: Uuid,
+        package: String,
+        through: u64,
+    },
+    External {
+        call: Uuid,
+        update: ExternalUpdate,
+    },
+    Outcome {
+        call: Uuid,
+        attempt: u32,
+        status: ToolStatus,
+        text: String,
+        blob: Option<String>,
+    },
+    Gate {
+        gate: Uuid,
+        ask: Ask,
+    },
+    Verdict {
+        gate: Uuid,
+        verdict: Verdict,
+        by_owner: bool,
+    },
+    Child {
+        call: Uuid,
+        session: Uuid,
+        brief: String,
+    },
+    ChildEnd {
+        call: Uuid,
+        outcome: Outcome,
+        summary: String,
+        artifacts: Vec<String>,
+    },
+    Compaction {
+        epoch: u64,
+        summary: String,
+        first_kept: u64,
+    },
+    TurnEnd {
+        outcome: Outcome,
+        usage: Usage,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Author {
+    Owner,
+    Quote,
+    ChildBrief,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ContextKind {
+    Time,
+    ModeChanged,
+    WorkspaceChanged,
+    MemoryDelta,
+    Recall,
+    BudgetNotice,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Part {
+    Text { text: String },
+    Media { mime: String, blob: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ModelItem {
+    Text {
+        text: String,
+    },
+    Reasoning {
+        summary: Vec<String>,
+    },
+    ToolCall {
+        call: Uuid,
+        name: String,
+        arguments: serde_json::Value,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolStatus {
+    Ok,
+    Error,
+    Interrupted,
+    EffectUnknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Verdict {
+    Answer(Answer),
+    Resolved {
+        evidence: String,
+        resolution: Resolution,
+    },
+    Interrupted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExternalUpdate {
+    Accepted,
+    Activity {
+        title: String,
+        status: String,
+        locations: Vec<String>,
+    },
+    ContextUsage {
+        used: u64,
+        size: u64,
+    },
+    Usage(Usage),
+    Decided {
+        description: String,
+        allowed: bool,
+    },
+    Requested,
+    Widened {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Outcome {
+    Completed,
+    Failed(String),
+    Cancelled,
+    Interrupted,
+    Faulted(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Usage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+}

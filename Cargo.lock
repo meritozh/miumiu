@@ -3591,8 +3591,11 @@ name = "miumiu-client"
 version = "0.1.0"
 dependencies = [
  "miumiu-contracts",
+ "miumiu-core",
  "plugin-config",
  "serde",
+ "serde_json",
+ "uuid",
 ]
 
 [[package]]

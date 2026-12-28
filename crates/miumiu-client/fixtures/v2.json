@@ -1,0 +1,222 @@
+{
+  "apiVersion": 3,
+  "bootstrap": {
+    "apiVersion": 3,
+    "dataRoot": "/data",
+    "workspaceRoot": "/workspace",
+    "processId": 123,
+    "sessions": [],
+    "projects": [],
+    "providers": [],
+    "models": [],
+    "chatRoute": null
+  },
+  "open": {
+    "fork": null,
+    "options": null
+  },
+  "input": {
+    "receiptId": "01940101-0000-7000-8000-000000000002",
+    "parts": [
+      {
+        "kind": "text",
+        "text": "Write a note"
+      }
+    ],
+    "replyTo": null,
+    "whenBusy": "queue",
+    "selfContained": false
+  },
+  "answer": {
+    "kind": "answer",
+    "revision": 1,
+    "answer": "accept"
+  },
+  "snapshot": {
+    "era": "01JH0000000000000000000000",
+    "cursor": 3,
+    "previous": null,
+    "data": {
+      "head": {
+        "id": "01940101-0000-7000-8000-000000000001",
+        "parent": null,
+        "projectId": null,
+        "workspaceRoot": "/workspace",
+        "agent": "builtin",
+        "model": "fixture",
+        "ceiling": {
+          "runtime": "approval-required",
+          "interaction": "default",
+          "requested": null,
+          "fallback": false
+        },
+        "forkedFrom": null,
+        "epoch": 1,
+        "visibleFrom": 1
+      },
+      "entries": [
+        {
+          "seq": 1,
+          "turn": 1,
+          "atMs": 1001,
+          "kind": "input",
+          "receiptId": "01940101-0000-7000-8000-000000000002",
+          "author": "owner",
+          "parts": [
+            {
+              "kind": "text",
+              "text": "Write a note"
+            }
+          ]
+        },
+        {
+          "seq": 2,
+          "turn": 1,
+          "atMs": 1002,
+          "kind": "model",
+          "step": 1,
+          "items": [
+            {
+              "kind": "toolCall",
+              "call": "01940101-0000-7000-8000-000000000004",
+              "name": "write",
+              "arguments": {
+                "path": "note.txt",
+                "content": "hi"
+              }
+            }
+          ],
+          "usage": {
+            "inputTokens": 24,
+            "outputTokens": 3,
+            "totalTokens": 27,
+            "cachedInputTokens": null,
+            "cacheWriteTokens": null,
+            "reasoningTokens": null
+          }
+        },
+        {
+          "seq": 3,
+          "turn": 1,
+          "atMs": 1003,
+          "kind": "gate",
+          "gate": "01940101-0000-7000-8000-000000000003",
+          "ask": {
+            "kind": "approval",
+            "call": "01940101-0000-7000-8000-000000000004",
+            "description": "Write note.txt"
+          }
+        }
+      ],
+      "draft": null
+    }
+  },
+  "delta": {
+    "era": "01JH0000000000000000000000",
+    "cursor": 8,
+    "previous": 3,
+    "data": {
+      "head": null,
+      "entries": [
+        {
+          "seq": 4,
+          "turn": 1,
+          "atMs": 1004,
+          "kind": "verdict",
+          "gate": "01940101-0000-7000-8000-000000000003",
+          "verdict": {
+            "answer": "accept"
+          },
+          "byOwner": true
+        },
+        {
+          "seq": 5,
+          "turn": 1,
+          "atMs": 1005,
+          "kind": "intent",
+          "call": "01940101-0000-7000-8000-000000000004",
+          "attempt": 1,
+          "tool": "write",
+          "target": "note.txt"
+        },
+        {
+          "seq": 6,
+          "turn": 1,
+          "atMs": 1006,
+          "kind": "outcome",
+          "call": "01940101-0000-7000-8000-000000000004",
+          "attempt": 1,
+          "status": "ok",
+          "text": "written",
+          "blob": null
+        },
+        {
+          "seq": 7,
+          "turn": 1,
+          "atMs": 1007,
+          "kind": "model",
+          "step": 2,
+          "items": [
+            {
+              "kind": "text",
+              "text": "Done"
+            }
+          ],
+          "usage": {
+            "inputTokens": 24,
+            "outputTokens": 3,
+            "totalTokens": 27,
+            "cachedInputTokens": null,
+            "cacheWriteTokens": null,
+            "reasoningTokens": null
+          }
+        },
+        {
+          "seq": 8,
+          "turn": 1,
+          "atMs": 1008,
+          "kind": "turnEnd",
+          "outcome": "completed",
+          "usage": {
+            "inputTokens": 24,
+            "outputTokens": 3,
+            "totalTokens": 27,
+            "cachedInputTokens": null,
+            "cacheWriteTokens": null,
+            "reasoningTokens": null
+          }
+        }
+      ],
+      "draft": null
+    }
+  },
+  "inbox": {
+    "era": "01JH0000000000000000000000",
+    "cursor": 5,
+    "previous": null,
+    "data": {
+      "gates": [
+        {
+          "id": "01940101-0000-7000-8000-000000000003",
+          "root": "01940101-0000-7000-8000-000000000001",
+          "session": "01940101-0000-7000-8000-000000000001",
+          "turn": 1,
+          "revision": 1,
+          "ask": {
+            "kind": "approval",
+            "call": "01940101-0000-7000-8000-000000000004",
+            "description": "Write note.txt"
+          },
+          "closed": false
+        }
+      ],
+      "hints": {
+        "sessions": 5,
+        "projects": 0,
+        "ui": 0,
+        "memory": 0,
+        "settings": 0
+      }
+    }
+  }
+}

@@ -9,3 +9,6 @@ description = "Shared local MiuMiu protocol and daemon client"
 miumiu-contracts = { path = "../miumiu-contracts" }
 plugin-config = { path = "../plugin-config" }
 serde.workspace = true
+serde_json.workspace = true
+miumiu-core = { path = "../miumiu-core" }
+uuid = { version = "1", features = ["v4", "serde"] }
