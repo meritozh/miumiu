@@ -1,4 +1,4 @@
-import type { ArtifactRef, AttachmentRef, ConversationItemRecord, EnrichedTurn } from "./types";
+import type { ArtifactRef, ConversationItemRecord, EnrichedTurn, SessionImage } from "./types";
 
 export type RuntimeMode = "approval-required" | "auto" | "auto-accept-edits" | "full-access";
 export interface Mode {
@@ -45,7 +45,7 @@ export interface Gate {
 }
 
 type Outcome = "completed" | "interrupted" | "cancelled" | { failed: string } | { faulted: string };
-type Part = { kind: "text"; text: string } | { kind: "media"; mime: string; blob: string };
+type Part = { kind: "text"; text: string } | ({ kind: "media" } & SessionImage);
 type ModelItem =
   | { kind: "text"; text: string }
   | { kind: "reasoning"; summary: string[] }
@@ -124,8 +124,7 @@ function displayTurn(entries: Entry[], before: number | null): EnrichedTurn {
   for (const e of entries) {
     switch (e.kind) {
       case "input": {
-        const attachments: AttachmentRef[] = e.parts.flatMap(p => p.kind === "media"
-          ? [{ path: p.blob, name: p.mime, isImage: true, mimeType: p.mime }] : []);
+        const attachments = e.parts.filter(p => p.kind === "media");
         add({ type: "user_message", text: excerpt(e), attachments });
         break;
       }

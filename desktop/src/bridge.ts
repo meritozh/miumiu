@@ -4,7 +4,7 @@ import { LAYOUT_FORMAT, type LayoutDoc } from "./layout/doc";
 import { excerpt, type Entry, type GateCommand, type InboxFrame, type Mode, type Session, type SessionFrame } from "./watch";
 import type {
   AttachmentRef, DaemonBootstrap, LaunchState, MemoryClass, MemoryDetail, MemoryPage,
-  MemoryView, ProjectRecord, RouteConfig, SessionPurgePreview, SettingsSnapshot,
+  MemoryView, ProjectRecord, RouteConfig, SessionImage, SessionPurgePreview, SettingsSnapshot,
   SubmitSetupRequest, UpdateSettingsRequest, UpdateSettingsResponse,
 } from "./types";
 
@@ -69,6 +69,10 @@ export const bridge = {
   async openSession(options?: Options, fork?: Fork) {
     const id = await decode<string>(api.openSession(JSON.stringify({ fork, options })));
     return decode<Session>(api.session(id));
+  },
+  async sessionImage(id: string, image: SessionImage) {
+    const encoded = await decode<string>(api.sessionBlob(id, image.blob));
+    return `data:${image.mime};base64,${encoded}`;
   },
   history: (id: string, before: number) =>
     decode<{ entries: Entry[]; before: number | null }>(api.sessionHistory(id, JSON.stringify({ before }))),

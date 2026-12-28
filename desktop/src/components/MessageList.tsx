@@ -1,5 +1,6 @@
 import { dispatch } from "../commands/registry";
-import { Image, type JSX, Scroll, Text, View } from "nsh";
+import { bridge } from "../bridge";
+import { Image, type JSX, resource, Scroll, Text, View } from "nsh";
 import { Input, TextView } from "nsh/base";
 import { t } from "nsh/i18n";
 import {
@@ -31,7 +32,7 @@ import {
 } from "../store";
 import type {
   ArtifactRef,
-  AttachmentRef,
+  SessionImage,
   ConversationItemRecord,
   EnrichedTurn,
 } from "../types";
@@ -49,11 +50,13 @@ import { ApprovalCards } from "./ApprovalCards";
 import { QueuedInputs } from "./QueuedInputs";
 import { accentBlue, Button, IconButton } from "./ui";
 
-function userPromptOf(turn: EnrichedTurn): { text: string; attachments: AttachmentRef[] } {
-  const user = turn.items.find((it) => it.content.type === "user_message");
-  return user?.content.type === "user_message"
-    ? { text: user.content.text, attachments: user.content.attachments ?? [] }
-    : { text: "", attachments: [] };
+function userPromptOf(turn: EnrichedTurn) {
+  const inputs = turn.items.flatMap(it => it.content.type === "user_message" ? [it.content] : []);
+  const images = new Map<string, SessionImage>();
+  for (const input of inputs) {
+    for (const image of input.attachments) images.set(image.blob, image);
+  }
+  return { text: inputs.map(item => item.text).join("\n"), attachments: [...images.values()] };
 }
 
 function assistantTextOf(turn: EnrichedTurn): string {
@@ -89,21 +92,36 @@ function matchArtifactForUrl(rawUrl: string, artifacts: ArtifactRef[]): Artifact
   );
 }
 
-function UserPromptBubble(props: { text: string; attachments: AttachmentRef[]; testID?: string }) {
+function SentImage(props: { image: SessionImage }) {
+  const src = resource<string, string | null>(activeSessionId, id => bridge.sessionImage(id, props.image));
+  return (
+    <If
+      when={src.state() === "ready" ? src() : null}
+      else={
+        <Text class="text-[12px] text-muted-foreground">
+          {src.loading() ? t("chat.turn.attachedImage") : t("errors.imagePreview")}
+        </Text>
+      }
+    >
+      {(url) => (
+        <Image
+          testID={`sent-image-${props.image.blob}`}
+          accessibilityLabel={t("chat.turn.attachedImage")}
+          src={url()}
+          onError={() => src.mutate(null)}
+          style={{ width: 280, height: 184, objectFit: "contain" }}
+        />
+      )}
+    </If>
+  );
+}
+
+function UserPromptBubble(props: { text: string; attachments: SessionImage[]; testID?: string }) {
   return (
     <View testID={props.testID} class="rounded-2xl bg-secondary px-4 py-2.5 gap-2">
-      <If when={props.attachments.length > 0}>
-        <View class="flex-row flex-wrap gap-1.5">
-          <Each of={props.attachments} key={(att) => att.path}>
-            {(att) => (
-              <View class="flex-row items-center gap-1 rounded-md border border-border bg-background/80 px-2 py-0.5">
-                <FileDocIcon size={12} />
-                <Text class="text-[11px] text-foreground">{att().name || att().path}</Text>
-              </View>
-            )}
-          </Each>
-        </View>
-      </If>
+      <Each of={props.attachments} key={(image) => image.blob}>
+        {(image) => <SentImage image={image()} />}
+      </Each>
       <If when={props.text.length > 0}>
         <Text class="text-[14px] leading-[1.45] text-foreground">{props.text}</Text>
       </If>

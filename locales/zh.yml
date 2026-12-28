@@ -30,6 +30,7 @@ effort:
   max: "最高"
 
 errors:
+  imagePreview: "无法预览这张图片。"
   attachFiles: "无法添加附件。请检查文件是否可读，并确保图片总大小不超过 32 MiB。"
   noChatModel: "还没有选择聊天模型。请在下方选择模型，或在设置中设定默认模型。"
   noProvider: "还没有配置模型供应商。请打开设置配置一个供应商。"
@@ -166,6 +167,7 @@ chat:
     title: "会话已过期"
     body: "这个会话已过期，原文已删除；从它提炼的记忆仍然保留。"
   turn:
+    attachedImage: "附加图片"
     cancelled: "已取消"
     interrupted: "已中断"
     edit: "编辑消息"

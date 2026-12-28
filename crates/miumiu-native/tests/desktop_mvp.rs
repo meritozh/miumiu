@@ -26,6 +26,8 @@ use std::{
 use tokio::sync::broadcast;
 use v2::fixture;
 
+const PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 static TEST_SERIAL: Mutex<()> = Mutex::new(());
 const SID: &str = "01940101-0000-7000-8000-000000000001";
 const RECEIPT: &str = "01940101-0000-7000-8000-000000000002";
@@ -314,6 +316,14 @@ fn session_routes() -> Router<Shared> {
                         .unwrap()
                         .clone(),
                 )
+            }),
+        )
+        .route(
+            "/v2/sessions/{id}/blobs/{key}",
+            get(|State(p): State<Shared>, Id((id, key)): Id<(String, String)>| async move {
+                use base64::Engine;
+                p.lock().unwrap().record("blob", json!([id, key]));
+                base64::engine::general_purpose::STANDARD.decode(PNG).unwrap()
             }),
         )
         .route("/v2/sessions/{id}/watch", get(watch))
@@ -688,9 +698,8 @@ fn picking_a_screenshot_outside_the_workspace_freezes_only_selected_bytes() {
             app.wait_press("id:stop-btn");
             let desktop = tempfile::tempdir().unwrap();
             let screenshot = desktop.path().join("screenshot.png");
-            let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZnQAAAAASUVORK5CYII=";
             use base64::Engine;
-            std::fs::write(&screenshot, base64::engine::general_purpose::STANDARD.decode(png).unwrap()).unwrap();
+            std::fs::write(&screenshot, base64::engine::general_purpose::STANDARD.decode(PNG).unwrap()).unwrap();
             app.on_open_dialog(vec![screenshot.clone()]).unwrap();
             app.wait_press("id:attach-btn");
             app.wait_for("id:pending-attachment-screenshot.png").unwrap();
@@ -699,7 +708,32 @@ fn picking_a_screenshot_outside_the_workspace_freezes_only_selected_bytes() {
             app.wait_for("id:queued-input-withdraw").unwrap();
             let p = peer.lock().unwrap();
             let input = &p.requests.iter().find(|(name, _)| name == "input").unwrap().1;
-            assert_eq!(input["parts"], json!([{"kind":"image","base64":png}]));
+            assert_eq!(input["parts"], json!([{"kind":"image","base64":PNG}]));
+        },
+    );
+}
+
+#[test]
+fn sent_images_use_the_session_blob_and_show_a_localized_decode_failure() {
+    let blob = "ab".repeat(32);
+    run(
+        |p| {
+            p.watch["data"]["entries"][0]["parts"] = json!([
+                {"kind":"media","mime":"image/png","blob":blob}
+            ]);
+        },
+        |app, peer| {
+            app.wait_for(&format!("id:sent-image-{blob}")).unwrap();
+            assert_eq!(peer.lock().unwrap().requests, [("blob".into(), json!([SID, blob]))]);
+            // Headless only fails the exact source named here. This also
+            // checks the MIME type and bytes mounted on the image view.
+            let source = nsh_core::ImageSource {
+                uri: format!("data:image/png;base64,{PNG}").into(),
+                ..Default::default()
+            }.inline();
+            app.fail_images(&source.uri).unwrap();
+            app.wait_for("Image preview unavailable.").unwrap();
+            assert!(app.screen().file_requests().is_empty());
         },
     );
 }

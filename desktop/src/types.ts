@@ -142,6 +142,11 @@ export interface AttachmentRef {
   isImage: boolean;
 }
 
+export interface SessionImage {
+  blob: string;
+  mime: string;
+}
+
 export interface ArtifactRef {
   path: string;
   name: string;
@@ -152,7 +157,7 @@ export interface ConversationItemRecord {
   itemId: string;
   status: string;
   content:
-    | { type: "user_message"; text: string; attachments: AttachmentRef[] }
+    | { type: "user_message"; text: string; attachments: SessionImage[] }
     | { type: "assistant_message"; text: string }
     | { type: "reasoning"; text: string }
     | { type: "tool_call"; tool_name: string; summary: string }
