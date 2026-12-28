@@ -90,13 +90,20 @@ async fn store_failure_retires_the_connection_and_restart_reads_durable_state() 
         .await
         .unwrap();
     let paths = server.app.paths().clone();
-    server.app.kernel().inject_read_failure().await;
+    // The blocking reader can cancel the host before its caller wakes up.
+    // The drain must account for that caller's reference to the composition.
+    let app = server.app.clone();
+    let injection = server.app.spawn(move |_| async move {
+        app.kernel().inject_read_failure().await;
+    });
     drop(server.app);
-    assert!(timeout(Duration::from_secs(5), server.task)
+    injection.await.unwrap();
+    let error = timeout(Duration::from_secs(5), server.task)
         .await
         .unwrap()
         .unwrap()
-        .is_err());
+        .unwrap_err();
+    assert_eq!(error.to_string(), "kernel stopped");
     server.a.closed().await;
     assert!(server.a.bootstrap().await.is_err());
     let restarted = Composition::start(&paths).await.unwrap();
