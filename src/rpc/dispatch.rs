@@ -156,6 +156,19 @@ pub(super) async fn ready(app: &Composition, request: Request) -> Reply<Response
             }
         }
         SendInput { session_id, input } => {
+            let media_bytes: usize = input
+                .parts
+                .iter()
+                .filter_map(|part| match part {
+                    wire::rpc::InputPart::Image(bytes) => Some(bytes.len()),
+                    _ => None,
+                })
+                .sum();
+            if media_bytes > wire::rpc::MAX_MEDIA_BYTES {
+                return Err(RpcError::InvalidInput(
+                    "images exceed RPC media limit".into(),
+                ));
+            }
             Response::Receipt(match sessions::submit(app, session_id, input).await? {
                 wire::Receipt::Accepted { seq } => Receipt::Accepted { seq },
                 wire::Receipt::Pending => Receipt::Pending,

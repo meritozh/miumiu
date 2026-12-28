@@ -2,7 +2,7 @@ use super::{dispatch, internal, phase::Core, subscriptions::Subscription, Compos
 use crate::composition::reset::StateLease;
 use anyhow::{ensure, Result};
 use miumiu_client::rpc::{
-    read_frame, write_frame, ClientFrame, Request, Response, RpcError, ServerFrame,
+    read_frame, write_frame, ClientFrame, EncodedFrame, Request, Response, RpcError, ServerFrame,
     StreamEndReason, PROTOCOL_VERSION,
 };
 use plugin_config::RuntimePaths;
@@ -70,7 +70,7 @@ where
             .as_ref()
             .map(|_| Response::Unit)
             .map_err(|e| internal("shutdown", e));
-        let _ = control.send(ServerFrame::Response { id, result }).await;
+        let _ = control.send(EncodedFrame::response(id, result)).await;
         drop(control);
         writer.await??;
     } else {
@@ -118,8 +118,8 @@ async fn read_loop(
 
 async fn write_loop(
     mut writer: impl AsyncWrite + Unpin,
-    mut control: mpsc::Receiver<ServerFrame>,
-    mut events: mpsc::Receiver<ServerFrame>,
+    mut control: mpsc::Receiver<EncodedFrame>,
+    mut events: mpsc::Receiver<EncodedFrame>,
     stop: CancellationToken,
 ) -> io::Result<()> {
     let _guard = stop.drop_guard();
@@ -129,7 +129,7 @@ async fn write_loop(
             frame = control.recv() => match frame {Some(frame) => frame, None => return Ok(())},
             Some(frame) = events.recv() => frame,
         };
-        write_frame(&mut writer, &frame).await?;
+        frame.write(&mut writer).await?;
     }
 }
 
@@ -139,15 +139,15 @@ enum Finished {
 }
 
 struct Session {
-    control: mpsc::Sender<ServerFrame>,
-    events: mpsc::Sender<ServerFrame>,
+    control: mpsc::Sender<EncodedFrame>,
+    events: mpsc::Sender<EncodedFrame>,
     calls: HashMap<u64, CancellationToken>,
     streams: HashMap<u64, Subscription>,
     tasks: JoinSet<Finished>,
 }
 
 impl Session {
-    fn new(control: mpsc::Sender<ServerFrame>, events: mpsc::Sender<ServerFrame>) -> Self {
+    fn new(control: mpsc::Sender<EncodedFrame>, events: mpsc::Sender<EncodedFrame>) -> Self {
         Self {
             control,
             events,
@@ -166,12 +166,12 @@ impl Session {
         stop: &CancellationToken,
     ) -> Result<()> {
         self.control
-            .send(ServerFrame::HelloAck {
+            .send(EncodedFrame::encode(&ServerFrame::HelloAck {
                 protocol_version: PROTOCOL_VERSION,
                 data_root: paths.root.clone(),
                 pid: std::process::id(),
                 phase: core.phase(),
-            })
+            })?)
             .await?;
         loop {
             let frame = tokio::select! {
@@ -212,8 +212,7 @@ impl Session {
                     self.call(app.clone(), id, body)?;
                 } else {
                     let result = core.configure(paths, lease, body).await;
-                    self.control
-                        .try_send(ServerFrame::Response { id, result })?;
+                    self.control.try_send(EncodedFrame::response(id, result))?;
                 }
             }
             ClientFrame::Cancel { id } => {
@@ -230,7 +229,7 @@ impl Session {
                     let reason =
                         StreamEndReason::Error(RpcError::Unavailable("core is not ready".into()));
                     self.control
-                        .try_send(ServerFrame::StreamEnd { stream_id, reason })?;
+                        .try_send(EncodedFrame::stream_end(stream_id, reason))?;
                     return Ok(());
                 };
                 ensure!(self.streams.len() < MAX_ACTIVE, "too many subscriptions");
@@ -266,7 +265,7 @@ impl Session {
                 biased;
                 _ = cancel.cancelled() => {},
                 result = dispatch::ready(&app, body) => {
-                    let _ = replies.send(ServerFrame::Response { id, result }).await;
+                    let _ = replies.send(EncodedFrame::response(id, result)).await;
                 }
             }
             Finished::Call(id)

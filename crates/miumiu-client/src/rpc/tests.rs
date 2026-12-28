@@ -777,3 +777,99 @@ async fn subscriptions_cannot_reserve_the_last_control_slot() {
     .unwrap();
     assert!(matches!(stop.await, Ok(Response::Unit)));
 }
+
+#[tokio::test]
+async fn local_encoding_errors_leave_pending_and_future_requests_live() {
+    let (client, mut server) = pair().await;
+    let mut pending = Box::pin(client.request(Request::ListSessions));
+    assert!(futures::poll!(&mut pending).is_pending());
+    let ClientFrame::Request { id, .. } = next(&mut server).await else {
+        panic!()
+    };
+    for request in [
+        Request::SendInput {
+            session_id: Uuid::nil(),
+            input: Input {
+                receipt_id: Uuid::nil(),
+                parts: vec![InputPart::Image(vec![0; MAX_FRAME_BYTES])],
+                reply_to: None,
+                when_busy: crate::WhenBusy::Queue,
+                self_contained: true,
+            },
+        },
+        Request::PutLayout {
+            format: format(),
+            expected_revision: 0,
+            value: RawJson(vec![255]),
+        },
+    ] {
+        assert!(matches!(
+            client.request(request).await,
+            Err(RpcError::InvalidInput(_))
+        ));
+    }
+    let mut later = Box::pin(client.request(Request::ReadLayout));
+    assert!(futures::poll!(&mut later).is_pending());
+    let ClientFrame::Request {
+        id: other,
+        body: Request::ReadLayout,
+    } = next(&mut server).await
+    else {
+        panic!()
+    };
+    for id in [id, other] {
+        write_frame(
+            &mut server,
+            &ServerFrame::Response {
+                id,
+                result: Ok(Response::Unit),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    assert!(matches!(pending.await, Ok(Response::Unit)));
+    assert!(matches!(later.await, Ok(Response::Unit)));
+}
+
+#[tokio::test]
+async fn oversized_reply_and_terminal_error_preserve_ids_and_framing() {
+    let mut bytes = Vec::new();
+    EncodedFrame::response(1, Ok(Response::Blob(vec![0; MAX_FRAME_BYTES])))
+        .write(&mut bytes)
+        .await
+        .unwrap();
+    EncodedFrame::stream_end(
+        2,
+        StreamEndReason::Error(RpcError::Internal("x".repeat(MAX_FRAME_BYTES))),
+    )
+    .write(&mut bytes)
+    .await
+    .unwrap();
+    EncodedFrame::response(3, Ok(Response::Unit))
+        .write(&mut bytes)
+        .await
+        .unwrap();
+    let mut reader = bytes.as_slice();
+    assert!(matches!(
+        read_frame(&mut reader).await.unwrap(),
+        ServerFrame::Response {
+            id: 1,
+            result: Err(RpcError::Internal(_))
+        }
+    ));
+    assert!(matches!(
+        read_frame(&mut reader).await.unwrap(),
+        ServerFrame::StreamEnd {
+            stream_id: 2,
+            reason: StreamEndReason::Error(RpcError::Internal(_))
+        }
+    ));
+    assert!(matches!(
+        read_frame(&mut reader).await.unwrap(),
+        ServerFrame::Response {
+            id: 3,
+            result: Ok(Response::Unit)
+        }
+    ));
+}

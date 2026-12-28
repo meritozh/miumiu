@@ -135,6 +135,29 @@ async fn setup_ready_commands_streams_and_restart_share_one_durable_state() {
     else {
         panic!()
     };
+    assert!(matches!(
+        client
+            .request(Request::SessionHistory {
+                session_id,
+                query: miumiu_client::HistoryQuery {
+                    before: None,
+                    limit: Some(129)
+                },
+            })
+            .await,
+        Err(RpcError::InvalidInput(_))
+    ));
+    let input = Input {
+        receipt_id: uuid::Uuid::new_v4(),
+        parts: vec![InputPart::Image(vec![0; MAX_MEDIA_BYTES + 1])],
+        reply_to: None,
+        when_busy: miumiu_client::WhenBusy::Queue,
+        self_contained: true,
+    };
+    assert!(matches!(
+        client.request(Request::SendInput { session_id, input }).await,
+        Err(RpcError::InvalidInput(message)) if message.contains("media limit")
+    ));
     let mut session = client
         .subscribe(StreamTopic::SessionWatch {
             session_id,

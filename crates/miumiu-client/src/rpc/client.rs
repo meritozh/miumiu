@@ -1,6 +1,6 @@
 use super::{
-    read_frame, write_frame, ClientFrame, CorePhase, Request, Response, RpcError, ServerFrame,
-    StreamEndReason, StreamEvent, StreamTopic, PROTOCOL_VERSION,
+    read_frame, write_frame, ClientFrame, CorePhase, EncodedFrame, Request, Response, RpcError,
+    ServerFrame, StreamEndReason, StreamEvent, StreamTopic, PROTOCOL_VERSION,
 };
 use std::{
     collections::HashMap,
@@ -65,8 +65,8 @@ pub struct RpcClient {
     pid: u32,
     phase: CorePhase,
     pending: Arc<Mutex<Pending>>,
-    control: mpsc::Sender<ClientFrame>,
-    subscriptions: mpsc::Sender<ClientFrame>,
+    control: mpsc::Sender<EncodedFrame>,
+    subscriptions: mpsc::Sender<EncodedFrame>,
     close: watch::Sender<()>,
 }
 
@@ -102,8 +102,8 @@ impl RpcClient {
         let pending = Arc::new(Mutex::new(Pending::default()));
         // A long-lived watch reserves an unsubscribe slot. Isolate those
         // reservations and all credit traffic from control admission.
-        let (control, mut calls) = mpsc::channel(128);
-        let (subscriptions, mut watches) = mpsc::channel(128);
+        let (control, mut calls) = mpsc::channel::<EncodedFrame>(128);
+        let (subscriptions, mut watches) = mpsc::channel::<EncodedFrame>(128);
         let (close, mut closing) = watch::channel(());
         let active = pending.clone();
         tokio::spawn(async move {
@@ -129,7 +129,7 @@ impl RpcClient {
                     let Some(frame) = frame else {
                         break disconnected();
                     };
-                    if let Err(error) = write_frame(&mut writer, &frame).await {
+                    if let Err(error) = frame.write(&mut writer).await {
                         break transport(error);
                     }
                 }
@@ -178,20 +178,26 @@ impl RpcClient {
 
     pub async fn request(&self, body: Request) -> Reply {
         let (tx, rx) = oneshot::channel();
-        let _call = self.register(&self.control, |pending, id| {
-            pending.requests.insert(id, tx);
-            ClientFrame::Request { id, body }
-        })?;
+        let _call = self.register(
+            &self.control,
+            |id| ClientFrame::Request { id, body },
+            |pending, id| {
+                pending.requests.insert(id, tx);
+            },
+        )?;
         rx.await.unwrap_or_else(|_| Err(disconnected()))
     }
 
     /// The server waits for demand from recv before reading the next page.
     pub fn subscribe(&self, topic: StreamTopic) -> Result<RpcStream, RpcError> {
         let (tx, rx) = mpsc::channel(2);
-        let registration = self.register(&self.subscriptions, |pending, stream_id| {
-            pending.streams.insert(stream_id, tx);
-            ClientFrame::Subscribe { stream_id, topic }
-        })?;
+        let registration = self.register(
+            &self.subscriptions,
+            |stream_id| ClientFrame::Subscribe { stream_id, topic },
+            |pending, stream_id| {
+                pending.streams.insert(stream_id, tx);
+            },
+        )?;
         Ok(RpcStream {
             registration,
             writer: self.subscriptions.clone(),
@@ -204,8 +210,9 @@ impl RpcClient {
     // burst Drop can cancel synchronously, without a detached task or retry.
     fn register(
         &self,
-        writer: &mpsc::Sender<ClientFrame>,
-        start: impl FnOnce(&mut Pending, u64) -> ClientFrame,
+        writer: &mpsc::Sender<EncodedFrame>,
+        start: impl FnOnce(u64) -> ClientFrame,
+        track: impl FnOnce(&mut Pending, u64),
     ) -> Result<Registration, RpcError> {
         let busy = || {
             if writer.is_closed() {
@@ -216,13 +223,19 @@ impl RpcClient {
         };
         let cancel = writer.clone().try_reserve_owned().map_err(|_| busy())?;
         let slot = writer.try_reserve().map_err(|_| busy())?;
+        let id = {
+            let mut pending = self.pending.lock().unwrap();
+            pending.next += 1;
+            pending.next
+        };
+        let frame =
+            EncodedFrame::encode(&start(id)).map_err(|e| RpcError::InvalidInput(e.to_string()))?;
         let mut pending = self.pending.lock().unwrap();
         if writer.is_closed() {
             return Err(disconnected());
         }
-        pending.next += 1;
-        let id = pending.next;
-        slot.send(start(&mut pending, id));
+        track(&mut pending, id);
+        slot.send(frame);
         Ok(Registration {
             id,
             pending: self.pending.clone(),
@@ -234,7 +247,7 @@ impl RpcClient {
 struct Registration {
     id: u64,
     pending: Arc<Mutex<Pending>>,
-    cancel: Option<mpsc::OwnedPermit<ClientFrame>>,
+    cancel: Option<mpsc::OwnedPermit<EncodedFrame>>,
 }
 
 impl Drop for Registration {
@@ -248,13 +261,16 @@ impl Drop for Registration {
         } else {
             return;
         };
-        self.cancel.take().unwrap().send(frame);
+        self.cancel
+            .take()
+            .unwrap()
+            .send(EncodedFrame::encode(&frame).expect("fixed cancellation fits one frame"));
     }
 }
 
 pub struct RpcStream {
     registration: Registration,
-    writer: mpsc::Sender<ClientFrame>,
+    writer: mpsc::Sender<EncodedFrame>,
     rx: mpsc::Receiver<Delivery>,
     state: Demand,
 }
@@ -277,7 +293,10 @@ impl RpcStream {
                 stream_id: self.registration.id,
                 permits: 1,
             };
-            self.writer.send(credit).await.map_err(|_| disconnected())?;
+            self.writer
+                .send(EncodedFrame::encode(&credit).expect("fixed credit fits one frame"))
+                .await
+                .map_err(|_| disconnected())?;
             self.state = Demand::Requested;
         }
         let delivery = self.rx.recv().await;

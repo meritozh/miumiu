@@ -2,7 +2,9 @@
 //! snapshot or kernel lease. Its output queue is separate from control.
 use super::{convert, watch, Composition, Reply};
 use futures::{stream::BoxStream, StreamExt};
-use miumiu_client::rpc::{ServerFrame, StreamEndReason, StreamEvent, StreamTopic};
+use miumiu_client::rpc::{
+    EncodedFrame, RpcError, ServerFrame, StreamEndReason, StreamEvent, StreamTopic,
+};
 use miumiu_core::session::SessionId;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Semaphore};
@@ -40,7 +42,7 @@ impl Subscription {
         app: &Composition,
         stream_id: u64,
         topic: StreamTopic,
-        output: mpsc::Sender<ServerFrame>,
+        output: mpsc::Sender<EncodedFrame>,
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
         let stop = self.stop.clone();
         let credit = self.credit.clone();
@@ -62,7 +64,7 @@ impl Subscription {
             };
             // Keep the end marker behind any already-queued item.
             let _ = output
-                .send(ServerFrame::StreamEnd { stream_id, reason })
+                .send(EncodedFrame::stream_end(stream_id, reason))
                 .await;
         }
     }
@@ -72,7 +74,7 @@ async fn publish(
     stream_id: u64,
     credit: &Semaphore,
     events: &mut BoxStream<'static, Reply<StreamEvent>>,
-    output: &mpsc::Sender<ServerFrame>,
+    output: &mpsc::Sender<EncodedFrame>,
 ) -> StreamEndReason {
     while let Ok(permit) = credit.acquire().await {
         permit.forget();
@@ -81,13 +83,53 @@ async fn publish(
             Some(Err(error)) => return StreamEndReason::Error(error),
             None => return StreamEndReason::Finished,
         };
-        if output
-            .send(ServerFrame::StreamItem { stream_id, item })
-            .await
-            .is_err()
-        {
+        let frame = match EncodedFrame::encode(&ServerFrame::StreamItem { stream_id, item }) {
+            Ok(frame) => frame,
+            Err(error) => return StreamEndReason::Error(RpcError::Internal(error.to_string())),
+        };
+        if output.send(frame).await.is_err() {
             return StreamEndReason::Cancelled;
         }
     }
     StreamEndReason::Cancelled
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use miumiu_client::{
+        rpc::{SessionUpdate, MAX_FRAME_BYTES},
+        Draft, Frame,
+    };
+
+    #[tokio::test]
+    async fn oversized_item_ends_the_stream_without_waiting_for_more_credit() {
+        let item = StreamEvent::Session(Frame {
+            era: "e".into(),
+            cursor: 1,
+            previous: None,
+            data: SessionUpdate {
+                head: None,
+                entries: vec![],
+                draft: Some(Draft {
+                    turn: 1,
+                    text: "x".repeat(MAX_FRAME_BYTES),
+                }),
+            },
+        });
+        let mut events = futures::stream::iter([Ok(item)]).boxed();
+        let (output, mut reader) = mpsc::channel(1);
+        let credit = Semaphore::new(1);
+        let reason = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            publish(5, &credit, &mut events, &output),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            reason,
+            StreamEndReason::Error(RpcError::Internal(_))
+        ));
+        assert!(reader.try_recv().is_err());
+    }
 }

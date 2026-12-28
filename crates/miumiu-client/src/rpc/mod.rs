@@ -6,7 +6,10 @@ mod dto;
 
 pub use crate::MAX_FRAME_BYTES;
 pub use client::{RpcClient, RpcStream};
-pub use codec::{read_frame, write_frame};
+pub use codec::{read_frame, write_frame, EncodedFrame};
+
+// Reserve room for 64 KiB of text, part metadata and the RPC envelope.
+pub const MAX_MEDIA_BYTES: usize = MAX_FRAME_BYTES - 128 * 1024;
 pub use dto::*;
 
 use serde::{Deserialize, Serialize};
