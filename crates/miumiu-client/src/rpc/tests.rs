@@ -561,3 +561,183 @@ async fn rejects_oversize_before_reading_body_or_writing_header_and_rejects_trai
     assert!(postcard::to_allocvec(&RawJson(vec![255])).is_err());
     assert!(postcard::from_bytes::<RawJson>(&[1, 255]).is_err());
 }
+
+use tokio::{
+    io::{duplex, DuplexStream},
+    time::{timeout, Duration},
+};
+
+async fn handshake(server: &mut DuplexStream, protocol_version: u32, root: &str) {
+    assert!(
+        matches!(read_frame(server).await.unwrap(), ClientFrame::Hello { protocol_version: PROTOCOL_VERSION, data_root } if data_root == "root")
+    );
+    write_frame(
+        server,
+        &ServerFrame::HelloAck {
+            protocol_version,
+            data_root: root.into(),
+            pid: 3,
+            phase: CorePhase::Ready,
+        },
+    )
+    .await
+    .unwrap();
+}
+
+async fn pair() -> (RpcClient, DuplexStream) {
+    let (stream, mut server) = duplex(64);
+    let (client, _) = tokio::join!(
+        RpcClient::connect(stream, "root"),
+        handshake(&mut server, PROTOCOL_VERSION, "root")
+    );
+    (client.unwrap(), server)
+}
+
+#[tokio::test]
+async fn rejects_wrong_version_and_data_root() {
+    for (version, root) in [(0, "root"), (PROTOCOL_VERSION, "foreign")] {
+        let (stream, mut server) = duplex(64);
+        let (client, _) = tokio::join!(
+            RpcClient::connect(stream, "root"),
+            handshake(&mut server, version, root)
+        );
+        assert!(matches!(client, Err(RpcError::InvalidInput(_))));
+    }
+}
+
+async fn next(server: &mut DuplexStream) -> ClientFrame {
+    timeout(Duration::from_secs(2), read_frame(server))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn replies_can_arrive_out_of_order_and_dropped_requests_cancel_once() {
+    let (client, mut server) = pair().await;
+    let mut first = Box::pin(client.request(Request::ListSessions));
+    let mut second = Box::pin(client.request(Request::ReadLayout));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut second).is_pending());
+    let ClientFrame::Request { id: a, .. } = next(&mut server).await else {
+        panic!()
+    };
+    let ClientFrame::Request { id: b, .. } = next(&mut server).await else {
+        panic!()
+    };
+    assert_ne!(a, b);
+    write_frame(
+        &mut server,
+        &ServerFrame::Response {
+            id: b,
+            result: Ok(Response::Revision(7)),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(second.await, Ok(Response::Revision(7))));
+    drop(first);
+    assert!(matches!(next(&mut server).await, ClientFrame::Cancel {id} if id == a));
+    drop(client);
+    assert_eq!(
+        read_frame::<ServerFrame>(&mut server)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::UnexpectedEof
+    );
+}
+
+#[tokio::test]
+async fn stalled_consumer_leaves_control_live_and_drop_unsubscribes() {
+    let (client, mut server) = pair().await;
+    let mut stream = client
+        .subscribe(StreamTopic::InboxWatch { from: None })
+        .unwrap();
+    let ClientFrame::Subscribe { stream_id, .. } = next(&mut server).await else {
+        panic!()
+    };
+    assert!(futures::poll!(Box::pin(stream.recv())).is_pending());
+    assert!(futures::poll!(Box::pin(stream.recv())).is_pending());
+    assert!(
+        matches!(next(&mut server).await, ClientFrame::StreamCredit {stream_id:s,permits:1} if s==stream_id)
+    );
+    let item = StreamEvent::Inbox(crate::Frame {
+        era: "e".into(),
+        cursor: 1,
+        previous: None,
+        data: InboxUpdate {
+            gates: vec![],
+            hints: Default::default(),
+        },
+    });
+    write_frame(&mut server, &ServerFrame::StreamItem { stream_id, item })
+        .await
+        .unwrap();
+    let mut control = Box::pin(client.request(Request::StopTurn {
+        session_id: Uuid::nil(),
+    }));
+    assert!(futures::poll!(&mut control).is_pending());
+    let ClientFrame::Request {
+        id,
+        body: Request::StopTurn { .. },
+    } = next(&mut server).await
+    else {
+        panic!("unexpected extra credit")
+    };
+    write_frame(
+        &mut server,
+        &ServerFrame::Response {
+            id,
+            result: Ok(Response::Unit),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        timeout(Duration::from_secs(2), control).await.unwrap(),
+        Ok(Response::Unit)
+    ));
+    assert!(matches!(
+        stream.recv().await,
+        Ok(Some(StreamEvent::Inbox(_)))
+    ));
+    drop(stream);
+    assert!(
+        matches!(next(&mut server).await,ClientFrame::Unsubscribe{stream_id:s} if s==stream_id)
+    );
+}
+
+#[tokio::test]
+async fn disconnect_fails_ambiguous_and_pending_writes_without_retry() {
+    let (client, mut server) = pair().await;
+    let mut first = Box::pin(client.request(Request::ClearMemory));
+    let mut second = Box::pin(client.request(Request::SkipSetup));
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut second).is_pending());
+    assert!(matches!(
+        next(&mut server).await,
+        ClientFrame::Request {
+            body: Request::ClearMemory,
+            ..
+        }
+    ));
+    assert!(matches!(
+        next(&mut server).await,
+        ClientFrame::Request {
+            body: Request::SkipSetup,
+            ..
+        }
+    ));
+    drop(server);
+    timeout(Duration::from_secs(2), client.closed())
+        .await
+        .unwrap();
+    for reply in [
+        first.await,
+        second.await,
+        client.request(Request::ClearMemory).await,
+    ] {
+        assert!(matches!(reply, Err(RpcError::Unavailable(_))));
+    }
+}

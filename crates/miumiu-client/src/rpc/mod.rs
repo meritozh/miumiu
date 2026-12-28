@@ -1,9 +1,11 @@
 //! Private, versioned desktop ↔ core protocol. No implicit retries.
 //! Postcard is positional. Even an optional field must occupy its slot.
+mod client;
 mod codec;
 mod dto;
 
 pub use crate::MAX_FRAME_BYTES;
+pub use client::{RpcClient, RpcStream};
 pub use codec::{read_frame, write_frame};
 pub use dto::*;
 
@@ -272,3 +274,8 @@ pub enum StreamEndReason {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(unix)]
+mod spawn;
+#[cfg(unix)]
+pub use spawn::{spawn_helper, SpawnedCore};
