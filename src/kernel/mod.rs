@@ -135,6 +135,21 @@ impl Kernel {
     pub async fn open(&self, open: OpenSession) -> Result<SessionId> {
         self.supervisor.running()?;
         let id = SessionId(Uuid::now_v7());
+        let head = Self::chat_head(&self.drivers, open, id, None)?;
+        self.writer.commit(vec![ChangeSet::open(&head)]).await?;
+        Ok(id)
+    }
+
+    fn chat_head(
+        drivers: &Drivers,
+        open: OpenSession,
+        id: SessionId,
+        source: Option<(&SessionSpec, Seq)>,
+    ) -> Result<SessionHead> {
+        let epoch = match source {
+            Some((parent, _)) => parent.epoch.checked_add(1).ok_or(HeadError::InvalidEpoch)?,
+            None => 1,
+        };
         let spec = SessionSpec {
             id,
             session_root: id,
@@ -145,13 +160,11 @@ impl Kernel {
             mode_ceiling: open.mode,
             features: open.features,
             model: open.model,
-            forked_from: None,
-            epoch: 1,
+            forked_from: source.map(|(parent, at)| (parent.id, at)),
+            epoch,
             visible_from: 1,
         };
-        let head = Self::open_head(&self.drivers, spec, open.system, open.owner_card)?;
-        self.writer.commit(vec![ChangeSet::open(&head)]).await?;
-        Ok(id)
+        Self::open_head(drivers, spec, open.system, open.owner_card)
     }
 
     fn open_head(
@@ -210,7 +223,18 @@ impl Kernel {
     }
 
     pub async fn fork(&self, session: SessionId, at: Seq) -> Result<SessionId> {
-        self.mailbox(session).await?.fork(at).await
+        self.mailbox(session).await?.fork(at, None).await
+    }
+
+    /// Change agent, model, workspace or ceiling only by explicitly
+    /// freezing a new head in a new cache lineage.
+    pub async fn fork_with(
+        &self,
+        session: SessionId,
+        at: Seq,
+        open: OpenSession,
+    ) -> Result<SessionId> {
+        self.mailbox(session).await?.fork(at, Some(open)).await
     }
 
     pub async fn purge(

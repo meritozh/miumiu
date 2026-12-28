@@ -104,13 +104,24 @@ fn active(db: &ReadView, id: SessionId, state: &SessionState) -> Result<bool> {
 
 /// Fork only at a closed turn boundary. In particular, never copy a dangling
 /// tool proposal into a new request or revive a withdrawn prefix.
-pub(super) fn fork(db: &ReadView, id: SessionId, at: Seq) -> Result<(SessionId, Vec<ChangeSet>)> {
+pub(super) fn fork(
+    db: &ReadView,
+    id: SessionId,
+    at: Seq,
+    drivers: &super::Drivers,
+    open: Option<super::OpenSession>,
+) -> Result<(SessionId, Vec<ChangeSet>)> {
     let head = db.head(id)?.ok_or(Error::NotFound)?;
     if head.spec().visible_from != 1 || at > db.session_tip(id)?.ok_or(Error::NotFound)?.1 {
         return Err(Rejection::InvalidInput.into());
     }
     let fork = SessionId(Uuid::now_v7());
-    let mut batch = vec![ChangeSet::open(&head.fork(fork, at))];
+    let branch = match open {
+        Some(open) => super::Kernel::chat_head(drivers, open, fork, Some((head.spec(), at)))?,
+        None => head.fork(fork, at),
+    };
+    let epoch = branch.spec().epoch;
+    let mut batch = vec![ChangeSet::open(&branch)];
     let mut records = Vec::new();
     let mut mode = None;
     for record in db.records(id, 0).take(at as usize) {
@@ -127,7 +138,7 @@ pub(super) fn fork(db: &ReadView, id: SessionId, at: Seq) -> Result<(SessionId, 
         if !matches!(turn.state, TurnState::Ended(_)) || !turn.claims.is_empty() {
             return Err(Rejection::Busy.into());
         }
-        mode = SessionState::mode_at(&records)?.or(mode);
+        mode = SessionState::mode_at(epoch, &records)?.or(mode);
         let version = batch.len() as u64;
         batch.push(ChangeSet {
             session: fork,
@@ -149,7 +160,7 @@ pub(super) fn fork(db: &ReadView, id: SessionId, at: Seq) -> Result<(SessionId, 
         });
     }
     // A verdict resolving an earlier unknown effect can follow TurnEnd.
-    // Such audit-only suffixes are safe, but an open turn is never copied.
+    // These and idle mode changes are safe. An open turn is never copied.
     if !records.is_empty()
         && records.iter().all(|r| {
             matches!(
@@ -164,7 +175,7 @@ pub(super) fn fork(db: &ReadView, id: SessionId, at: Seq) -> Result<(SessionId, 
         })
     {
         let tail = batch.last_mut().unwrap();
-        tail.state.mode = SessionState::mode_at(&records)?.or(mode);
+        tail.state.mode = SessionState::mode_at(epoch, &records)?.or(mode);
         tail.state.seq = records.last().unwrap().seq;
         tail.entries.extend(records);
     }

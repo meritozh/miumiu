@@ -671,7 +671,10 @@ fn mode_changes_are_owner_only_idle_and_bounded_and_bind_receipts() {
     assert!(view.state.grants.is_empty());
     assert_eq!(view.mode(), plan);
     assert_eq!(view.head.spec.mode_ceiling, ceiling);
-    assert_eq!(SessionState::mode_at(&view.window), Ok(Some(plan)));
+    assert_eq!(
+        SessionState::mode_at(view.head.spec.epoch, &view.window),
+        Ok(Some(plan))
+    );
     assert_eq!(
         decide(&view, Command::Submit(input(1, WhenBusy::Reject)), &env()),
         Err(Rejection::Conflict)

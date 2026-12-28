@@ -233,3 +233,46 @@ async fn previews_list_live_blockers_and_unresolved_effects_prevent_purge() {
     );
     kernel.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn cold_fork_rebinds_the_head_without_reviving_a_previous_epochs_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let kernel = Kernel::start(
+        mmdb::Store::create(dir.path().join("store")).unwrap(),
+        drivers(dir.path(), MockModel::default()),
+    )
+    .unwrap();
+    let id = kernel.open(chat(dir.path())).await.unwrap();
+    kernel
+        .change_mode(id, EffectiveMode::default())
+        .await
+        .unwrap();
+    let mut limited = control::required(dir.path());
+    limited.model.id = "another model".into();
+    limited.project = Some("project".into());
+    let ceiling = limited.mode;
+    let branch = kernel.fork_with(id, 1, limited).await.unwrap();
+    let head = kernel.head(branch).await.unwrap();
+    assert_eq!(head.head.spec.epoch, 2);
+    assert_eq!(head.head.spec.session_root, branch);
+    assert_eq!(head.head.spec.forked_from, Some((id, 1)));
+    assert_eq!(head.head.spec.model.id, "another model");
+    assert_eq!(head.head.spec.project.as_deref(), Some("project"));
+    assert_eq!(head.mode, ceiling);
+    assert_eq!(kernel.head(id).await.unwrap().head.spec.epoch, 1);
+    let warm = kernel.fork(branch, 1).await.unwrap();
+    assert_eq!(kernel.head(warm).await.unwrap().mode, ceiling);
+    assert!(matches!(
+        kernel.change_mode(warm, EffectiveMode::default()).await,
+        Err(Error::Rejected(Rejection::Denied))
+    ));
+    let external = kernel
+        .fork_with(id, 1, external::expert(dir.path()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        kernel.head(external).await.unwrap().head.spec.agent,
+        AgentRef::External { .. }
+    ));
+    kernel.shutdown().await.unwrap();
+}

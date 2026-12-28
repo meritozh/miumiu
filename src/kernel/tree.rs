@@ -41,7 +41,7 @@ pub(super) enum Next {
 }
 
 enum Action {
-    Fork(Seq, Reply<SessionId>),
+    Fork(Seq, Option<Box<super::OpenSession>>, Reply<SessionId>),
     Purge(Option<PreviewDigest>, Reply<PurgeReport>),
     ChangeMode(EffectiveMode, Reply<()>),
     Stop(Reply<()>),
@@ -79,8 +79,9 @@ impl Mailbox {
         rx.await.map_err(|_| Error::Stopped)?
     }
 
-    pub async fn fork(&self, at: Seq) -> Result<SessionId> {
-        self.request(|reply| Action::Fork(at, reply)).await
+    pub async fn fork(&self, at: Seq, open: Option<super::OpenSession>) -> Result<SessionId> {
+        self.request(|reply| Action::Fork(at, open.map(Box::new), reply))
+            .await
     }
 
     pub async fn purge(&self, confirm: Option<PreviewDigest>) -> Result<PurgeReport> {
@@ -243,8 +244,12 @@ impl Tree {
                 Action::Answer(gate, revision, answer, reply) => {
                     let _ = reply.send(self.answer(id, gate, revision, answer).await);
                 }
-                Action::Fork(at, reply) => {
-                    let batch = self.reader.read(move |db| history::fork(db, id, at)).await;
+                Action::Fork(at, open, reply) => {
+                    let drivers = self.drivers.clone();
+                    let batch = self
+                        .reader
+                        .read(move |db| history::fork(db, id, at, &drivers, open.map(|o| *o)))
+                        .await;
                     let result = match batch {
                         Ok((fork, batch)) => self.writer.commit(batch).await.map(|_| fork),
                         Err(error) => Err(error),
@@ -340,7 +345,7 @@ impl Action {
             Self::Submit(_, tx) => {
                 let _ = tx.send(Err(error));
             }
-            Self::Fork(_, tx) => {
+            Self::Fork(.., tx) => {
                 let _ = tx.send(Err(error));
             }
             Self::Purge(_, tx) => {

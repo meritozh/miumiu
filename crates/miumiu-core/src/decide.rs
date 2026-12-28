@@ -258,9 +258,18 @@ pub enum Rejection {
     Overflow,
 }
 
+#[derive(Serialize, Deserialize)]
+struct ModeChange {
+    epoch: HeadEpoch,
+    mode: EffectiveMode,
+}
+
 impl SessionState {
     /// A fork inherits the mode at its cut, never a later change.
-    pub fn mode_at(records: &[Record]) -> Result<Option<EffectiveMode>, Rejection> {
+    pub fn mode_at(
+        epoch: HeadEpoch,
+        records: &[Record],
+    ) -> Result<Option<EffectiveMode>, Rejection> {
         records
             .iter()
             .rev()
@@ -268,10 +277,13 @@ impl SessionState {
                 Entry::Context {
                     kind: ContextKind::ModeChanged,
                     text,
-                } => Some(serde_json::from_str(text).map_err(|_| Rejection::InvalidInput)),
+                } => Some(
+                    serde_json::from_str::<ModeChange>(text).map_err(|_| Rejection::InvalidInput),
+                ),
                 _ => None,
             })
             .transpose()
+            .map(|change| change.filter(|c| c.epoch == epoch).map(|c| c.mode))
     }
 }
 
@@ -459,7 +471,11 @@ impl<'a> Decision<'a> {
             self.view.state.last_turn,
             Entry::Context {
                 kind: ContextKind::ModeChanged,
-                text: serde_json::to_string(&mode).expect("typed effective mode"),
+                text: serde_json::to_string(&ModeChange {
+                    epoch: spec.epoch,
+                    mode,
+                })
+                .expect("typed effective mode"),
             },
         )
     }
