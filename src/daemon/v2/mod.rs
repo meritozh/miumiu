@@ -1,7 +1,9 @@
 //! API 3. Router construction is separate from the listener and lifecycle.
 //! Only the setup router is valid before acquiring the kernel lease.
 mod control;
+mod input;
 mod projects;
+mod sessions;
 mod view;
 
 use super::{
@@ -69,6 +71,7 @@ pub fn router(app: App) -> anyhow::Result<Router> {
         .merge(control::routes())
         .merge(projects::routes())
         .layer(DefaultBodyLimit::max(1024 * 1024))
+        .merge(sessions::routes())
         .with_state(app.clone());
     protect(app.paths(), routes, "ok")
 }

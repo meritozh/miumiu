@@ -246,3 +246,150 @@ async fn project_and_layout_cas_survive_two_writers_and_recreation() {
     conflict(a.delete_layout(first.revision).await, Some(second.revision));
     server.shutdown().await;
 }
+
+use uuid::Uuid;
+
+fn input(text: &str) -> wire::Input {
+    wire::Input {
+        receipt_id: Uuid::new_v4(),
+        parts: vec![wire::InputPart::Text {
+            text: text.to_owned(),
+        }],
+        reply_to: None,
+        when_busy: wire::WhenBusy::Queue,
+        self_contained: false,
+    }
+}
+
+#[tokio::test]
+async fn frozen_media_and_history_survive_a_fork_and_digest_confirmed_purge() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use miumiu_core::{permission::InteractionMode, session::SessionId};
+    let server = Server::start([vec![Mock::reasoning("private"), Mock::text("seen")]]).await;
+    let (a, b) = (&server.a, &server.b);
+    let id = a.open(&wire::Open::default()).await.unwrap();
+    b.set_title(id, Some("Original".into())).await.unwrap();
+    assert_eq!(
+        a.sessions().await.unwrap()[0].title.as_deref(),
+        Some("Original")
+    );
+    let mut msg = input("look");
+    msg.parts.push(wire::InputPart::Image {
+        base64: STANDARD.encode("not an image"),
+    });
+    assert!(matches!(
+        a.input(id, &msg).await,
+        Err(wire::Error::Http { status: 400, .. })
+    ));
+    let png="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZnQAAAAASUVORK5CYII=";
+    msg.parts[1] = wire::InputPart::Image { base64: png.into() };
+    let receipt = a.input(id, &msg).await.unwrap();
+    assert_eq!(receipt, wire::Receipt::Accepted { seq: 1 });
+    assert_eq!(b.input(id, &msg).await.unwrap(), receipt);
+    let mut watch = server.app.kernel().watch(SessionId(id), None);
+    let end = timeout(Duration::from_secs(8), async {
+        loop {
+            let page = watch.next().await.unwrap();
+            if page
+                .records
+                .iter()
+                .any(|r| matches!(r.entry, miumiu_core::entry::Entry::TurnEnd { .. }))
+            {
+                break page.through;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let latest = b
+        .history(
+            id,
+            &wire::HistoryQuery {
+                before: None,
+                limit: Some(1),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(latest.before, Some(end));
+    let older = b
+        .history(
+            id,
+            &wire::HistoryQuery {
+                before: latest.before,
+                limit: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(older.entries.len() as u64, end - 1);
+    assert!(!serde_json::to_string(&older).unwrap().contains("private"));
+    let wire::Content::Input { parts, .. } = &older.entries[0].content else {
+        panic!("missing input")
+    };
+    let wire::Part::Media { blob, mime } = &parts[1] else {
+        panic!("missing image")
+    };
+    assert_eq!(mime, "image/png");
+    let bytes = STANDARD.decode(png).unwrap();
+    assert_eq!(a.blob(id, blob).await.unwrap(), bytes);
+    let other = b.open(&wire::Open::default()).await.unwrap();
+    assert!(matches!(
+        b.blob(other, blob).await,
+        Err(wire::Error::Http { status: 404, .. })
+    ));
+    let stale = b.preview_purge(id).await.unwrap();
+    let fork = wire::Open {
+        fork: Some(wire::Fork {
+            session: id,
+            at: end,
+        }),
+        options: None,
+    };
+    let branch = b.open(&fork).await.unwrap();
+    let project = a
+        .create_project(&wire::CreateProjectRequest {
+            name: "moved".into(),
+            workspace_root: Some(server._dir.path().to_string_lossy().into_owned()),
+            instructions: None,
+        })
+        .await
+        .unwrap();
+    let moved = b
+        .open(&wire::Open {
+            options: Some(wire::Options {
+                project_id: Some(project.project.id.clone()),
+                ..Default::default()
+            }),
+            ..fork.clone()
+        })
+        .await
+        .unwrap();
+    let new_head = b.session(moved).await.unwrap().head;
+    assert_eq!(new_head.project_id, Some(project.project.id));
+    assert_eq!(new_head.epoch, 2);
+    assert_eq!(
+        new_head.workspace_root,
+        server._dir.path().canonicalize().unwrap().to_string_lossy()
+    );
+    let mode = wire::Mode {
+        runtime: None,
+        interaction: Some(InteractionMode::Plan),
+    };
+    a.change_mode(id, &mode).await.unwrap();
+    assert_eq!(
+        b.session(id).await.unwrap().mode.interaction,
+        InteractionMode::Plan
+    );
+    assert_eq!(b.session(branch).await.unwrap().head.forked_from, fork.fork);
+    conflict(a.purge(id, stale.digest).await, None);
+    let current = b.preview_purge(id).await.unwrap();
+    assert!(current.forks.contains(&branch));
+    assert!(a.purge(id, current.digest).await.unwrap().purged);
+    assert!(matches!(
+        b.input(id, &msg).await,
+        Err(wire::Error::Http { status: 410, .. })
+    ));
+    assert_eq!(a.blob(branch, blob).await.unwrap(), bytes);
+    server.shutdown().await;
+}

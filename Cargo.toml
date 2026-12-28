@@ -108,6 +108,7 @@ dirs = "7"
 nix = { version = "0.32", features = ["signal", "process"] }
 libc = "0.2"
 base64 = "0.23"
+infer = { version = "0.22", default-features = false }
 tempfile = "3"
 
 # Native desktop (macOS-only; enabled by `--features desktop`)
