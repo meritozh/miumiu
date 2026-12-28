@@ -364,3 +364,53 @@ fn seed_routes(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_chat_route_update_sets_chat_and_preserves_an_independent_general_route() {
+        let mut empty = json!({});
+        apply_chat_route_update(
+            empty.as_object_mut().unwrap(),
+            &ModelRouteRequest {
+                provider: "openai".into(),
+                model: "m1".into(),
+                reasoning_effort: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            empty["routing"],
+            json!({
+                "chat": { "provider": "openai", "model": "m1" },
+                "general": { "provider": "openai", "model": "m1" },
+            })
+        );
+
+        let mut llm = json!({
+            "routing": {
+                "chat": { "provider": "openai", "model": "old" },
+                "general": { "provider": "anthropic", "model": "claude" }
+            }
+        });
+        apply_chat_route_update(
+            llm.as_object_mut().unwrap(),
+            &ModelRouteRequest {
+                provider: "codex".into(),
+                model: "new-chat".into(),
+                reasoning_effort: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            llm["routing"]["chat"],
+            json!({ "provider": "codex", "model": "new-chat" })
+        );
+        assert_eq!(
+            llm["routing"]["general"],
+            json!({ "provider": "anthropic", "model": "claude" })
+        );
+    }
+}

@@ -7,7 +7,7 @@ use miumiu_core::{
     session::{ReceiptId, Seq, SessionId},
 };
 
-async fn turn(kernel: &Kernel, id: SessionId, after: Seq, question: &str) -> Seq {
+pub(super) async fn turn(kernel: &Kernel, id: SessionId, after: Seq, question: &str) -> Seq {
     let input = Submission {
         receipt: ReceiptId(Uuid::now_v7()),
         author: Author::Owner,

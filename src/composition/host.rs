@@ -181,3 +181,6 @@ pub(crate) async fn connect_mcp_batch(
     }
     connected
 }
+
+#[cfg(test)]
+mod tests;

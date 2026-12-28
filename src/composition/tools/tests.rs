@@ -368,3 +368,38 @@ async fn skill_instructions_and_delegation_follow_the_session_grant() {
         .contains("child response"));
     kernel.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn runtime_profile_cannot_grant_an_unconfined_shell() {
+    let temp = tempfile::tempdir().unwrap();
+    let spec = session(temp.path());
+    let missing = ProcessPolicy::probe("/nonexistent/sandbox-exec".into(), Vec::new()).await;
+    for (processes, confined) in [(missing, false), (ProcessPolicy::default(), true)] {
+        let policy =
+            Sandbox::protecting(spec.cwd.clone(), Default::default(), &[], &[], processes).unwrap();
+        let registry = Arc::new(ToolRegistry::new());
+        let (host, _) = session_tools(registry.clone(), policy, &[]).unwrap();
+        let offers = host.snapshot(&spec).unwrap();
+        assert_eq!(
+            offers.iter().any(|t| t.definition.name == "shell"),
+            confined
+        );
+        for name in ["read", "write", "delegate"] {
+            assert!(offers.iter().any(|t| t.definition.name == name), "{name}");
+        }
+        for tool in offers {
+            use miumiu_core::tool::ApprovalClass;
+            let name = tool.definition.name;
+            let expected = match name.as_str() {
+                "write" | "edit" => ApprovalClass::WorkspaceEdit,
+                "delegate" => ApprovalClass::Child,
+                _ => ApprovalClass::Command,
+            };
+            assert_eq!(tool.effect.approval, expected, "{name}");
+            assert_eq!(
+                registry.distillable(&name),
+                matches!(name.as_str(), "web_fetch" | "web_search")
+            );
+        }
+    }
+}

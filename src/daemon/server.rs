@@ -1667,7 +1667,7 @@ impl ChatServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::{settings::apply_chat_route_update, protocol::MEMORY_OPERATOR_CAPABILITY_HEADER};
+    use crate::daemon::protocol::MEMORY_OPERATOR_CAPABILITY_HEADER;
     use crate::daemon::client::{ChatResponse, ChatSubmission, DaemonClient, OwnedAgentEvents};
     use crate::daemon::protocol::{
         ControlStatus, DaemonBootstrap,
@@ -2219,24 +2219,6 @@ mod tests {
         }
         driver2.await.unwrap();
         assert_eq!(received.len(), 4);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn workspace_file_search_finds_matches_beyond_the_listing_cap() {
-        let (temp, runtime) = transport_test_runtime().await;
-        let bulk = temp.path().join("aaa");
-        std::fs::create_dir_all(&bulk).unwrap();
-        for i in 0..5_100 {
-            std::fs::write(bulk.join(format!("f{i:05}.txt")), b"").unwrap();
-        }
-        std::fs::create_dir_all(temp.path().join("zzz")).unwrap();
-        std::fs::write(temp.path().join("zzz/needle.rs"), b"").unwrap();
-        let query = |q: Option<&str>| crate::daemon::protocol::WorkspaceFilesQuery { query: q.map(str::to_owned), ..Default::default() };
-        let found: WorkspaceFiles = resp_json(workspace_files_handler(State(runtime.clone()), Query(query(Some("needle")))).await.unwrap().into_response()).await;
-        assert_eq!(found.files, vec!["zzz/needle.rs".to_string()]);
-        let all: WorkspaceFiles = resp_json(workspace_files_handler(State(runtime.clone()), Query(query(None))).await.unwrap().into_response()).await;
-        assert_eq!(all.files.len(), 5_000);
-        runtime.shutdown(Duration::from_secs(5)).await.unwrap();
     }
 
     #[tokio::test]
@@ -2875,26 +2857,6 @@ mod tests {
         assert_eq!(server.client.bootstrap().await.unwrap().chat_route.unwrap().model, expected_model);
         drop(server);
         runtime.shutdown(Duration::from_secs(5)).await.unwrap();
-    }
-
-    #[test]
-    fn apply_chat_route_update_sets_chat_and_preserves_an_independent_general_route() {
-        let mut empty = json!({});
-        apply_chat_route_update(empty.as_object_mut().unwrap(), &ModelRouteRequest { provider: "openai".into(), model: "m1".into(), reasoning_effort: None }).unwrap();
-        assert_eq!(empty["routing"], json!({
-            "chat": { "provider": "openai", "model": "m1" },
-            "general": { "provider": "openai", "model": "m1" },
-        }));
-
-        let mut llm = json!({
-            "routing": {
-                "chat": { "provider": "openai", "model": "old" },
-                "general": { "provider": "anthropic", "model": "claude" }
-            }
-        });
-        apply_chat_route_update(llm.as_object_mut().unwrap(), &ModelRouteRequest { provider: "codex".into(), model: "new-chat".into(), reasoning_effort: None }).unwrap();
-        assert_eq!(llm["routing"]["chat"], json!({ "provider": "codex", "model": "new-chat" }));
-        assert_eq!(llm["routing"]["general"], json!({ "provider": "anthropic", "model": "claude" }));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

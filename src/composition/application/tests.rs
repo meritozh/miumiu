@@ -258,3 +258,5 @@ async fn settings_publish_only_after_reload_and_candidates_use_the_bound_drivers
     assert!(app.session_workspace(Some(Path::new("/"))).is_err());
     app.shutdown().await.unwrap();
 }
+
+mod profiles;
