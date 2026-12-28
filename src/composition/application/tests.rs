@@ -236,3 +236,25 @@ async fn runtime_profile_and_route_trust_limit_builtin_cards_and_exclude_externa
     assert_eq!(model.request_count(), 0);
     limited.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn settings_publish_only_after_reload_and_candidates_use_the_bound_drivers() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = fixture(&dir, config());
+    let app = start(&paths, &MockModel::default()).await;
+    let mut revisions = app.settings_revision();
+    let generation = app.registry().generation();
+    assert!(app.update_settings(|| Err::<(), _>("rejected")).is_err());
+    assert!(!revisions.has_changed().unwrap());
+    app.update_settings(|| app.reload_providers(true)).unwrap();
+    assert_eq!(*revisions.borrow_and_update(), 1);
+    assert!(app.registry().generation() > generation);
+    assert!(app
+        .candidates()
+        .any(|(id, modes)| id == "review" && modes == DriverModes::PlanOnly));
+    assert!(app
+        .session_workspace(Some(Path::new(&paths.state_dir)))
+        .is_err());
+    assert!(app.session_workspace(Some(Path::new("/"))).is_err());
+    app.shutdown().await.unwrap();
+}

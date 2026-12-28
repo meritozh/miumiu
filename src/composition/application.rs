@@ -1,6 +1,7 @@
 //! The daemon's single-store composition. The host owns all background
 //! work. A stream owns a subscription, never the kernel or its lease.
 mod session;
+mod settings;
 
 use super::{
     host::{self, McpRuntimeServices},
@@ -36,6 +37,9 @@ use tokio_util::{
 
 pub struct Composition {
     _guard: DropGuard,
+    paths: RuntimePaths,
+    settings: tokio::sync::watch::Sender<u64>,
+    settings_writer: std::sync::Mutex<()>,
     stop: CancellationToken,
     tasks: TaskTracker,
     kernel: Arc<Kernel>,
@@ -75,6 +79,9 @@ impl Composition {
         let stop = CancellationToken::new();
         let app = Self {
             _guard: stop.clone().drop_guard(),
+            paths: paths.clone(),
+            settings: tokio::sync::watch::channel(0).0,
+            settings_writer: std::sync::Mutex::new(()),
             stop,
             tasks: TaskTracker::new(),
             kernel,

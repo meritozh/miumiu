@@ -5,7 +5,9 @@ use crate::{kernel::OpenSession, llm::types::ProviderId, memory::owner_card};
 use anyhow::{ensure, Context, Result};
 use miumiu_contracts::{harness::BUILTIN, session::ProjectRecord};
 use miumiu_core::{
-    permission::{resolve, Asked, Bound, DriverModes, Reach, Runner, RuntimeMode, RuntimeModes},
+    permission::{
+        resolve, Asked, Bound, DriverModes, EffectiveMode, Reach, Runner, RuntimeMode, RuntimeModes,
+    },
     profiles::KNOWLEDGE_MEMORY,
     session::{AgentRef, Model},
 };
@@ -33,23 +35,13 @@ pub struct SessionOptions<'a> {
 impl Composition {
     pub async fn prepare_session(&self, options: SessionOptions<'_>) -> Result<OpenSession> {
         ensure!(!self.stop.is_cancelled(), "composition is stopping");
-        let cwd = options
-            .workspace
-            .or_else(|| options.project?.workspace_root.as_deref().map(Path::new))
-            .unwrap_or_else(|| self.workspace())
-            .canonicalize()?;
-        ensure!(
-            cwd.is_dir() && !self.sandbox.protects(&cwd),
-            "workspace is unavailable or protected"
-        );
+        let cwd = self.session_workspace(
+            options
+                .workspace
+                .or_else(|| options.project?.workspace_root.as_deref().map(Path::new)),
+        )?;
         let features = self.features.clone();
-        let mode = resolve(
-            options.mode,
-            Bound::ceiling(self.config.max_runtime_mode),
-            self.runner(options.agent)?,
-            Reach::of(&features),
-        )
-        .map_err(|refused| anyhow::anyhow!(refused.reason))?;
+        let mode = self.requested_mode(options.agent, options.mode)?;
         let project = options.project.map(|p| p.id.clone());
         let pinned = match options.agent {
             SessionAgent::External(profile) => {
@@ -93,6 +85,36 @@ impl Composition {
             system,
             owner_card: card,
         })
+    }
+
+    pub fn session_workspace(&self, path: Option<&Path>) -> Result<std::path::PathBuf> {
+        let cwd = path.unwrap_or_else(|| self.workspace()).canonicalize()?;
+        ensure!(
+            cwd.is_dir() && cwd.parent().is_some() && !self.sandbox.protects(&cwd),
+            "workspace is unavailable or protected"
+        );
+        Ok(cwd)
+    }
+
+    pub fn requested_mode(&self, agent: SessionAgent<'_>, asked: Asked) -> Result<EffectiveMode> {
+        resolve(
+            asked,
+            Bound::ceiling(self.config.max_runtime_mode),
+            self.runner(agent)?,
+            Reach::of(&self.features),
+        )
+        .map_err(|refused| anyhow::anyhow!(refused.reason))
+    }
+
+    pub fn candidates(&self) -> impl Iterator<Item = (&str, DriverModes)> {
+        let builtin = self
+            .runner(SessionAgent::Builtin)
+            .expect("builtin mode table");
+        std::iter::once((BUILTIN, builtin.modes)).chain(
+            self.external_modes
+                .iter()
+                .map(|(id, modes)| (id.as_str(), *modes)),
+        )
     }
 
     fn runner(&self, agent: SessionAgent<'_>) -> Result<Runner> {
