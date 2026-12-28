@@ -170,12 +170,11 @@ async fn runtime_profile_and_route_trust_limit_builtin_cards_and_exclude_externa
         .unwrap();
     let open = app.prepare_session(Default::default()).await.unwrap();
     assert_eq!(open.mode.runtime, RuntimeMode::AutoAcceptEdits);
-    let card = open.owner_card.as_deref().unwrap();
-    assert!(card.contains("private owner text") && !card.contains("unrelated knowledge"));
-    let frozen = BlobRef::of(card.as_bytes());
+    assert!(open.disclose_memory);
     let id = app.kernel().open(open).await.unwrap();
     let head = app.kernel().head(id).await.unwrap();
-    assert_eq!(head.head.owner_card, Some(frozen));
+    assert_eq!(head.head.card_facts, [fact.id].into());
+    let frozen = head.head.owner_card.unwrap();
     assert!(app.kernel().blob(id, frozen).await.is_err());
     assert!(app
         .prepare_session(SessionOptions {
@@ -204,7 +203,7 @@ async fn runtime_profile_and_route_trust_limit_builtin_cards_and_exclude_externa
         })
         .await
         .unwrap();
-    assert!(pinned.owner_card.is_none());
+    assert!(!pinned.disclose_memory);
     let external = app
         .prepare_session(SessionOptions {
             agent: SessionAgent::External("review"),
@@ -212,7 +211,7 @@ async fn runtime_profile_and_route_trust_limit_builtin_cards_and_exclude_externa
         })
         .await
         .unwrap();
-    assert!(external.system.is_empty() && external.owner_card.is_none());
+    assert!(external.system.is_empty() && !external.disclose_memory);
     let external_id = app.kernel().fork_with(id, 0, external).await.unwrap();
     let head = app.kernel().head(external_id).await.unwrap().head;
     assert!(head.owner_card.is_none());
@@ -227,7 +226,7 @@ async fn runtime_profile_and_route_trust_limit_builtin_cards_and_exclude_externa
     let limited = start(&paths, &model).await;
     assert_eq!(limited.kernel().memory(fact.id).await.unwrap(), fact);
     let open = limited.prepare_session(Default::default()).await.unwrap();
-    assert!(open.owner_card.is_none());
+    assert!(!open.disclose_memory);
     assert!(!open.system.contains("recalled memories"));
     for profile in ["unknown", "code"] {
         assert!(limited

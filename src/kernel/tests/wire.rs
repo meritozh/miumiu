@@ -49,7 +49,10 @@ async fn m1_both_encoders_keep_the_prefix_across_steps_turns_and_reopen() {
     )
     .unwrap();
     let mut spec = chat(dir.path());
-    spec.owner_card = Some("A frozen card".into());
+    use miumiu_core::alignment::{FactClass, Scope, CARD_HEADER};
+    let fact = kernel.remember(Uuid::now_v7(), FactClass::Personal, Scope::Global, "A frozen card".into()).await.unwrap();
+    let expected = format!("Test instructions\n\n{CARD_HEADER}\n- [stated] ({:08x}) A frozen card (since 1970-01-01)", fact.id.as_u128() as u32);
+    spec.disclose_memory = true;
     spec.model.reasoning_effort = Some(ReasoningEffort::Medium);
     let id = kernel.open(spec).await.unwrap();
     let mut after = 0;
@@ -108,7 +111,7 @@ async fn m1_both_encoders_keep_the_prefix_across_steps_turns_and_reopen() {
             assert_eq!(request.history_len, first.history_len);
             assert_eq!(
                 request.system.as_deref(),
-                Some("Test instructions\n\nA frozen card")
+                Some(expected.as_str())
             );
             assert_eq!(request.model, "mock-model");
             assert_eq!(request.reasoning_effort, Some(ReasoningEffort::Medium));

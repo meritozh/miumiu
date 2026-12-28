@@ -91,7 +91,7 @@ pub struct OpenSession {
     pub features: FeatureSnapshot,
     pub model: Model,
     pub system: String,
-    pub owner_card: Option<String>,
+    pub disclose_memory: bool,
 }
 
 /// Host bindings shared by session creation and serialized mode edits.
@@ -125,6 +125,7 @@ impl ModePolicy {
 
 #[derive(Clone)]
 pub struct Drivers {
+    pub alignment: Arc<dyn miumiu_core::alignment::AlignmentProvider>,
     pub modes: Arc<ModePolicy>,
     /// Only explicitly bound profiles may receive a disclosure.
     pub external: std::collections::BTreeMap<String, Arc<dyn ports::ExternalAgent>>,
@@ -182,12 +183,17 @@ impl Kernel {
     pub async fn open(&self, open: OpenSession) -> Result<SessionId> {
         self.supervisor.running()?;
         let id = SessionId(Uuid::now_v7());
-        let head = Self::chat_head(&self.drivers, open, id, None)?;
-        self.writer.commit(vec![ChangeSet::open(&head)]).await?;
+        let drivers = self.drivers.clone();
+        let (head, visibility) = self.reader.read(move |db| {
+            let head = Self::chat_head(db, &drivers, open, id, None)?;
+            Ok((head, db.visibility_epoch()?))
+        }).await?;
+        self.writer.commit_at(vec![ChangeSet::open(&head)], Some(visibility)).await?;
         Ok(id)
     }
 
     fn chat_head(
+        db: &mmdb::ReadView,
         drivers: &Drivers,
         open: OpenSession,
         id: SessionId,
@@ -201,6 +207,7 @@ impl Kernel {
             id,
             session_root: id,
             kind: SessionKind::Chat,
+            disclose_memory: open.disclose_memory && matches!(open.agent, AgentRef::Builtin { .. }),
             agent: open.agent,
             project: open.project,
             cwd: open.cwd,
@@ -211,14 +218,22 @@ impl Kernel {
             epoch,
             visible_from: 1,
         };
-        Self::open_head(drivers, spec, open.system, open.owner_card)
+        let card = if spec.disclose_memory {
+            let scope = miumiu_core::alignment::CardScope { project: spec.project.clone() };
+            let (facts, basis) = memory::card_facts(db, &scope)?;
+            let lines = drivers.alignment.card(&facts, &scope);
+            Some(miumiu_core::alignment::OwnerCard::freeze(lines, &facts, basis))
+        } else {
+            None
+        };
+        Self::open_head(drivers, spec, open.system, card)
     }
 
     fn open_head(
         drivers: &Drivers,
         spec: SessionSpec,
         system: String,
-        card: Option<String>,
+        card: Option<miumiu_core::alignment::OwnerCard>,
     ) -> Result<SessionHead> {
         let tools = match spec.agent {
             AgentRef::Builtin { .. } => drivers

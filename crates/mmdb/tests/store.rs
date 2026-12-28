@@ -97,6 +97,7 @@ fn head(id: SessionId) -> SessionHead {
         SessionSpec {
             id,
             session_root: id,
+            disclose_memory: false,
             kind: SessionKind::Chat,
             agent: AgentRef::External {
                 profile: "scripted".into(),
@@ -115,7 +116,7 @@ fn head(id: SessionId) -> SessionHead {
         },
         "frozen".into(),
         vec![],
-        Some("card".into()),
+        None,
     )
     .unwrap()
 }

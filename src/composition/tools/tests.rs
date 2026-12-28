@@ -32,6 +32,7 @@ fn session(cwd: &Path) -> SessionSpec {
     SessionSpec {
         id,
         session_root: id,
+        disclose_memory: false,
         kind: SessionKind::Chat,
         agent: AgentRef::Builtin {
             route: "builtin".into(),
@@ -190,6 +191,7 @@ fn start(dir: &Path, host: Arc<SessionToolHost>, model: &MockModel) -> Kernel {
     Kernel::start(
         mmdb::Store::create(dir.join("store")).unwrap(),
         Drivers {
+            alignment: Arc::new(crate::memory::FactCard),
             modes: Arc::new(crate::kernel::ModePolicy {
                 bound: Bound::ceiling(RuntimeMode::FullAccess),
                 builtin: DriverModes::Runtime(RuntimeModes::of(&RuntimeMode::ALL)),
@@ -220,7 +222,7 @@ fn open(spec: SessionSpec) -> OpenSession {
         features: spec.features,
         model: spec.model,
         system: "Test".into(),
-        owner_card: None,
+        disclose_memory: false,
     }
 }
 

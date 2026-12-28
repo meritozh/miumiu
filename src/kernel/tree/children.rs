@@ -60,6 +60,7 @@ impl Tree {
             .attenuate("child", &retained)
             .map_err(|_| Rejection::Denied)?;
         spec.id = id;
+        spec.disclose_memory = false;
         spec.kind = SessionKind::Child {
             parent,
             call: dispatch.intent.call,
@@ -76,7 +77,7 @@ impl Tree {
                 String::new(),
             )
         } else {
-            (request.task, caller.head.system())
+            (request.task, caller.head.instructions().to_owned())
         };
         let head = Kernel::open_head(&self.drivers, spec, system, None)?;
         let env = Supplied {

@@ -264,10 +264,14 @@ impl Tree {
                     let drivers = self.drivers.clone();
                     let batch = self
                         .reader
-                        .read(move |db| history::fork(db, id, at, &drivers, open.map(|o| *o)))
+                        .read(move |db| {
+                            let branch = history::fork(db, id, at, &drivers, open.map(|o| *o))?;
+                            Ok((branch, db.visibility_epoch()?))
+                        })
                         .await;
                     let result = match batch {
-                        Ok((fork, batch)) => self.writer.commit(batch).await.map(|_| fork),
+                        Ok(((fork, batch), visibility)) => self.writer
+                            .commit_at(batch, Some(visibility)).await.map(|_| fork),
                         Err(error) => Err(error),
                     };
                     let _ = reply.send(result);

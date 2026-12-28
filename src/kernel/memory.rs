@@ -73,59 +73,7 @@ impl Kernel {
     /// Only active Owner-tier statements in this session's scope can reach
     /// a provider. Freeze the basis in the same snapshot as the projection.
     pub async fn card_facts(&self, scope: CardScope) -> Result<(Vec<CardFact>, u64)> {
-        self.reader
-            .read(move |db| {
-                let mut facts = Vec::new();
-                let mut after = None;
-                loop {
-                    let page = db.memories(None, after, 100)?;
-                    facts.extend(page.memories.into_iter().filter_map(|item| {
-                        let tier = item.tier.owner()?;
-                        scope.includes(item.class, &item.scope).then_some(CardFact {
-                            id: item.id,
-                            class: item.class,
-                            tier,
-                            scope: item.scope,
-                            statement: item.text,
-                            since_ms: item.revised_at_ms,
-                        })
-                    }));
-                    let Some(next) = page.next else { break };
-                    after = Some(next);
-                }
-                facts.sort_unstable_by_key(|f| (f.class, f.id));
-                Ok((facts, db.change_hints()?.memory.0))
-            })
-            .await
-    }
-
-    /// One snapshot, with distilled and forgotten items excluded before
-    /// taking a bounded set of recent Owner statements. An arbitrary number
-    /// of newer inferences must not crowd the Owner out of this view.
-    pub async fn owner_statements(&self) -> Result<std::collections::BTreeMap<Uuid, String>> {
-        self.reader
-            .read(|db| {
-                let mut after = None;
-                let mut statements = std::collections::BTreeMap::new();
-                loop {
-                    let page = db.memories(Some(FactClass::Personal), after, 100)?;
-                    let remaining = 100 - statements.len();
-                    statements.extend(
-                        page.memories
-                            .into_iter()
-                            .filter(|item| {
-                                item.tier.owner().is_some() && item.scope == Scope::Global
-                            })
-                            .take(remaining)
-                            .map(|item| (item.id, item.text)),
-                    );
-                    if statements.len() == 100 || page.next.is_none() {
-                        return Ok(statements);
-                    }
-                    after = page.next;
-                }
-            })
-            .await
+        self.reader.read(move |db| card_facts(db, &scope)).await
     }
 
     pub async fn memory(&self, id: Uuid) -> Result<Memory> {
@@ -231,4 +179,27 @@ impl Kernel {
             }
         }
     }
+}
+
+pub(super) fn card_facts(db: &mmdb::ReadView, scope: &CardScope) -> Result<(Vec<CardFact>, u64)> {
+    let mut facts = Vec::new();
+    let mut after = None;
+    loop {
+        let page = db.memories(None, after, 100)?;
+        facts.extend(page.memories.into_iter().filter_map(|item| {
+            let tier = item.tier.owner()?;
+            scope.includes(item.class, &item.scope).then_some(CardFact {
+                id: item.id,
+                class: item.class,
+                tier,
+                scope: item.scope,
+                statement: item.text,
+                since_ms: item.revised_at_ms,
+            })
+        }));
+        let Some(next) = page.next else { break };
+        after = Some(next);
+    }
+    facts.sort_unstable_by_key(|f| (f.class, f.id));
+    Ok((facts, db.change_hints()?.memory.0))
 }

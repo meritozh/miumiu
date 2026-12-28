@@ -184,7 +184,7 @@ pub(super) fn fork(
     }
     let fork = SessionId(Uuid::now_v7());
     let branch = match open {
-        Some(open) => super::Kernel::chat_head(drivers, open, fork, Some((head.spec(), at)))?,
+        Some(open) => super::Kernel::chat_head(db, drivers, open, fork, Some((head.spec(), at)))?,
         None => head.fork(fork, at),
     };
     let epoch = branch.spec().epoch;

@@ -59,11 +59,18 @@ impl Composition {
         Self::start_with_providers(paths, ProviderId::ALL.map(providers::mount)).await
     }
 
-    /// The provider connectors are the only substituted component in
-    /// in-process tests. No configuration option selects a mock provider.
+    /// No configuration option selects a mock provider.
     pub(crate) async fn start_with_providers(
         paths: &RuntimePaths,
         providers: impl IntoIterator<Item = (ProviderId, ConnectModel)>,
+    ) -> Result<Self> {
+        Self::start_with_alignment(paths, providers, Arc::new(crate::memory::FactCard)).await
+    }
+
+    async fn start_with_alignment(
+        paths: &RuntimePaths,
+        providers: impl IntoIterator<Item = (ProviderId, ConnectModel)>,
+        alignment: Arc<dyn miumiu_core::alignment::AlignmentProvider>,
     ) -> Result<Self> {
         paths.bootstrap_directories()?;
         let config = host::config(paths)?;
@@ -76,7 +83,7 @@ impl Composition {
         let (tool_host, skills) = session_tools(tools.clone(), sandbox.clone(), &roots)?;
         host::report_diagnostics(&skills);
         let prompts = SessionPrompts::new(&config.standing_orders, &skills.packages)?;
-        let drivers = bindings(&config, &features, &sandbox, &router, tool_host);
+        let drivers = bindings(&config, &features, &sandbox, &router, tool_host, alignment);
         let (kernel, mcp) = start_kernel(paths, &config, &tools, drivers).await?;
         let stop = kernel.host_token();
         let app = Self {
@@ -205,6 +212,7 @@ fn bindings(
     sandbox: &Arc<Sandbox>,
     router: &Arc<LlmRouter>,
     tool_host: crate::tools::host::SessionToolHost,
+    alignment: Arc<dyn miumiu_core::alignment::AlignmentProvider>,
 ) -> Drivers {
     let env = acp::Env {
         vars: std::env::vars_os().collect(),
@@ -227,6 +235,7 @@ fn bindings(
     }
     let windows = router.clone();
     Drivers {
+        alignment,
         modes: Arc::new(ModePolicy {
             bound: Bound::ceiling(config.max_runtime_mode),
             builtin: DriverModes::Runtime(RuntimeModes::of(&[

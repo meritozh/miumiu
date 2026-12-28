@@ -140,10 +140,10 @@ async fn only_completed_visible_evidence_can_change_facts_across_reopen() {
     );
     let items = kernel.memories(None, None, 10).await.unwrap().memories;
     assert_eq!(items.len(), 3);
-    assert_eq!(
-        kernel.owner_statements().await.unwrap(),
-        std::collections::BTreeMap::from([(items[1].id, "owner fact".into())])
-    );
+    let (card, _) = kernel.card_facts(Default::default()).await.unwrap();
+    assert_eq!(card.len(), 1);
+    assert_eq!(card[0].id, items[1].id);
+    assert_eq!(card[0].statement, "owner fact");
     assert_eq!(
         (items[0].text.as_str(), items[0].sources[0].seq),
         ("tea", failed + 1)

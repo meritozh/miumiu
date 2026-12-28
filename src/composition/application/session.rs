@@ -1,7 +1,7 @@
 //! Prepare the host-controlled fields for both open and cold fork. A
 //! transport supplies the selected project and agent, never prompt bytes.
 use super::Composition;
-use crate::{kernel::OpenSession, llm::types::ProviderId, memory::owner_card};
+use crate::{kernel::OpenSession, llm::types::ProviderId};
 use anyhow::{ensure, Result};
 use miumiu_core::{
     agents::BUILTIN,
@@ -63,18 +63,14 @@ impl Composition {
                         reasoning_effort: None,
                     },
                     system: String::new(),
-                    owner_card: None,
+                    disclose_memory: false,
                 });
             }
             SessionAgent::Builtin => None,
             SessionAgent::Pinned { provider, model } => Some((provider, model)),
         };
         let (model, trusted) = self.router.session_binding(pinned)?;
-        let card = if trusted && features.contains_feature_id(KNOWLEDGE_MEMORY) {
-            owner_card(&self.kernel.owner_statements().await?)
-        } else {
-            None
-        };
+        let disclose_memory = trusted && features.contains_feature_id(KNOWLEDGE_MEMORY);
         let system = self.prompts.system(&features, &cwd, options.project);
         Ok(OpenSession {
             agent: AgentRef::Builtin {
@@ -86,7 +82,7 @@ impl Composition {
             features,
             model,
             system,
-            owner_card: card,
+            disclose_memory,
         })
     }
 

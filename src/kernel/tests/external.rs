@@ -37,8 +37,13 @@ pub(super) fn expert(cwd: &Path) -> OpenSession {
     open.agent = AgentRef::External {
         profile: "peer".into(),
     };
-    open.owner_card = Some("private wake".into());
+    open.disclose_memory = true;
     open
+}
+
+async fn private_fact(kernel: &Kernel) {
+    use miumiu_core::alignment::{FactClass, Scope};
+    kernel.remember(Uuid::now_v7(), FactClass::Personal, Scope::Global, "private wake".into()).await.unwrap();
 }
 
 pub(super) fn answer(text: &'static str) -> Prompted {
@@ -54,7 +59,10 @@ async fn a_keyed_brief_and_the_insertion_survive_reopen_without_resending() {
     let path = dir.path().join("store");
     let (drivers, agent) = peer(dir.path(), Script::answering([answer("reviewed")]));
     let kernel = Kernel::start(mmdb::Store::create(&path).unwrap(), drivers).unwrap();
+    private_fact(&kernel).await;
     let id = kernel.open(expert(dir.path())).await.unwrap();
+    let head = kernel.head(id).await.unwrap().head;
+    assert!(!head.spec.disclose_memory && head.owner_card.is_none());
     let request = input("review this", WhenBusy::Reject);
     let receipt = kernel.submit(id, request.clone()).await.unwrap();
     through_turn(&mut kernel.watch(id, None), 1).await;
@@ -291,8 +299,9 @@ async fn an_external_child_sends_only_the_committed_source_pinned_brief() {
         after_write: false,
     };
     let kernel = Kernel::start(store, drivers).unwrap();
+    private_fact(&kernel).await;
     let mut open = control::required(dir.path());
-    open.owner_card = Some("private wake".into());
+    open.disclose_memory = true;
     let id = kernel.open(open).await.unwrap();
     let mut watch = kernel.watch(id, None);
     kernel

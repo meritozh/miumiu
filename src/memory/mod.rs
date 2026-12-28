@@ -1,8 +1,8 @@
-mod card;
+mod fact_card;
 pub(crate) mod distill;
 pub mod paths;
 mod upkeep;
 mod window;
 
-pub use card::owner_card;
+pub use fact_card::FactCard;
 pub use upkeep::MemoryUpkeep;

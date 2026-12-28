@@ -1,9 +1,10 @@
 //! A head is frozen at open. The store keeps only its record and content
 //! addresses. Loading and validating the three blobs happens once per epoch.
+use crate::alignment::{FactId, OwnerCard};
 use crate::{llm::ReasoningEffort, permission::EffectiveMode, FeatureSnapshot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::{collections::BTreeSet, path::PathBuf};
 use uuid::Uuid;
 
 macro_rules! ids {
@@ -63,6 +64,8 @@ pub struct SessionSpec {
     pub cwd: PathBuf,
     pub mode_ceiling: EffectiveMode,
     pub features: FeatureSnapshot,
+    /// Frozen host authorization to disclose personal memory to this route.
+    pub disclose_memory: bool,
     pub model: Model,
     pub forked_from: Option<(SessionId, Seq)>,
     pub epoch: HeadEpoch,
@@ -83,6 +86,8 @@ pub struct HeadRecord {
     pub system: BlobRef,
     pub tools: BlobRef,
     pub owner_card: Option<BlobRef>,
+    pub card_facts: BTreeSet<FactId>,
+    pub basis: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,20 +114,21 @@ impl SessionHead {
         spec: SessionSpec,
         system: String,
         mut tools: Vec<ToolDefinition>,
-        owner_card: Option<String>,
+        card: Option<OwnerCard>,
     ) -> Result<Self, HeadError> {
-        tools.sort_by(|a, b| a.name.cmp(&b.name));
-        if let Some(pair) = tools.windows(2).find(|pair| pair[0].name == pair[1].name) {
-            return Err(HeadError::DuplicateTool(pair[0].name.clone()));
-        }
-        for tool in &mut tools {
-            tool.parameters.sort_all_objects();
-        }
+        Self::canonicalize(&mut tools)?;
+        let owner_card = card
+            .as_ref()
+            .map(OwnerCard::text)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned);
         let record = HeadRecord {
             spec,
             system: BlobRef::of(system.as_bytes()),
             tools: BlobRef::of(&tool_bytes(&tools)),
             owner_card: owner_card.as_ref().map(|s| BlobRef::of(s.as_bytes())),
+            card_facts: card.as_ref().map(|c| c.facts().clone()).unwrap_or_default(),
+            basis: card.as_ref().map_or(0, OwnerCard::basis),
         };
         Ok(Self {
             record,
@@ -132,21 +138,39 @@ impl SessionHead {
         })
     }
 
+    fn canonicalize(tools: &mut [ToolDefinition]) -> Result<(), HeadError> {
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        if let Some(pair) = tools.windows(2).find(|pair| pair[0].name == pair[1].name) {
+            return Err(HeadError::DuplicateTool(pair[0].name.clone()));
+        }
+        for tool in tools {
+            tool.parameters.sort_all_objects();
+        }
+        Ok(())
+    }
+
     pub fn load(
         record: HeadRecord,
         system: String,
         tools: &[u8],
         owner_card: Option<String>,
     ) -> Result<Self, HeadError> {
-        if BlobRef::of(tools) != record.tools {
+        let mut decoded: Vec<ToolDefinition> =
+            serde_json::from_slice(tools).map_err(|_| HeadError::ChangedContent)?;
+        Self::canonicalize(&mut decoded)?;
+        if BlobRef::of(tools) != record.tools
+            || tool_bytes(&decoded) != tools
+            || BlobRef::of(system.as_bytes()) != record.system
+            || owner_card.as_ref().map(|s| BlobRef::of(s.as_bytes())) != record.owner_card
+        {
             return Err(HeadError::ChangedContent);
         }
-        let decoded = serde_json::from_slice(tools).map_err(|_| HeadError::ChangedContent)?;
-        let head = Self::freeze(record.spec.clone(), system, decoded, owner_card)?;
-        if head.record != record {
-            return Err(HeadError::ChangedContent);
-        }
-        Ok(head)
+        Ok(Self {
+            record,
+            system,
+            tools: decoded,
+            owner_card,
+        })
     }
 
     pub fn record(&self) -> &HeadRecord {
@@ -157,6 +181,11 @@ impl SessionHead {
     }
     pub fn tools(&self) -> &[ToolDefinition] {
         &self.tools
+    }
+
+    /// Delegation inherits instructions without the parent's private card.
+    pub fn instructions(&self) -> &str {
+        &self.system
     }
 
     pub fn system(&self) -> String {
@@ -193,7 +222,7 @@ impl SessionHead {
         visible_from: Seq,
         system: String,
         tools: Vec<ToolDefinition>,
-        owner_card: Option<String>,
+        owner_card: Option<OwnerCard>,
     ) -> Result<Self, HeadError> {
         let mut spec = self.spec().clone();
         if visible_from < spec.visible_from {
@@ -223,6 +252,7 @@ pub(crate) fn test_head() -> SessionHead {
         project: None,
         cwd: "/project".into(),
         mode_ceiling: EffectiveMode::default(),
+        disclose_memory: true,
         features: FeatureSnapshot::default(),
         model: Model {
             id: "mock".into(),
@@ -241,7 +271,7 @@ pub(crate) fn test_head() -> SessionHead {
         spec,
         "system".into(),
         vec![tool("z"), tool("a")],
-        Some("card".into()),
+        Some(OwnerCard::freeze(vec!["card".into()], &[], 42)),
     )
     .unwrap()
 }
@@ -267,15 +297,10 @@ mod tests {
         let load = |system: &str, tools: &[u8], card: &str| {
             SessionHead::load(record.clone(), system.into(), tools, Some(card.into()))
         };
-        assert_eq!(load("system", &bytes, "card").unwrap(), head);
-        assert_eq!(
-            load("other", &bytes, "card"),
-            Err(HeadError::ChangedContent)
-        );
-        assert_eq!(
-            load("system", b"[]", "card"),
-            Err(HeadError::ChangedContent)
-        );
+        let card = head.owner_card.as_deref().unwrap();
+        assert_eq!(load("system", &bytes, card).unwrap(), head);
+        assert_eq!(load("other", &bytes, card), Err(HeadError::ChangedContent));
+        assert_eq!(load("system", b"[]", card), Err(HeadError::ChangedContent));
         assert_eq!(
             load("system", &bytes, "other"),
             Err(HeadError::ChangedContent)

@@ -188,6 +188,7 @@ mod tests {
         let session = SessionSpec {
             id,
             session_root: id,
+            disclose_memory: false,
             kind: SessionKind::Chat,
             agent: AgentRef::Builtin {
                 route: "test".into(),

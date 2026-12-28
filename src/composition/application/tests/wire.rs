@@ -52,7 +52,12 @@ async fn m1_frozen_card_and_file_results_survive_edits_and_reopen_on_both_wires(
     fs::write(&note, "first file contents").unwrap();
     let fact = app
         .kernel()
-        .remember(Uuid::now_v7(), FactClass::Personal, Scope::Global, "原始偏好".into())
+        .remember(
+            Uuid::now_v7(),
+            FactClass::Personal,
+            Scope::Global,
+            "原始偏好".into(),
+        )
         .await
         .unwrap();
     let open = app.prepare_session(Default::default()).await.unwrap();
@@ -74,8 +79,16 @@ async fn m1_frozen_card_and_file_results_survive_edits_and_reopen_on_both_wires(
     let app = start(&paths, &model).await;
     turn(app.kernel(), id, second, "再读一次。").await;
     let next = app.prepare_session(Default::default()).await.unwrap();
-    let next_card = next.owner_card.unwrap();
-    assert!(next_card.contains("updated preference") && !next_card.contains("原始偏好"));
+    let original = app.kernel().head(id).await.unwrap().head;
+    let warm = app.kernel().fork(id, None).await.unwrap();
+    let cold = app.kernel().fork_with(id, None, next).await.unwrap();
+    let warm = app.kernel().head(warm).await.unwrap().head;
+    let cold = app.kernel().head(cold).await.unwrap().head;
+    assert_eq!(warm.owner_card, original.owner_card);
+    assert_eq!(warm.basis, original.basis);
+    assert_eq!(cold.card_facts, [fact.id].into());
+    assert!(cold.basis > warm.basis);
+    assert!(cold.owner_card.is_some() && cold.owner_card != warm.owner_card);
     app.shutdown().await.unwrap();
 
     let requests = model.requests();
@@ -109,4 +122,78 @@ async fn m1_frozen_card_and_file_results_survive_edits_and_reopen_on_both_wires(
         assert!(request.cache_scope.is_some());
     }
     check_encoders(&requests);
+}
+
+#[tokio::test]
+async fn a_second_provider_sees_only_eligible_facts_and_cannot_bypass_framing() {
+    use miumiu_core::alignment::{
+        AlignmentProvider, CardChange, CardFact, CardScope, CARD_HEADER, MAX_OWNER_CARD_BYTES,
+    };
+    struct Alternative;
+    impl AlignmentProvider for Alternative {
+        fn card(&self, facts: &[CardFact], scope: &CardScope) -> Vec<String> {
+            assert_eq!(scope.project, None);
+            assert_eq!(facts.len(), 1);
+            vec![
+                format!("custom   {}", facts[0].statement),
+                "界".repeat(MAX_OWNER_CARD_BYTES),
+            ]
+        }
+
+        fn delta(&self, _: &[CardChange]) -> Vec<String> {
+            vec!["custom change".into()]
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let paths = fixture(&dir, config());
+    let model = MockModel::from_stream_turns([
+        vec![Mock::tool_call(
+            "delegate",
+            "delegate",
+            json!({"task":"check"}),
+        )],
+        vec![Mock::text("child result")],
+        vec![Mock::text("done")],
+    ]);
+    let script = model.clone();
+    let connect: ConnectModel = Arc::new(move |_, _| Ok(Arc::new(script.clone())));
+    let app = Composition::start_with_alignment(
+        &paths,
+        [(ProviderId::OpenAi, connect)],
+        Arc::new(Alternative),
+    )
+    .await
+    .unwrap();
+    let kernel = app.kernel();
+    let open = app.prepare_session(Default::default()).await.unwrap();
+    let instructions = open.system.clone();
+    for (class, scope, text) in [
+        (FactClass::Personal, Scope::Global, "private"),
+        (FactClass::Knowledge, Scope::Global, "knowledge"),
+        (
+            FactClass::Project,
+            Scope::Project("other".into()),
+            "project",
+        ),
+    ] {
+        kernel
+            .remember(Uuid::now_v7(), class, scope, text.into())
+            .await
+            .unwrap();
+    }
+    let id = kernel.open(open).await.unwrap();
+    turn(kernel, id, 0, "check").await;
+    let requests = model.requests();
+    assert_eq!(requests.len(), 3);
+    let system = requests[0].system.as_deref().unwrap();
+    assert!(system.ends_with(&format!("{CARD_HEADER}\ncustom private")));
+    assert_eq!(requests[0].system, requests[2].system);
+    let child = requests[1].system.as_deref().unwrap();
+    assert_eq!(child, instructions);
+    assert!(requests[1]
+        .tools
+        .iter()
+        .all(|t| !matches!(t.name.as_str(), "recall" | "zoom" | "remember")));
+    app.shutdown().await.unwrap();
 }

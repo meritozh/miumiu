@@ -62,7 +62,7 @@ fn chat(cwd: &Path) -> OpenSession {
             reasoning_effort: None,
         },
         system: "Test instructions".into(),
-        owner_card: None,
+        disclose_memory: false,
     }
 }
 
@@ -82,6 +82,7 @@ fn drivers(cwd: &Path, model: MockModel) -> Drivers {
     use miumiu_core::permission::{RuntimeMode, RuntimeModes};
     let modes = DriverModes::Runtime(RuntimeModes::of(&RuntimeMode::ALL));
     Drivers {
+        alignment: Arc::new(crate::memory::FactCard),
         modes: Arc::new(ModePolicy {
             bound: Bound::ceiling(RuntimeMode::FullAccess),
             builtin: modes,
