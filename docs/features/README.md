@@ -6,7 +6,7 @@ MiuMiu 是用 Rust 编写的本地个人智能体服务。所有会话、持久�
 
 | 文档 | 内容 |
 | --- | --- |
-| [对话与会话](chat-and-topics.md) | 线性会话、项目工作区、排队与插入指令、编辑与分叉 |
+| [对话与会话](chat-and-sessions.md) | 线性会话、项目工作区、排队与插入指令、编辑与分叉 |
 | [持久上下文与记忆](context-and-memory.md) | MMDB 会话账本、检查点与工作上下文、只读的 `context` 工具、记忆的召回、提炼与过期，你的控制（`/v1/memories`、`miumiu memory`）与清除会话 |
 | [工具与扩展](workflows-and-extensions.md) | 内置工具、Skills、MCP 客户端与子 Agent 委派 |
 | [执行 Harness 与模型路由](harnesses-and-models.md) | `builtin` 与可配置的 ACP 执行驱动、自动路由与交接、LLM Provider 与任务路由、运行预算 |
