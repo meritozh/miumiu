@@ -77,10 +77,14 @@ export function layoutPersistence(
     writing = true;
     try {
       if (reset) {
-        tombstone = (await bridge.deleteLayout(revision)).revision;
+        const removed = await bridge.deleteLayout(revision);
+        if (current !== generation) return;
+        tombstone = removed.revision;
         revision = 0; // After a tombstone, creation again requires absence.
       } else {
-        revision = (await bridge.putLayout(revision, doc)).revision;
+        const updated = await bridge.putLayout(revision, doc);
+        if (current !== generation) return;
+        revision = updated.revision;
         tombstone = 0;
       }
       saved = serialized;
@@ -125,6 +129,9 @@ export function layoutPersistence(
     dispose() {
       generation++;
       readiness = "loading";
+      writing = false;
+      tombstone = revision = 0;
+      saved = null;
       cancelPending();
     },
   };

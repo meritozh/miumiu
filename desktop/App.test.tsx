@@ -2,6 +2,8 @@ import fixture from "../crates/miumiu-client/fixtures/v2.json";
 import { expect, open, test } from "nsh/test";
 
 interface StubOptions {
+  recovery?: boolean;
+  failShutdown?: boolean;
   keymap?: import("nsh").KeymapSection[];
   layoutRequest?: (method: string, path: string, body: Record<string, unknown>) => string;
   needsSetup: boolean;
@@ -61,6 +63,9 @@ function inbox(gates: unknown[], previous: number | null = null, sessions = 1) {
 
 function createNativeStubs(opts: StubOptions) {
   let needsSetup = opts.needsSetup;
+  let generation = 1;
+  const lifecycle: string[] = [];
+  const status = () => JSON.stringify({ generation, phase: needsSetup ? "setup" : "ready" });
   let skippedSetup = false;
   let submittedSetup: Record<string, unknown> | null = null;
   const sentMessages: { sessionId: string; text: string; receiptId: string; whenBusy: string }[] = [];
@@ -122,7 +127,10 @@ function createNativeStubs(opts: StubOptions) {
 
   const layout = (method: string, body = "{}") => {
     const data = JSON.parse(body);
-    if (!opts.layoutRequest) throw new Error(JSON.stringify({ message: "layout absent", code: "NotFound" }));
+    if (!opts.layoutRequest) {
+      if (method === "GET") throw new Error(JSON.stringify({ message: "layout absent", code: "NotFound" }));
+      return JSON.stringify({ revision: data.expectedRevision + 1 });
+    }
     return opts.layoutRequest(method, String(data.expectedRevision), data);
   };
   const writeMemory = (method: string, id: string, raw: string) => {
@@ -171,6 +179,22 @@ function createNativeStubs(opts: StubOptions) {
   return {
     modules: {
       "miumiu/native": {
+        "MiuMiuNative.coreStatus": () => opts.recovery ? JSON.stringify({ generation, phase: "recovery" }) : status(),
+        "MiuMiuNative.resetState": () => {
+          lifecycle.push("reset");
+          needsSetup = true;
+          return status();
+        },
+        "MiuMiuNative.shutdownCore": () => {
+          lifecycle.push("shutdown");
+          if (opts.failShutdown) throw new Error("timeout");
+          return "null";
+        },
+        "MiuMiuNative.restartCore": () => {
+          lifecycle.push("restart");
+          generation++;
+          return status();
+        },
         "MiuMiuNative.setupStatus": () =>
           JSON.stringify({
             needsSetup,
@@ -291,6 +315,7 @@ function createNativeStubs(opts: StubOptions) {
     first, stopped, answers, opened, modes, withdrawals,
     inboxReads: () => inboxReads,
     getSubmittedSetup: () => submittedSetup,
+    lifecycle,
     wasSetupSkipped: () => skippedSetup,
     getSentMessages: () => sentMessages,
     getPurgeDigests: () => purgeDigests,
@@ -1071,4 +1096,54 @@ test("a failed picker shows a localized message without the selected path", asyn
   await app.press("id:attach-btn");
   await app.waitFor("无法添加附件。请检查文件是否可读，并确保图片总大小不超过 15.875 MiB。");
   expect(app.texts().some(text => text.includes("private.png"))).toBe(false);
+});
+
+test("recovery waits for explicit confirmation before returning to setup", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false, recovery: true, locale: "zh-CN" });
+  await app.waitFor("当前版本无法打开已保存的数据");
+  await app.press("id:reset-state-btn");
+  await app.press("id:cancel-reset-btn");
+  expect(stubs.lifecycle).toEqual([]);
+  await app.press("id:reset-state-btn");
+  await app.press("id:confirm-reset-btn");
+  await app.waitFor("id:onboarding-submit-btn");
+  expect(stubs.lifecycle).toEqual(["reset"]);
+});
+
+test("a failed core stays down until restart and ignores late failures", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false });
+  await app.waitFor("id:new-chat-btn");
+  const failure = { phase: "failed", generation: 1, reason: "exit status 1", logPath: "/fixture/run/daemon.log" };
+  await app.host.send("core", failure);
+  await app.waitFor("id:restart-core-btn");
+  expect(app.texts().join(" ")).toContain(failure.reason);
+  expect(app.texts().join(" ")).toContain(failure.logPath);
+  expect(stubs.lifecycle).toEqual([]);
+  await app.press("id:restart-core-btn");
+  await app.waitFor("id:new-chat-btn");
+  await app.host.send("core", failure);
+  expect(app.shows("id:restart-core-btn")).toBe(false);
+  expect(stubs.lifecycle).toEqual(["restart"]);
+  expect(stubs.getLoadedSessions()).toEqual(["sess-1", "sess-1"]);
+});
+
+test("a workspace change restarts the service from the saved banner", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false });
+  await app.waitFor("id:settings-btn");
+  await app.press("id:settings-btn");
+  await app.type("id:settings-workspace-input", "/notes");
+  await app.press("id:save-settings-btn");
+  await app.waitFor("id:settings-restart-btn");
+  await app.press("id:settings-restart-btn");
+  await app.waitFor("id:new-chat-btn");
+  expect(stubs.lifecycle).toEqual(["restart"]);
+});
+
+test("a repeated quit request stops once and quits even on shutdown failure", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false, failShutdown: true });
+  await app.waitFor("id:new-chat-btn");
+  await app.quitRequest();
+  await app.quitRequest();
+  expect(stubs.lifecycle).toEqual(["shutdown"]);
+  expect(app.quit()).toBe(true);
 });

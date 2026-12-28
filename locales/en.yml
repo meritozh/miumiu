@@ -49,6 +49,18 @@ panel:
   reset: "Reset panel"
 
 app:
+  stopping: "Stopping the service…"
+  restarting: "Restarting the service…"
+  restart: "Restart Service"
+  failed: "MiuMiu service stopped"
+  busy: "Another MiuMiu instance is using this data folder. Quit that instance before restarting."
+  failure: "%{reason}\nLog file — %{path}"
+  recovery:
+    title: "This version can’t open your saved data"
+    detail: "You can set the current data aside and start with an empty library. Your configuration and workspace files will stay in place."
+    review: "Review Reset…"
+    confirm: "Move all sessions, projects, layouts and memories to the retired folder? They will no longer appear in MiuMiu."
+    accept: "Move Data and Reset"
   starting: "Starting MiuMiu..."
   crashed:
     title: "MiuMiu Desktop encountered an error"
@@ -220,7 +232,7 @@ settings:
   title: "Settings"
   subtitle: "Appearance, language, default workspace, and provider credentials"
   saved: "Settings saved."
-  savedRestart: "Settings saved. Restart the daemon to apply workspace folder updates."
+  savedRestart: "Settings saved. Restart the service to apply your changes."
   saving: "Saving..."
   save: "Save Settings"
   appearance:

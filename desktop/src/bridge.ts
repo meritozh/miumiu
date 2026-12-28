@@ -8,6 +8,13 @@ import type {
   SubmitSetupRequest, UpdateSettingsRequest, UpdateSettingsResponse,
 } from "./types";
 
+export type CoreStatus = {
+  phase: "idle" | "spawning" | "setup" | "ready" | "recovery" | "draining" | "failed";
+  generation: number;
+  reason: string | null;
+  logPath: string | null;
+};
+
 type Revision = { revision: number };
 type ProjectEdit = { name?: string; workspaceRoot?: string | null; instructions?: string | null };
 type Fork = { session: string; at: number | null };
@@ -36,6 +43,12 @@ function attachmentPart(item: AttachmentRef) {
 }
 
 export const bridge = {
+  coreStatus: () => decode<CoreStatus>(api.coreStatus()),
+  watchCore: (listener: (status: CoreStatus) => void) => api.watchCore(raw => listener(JSON.parse(raw))),
+  shutdownCore: () => api.shutdownCore(),
+  restartCore: () => decode<CoreStatus>(api.restartCore()),
+  resetState: () => decode<CoreStatus>(api.resetState()),
+
   readLayout: () => decode<Revision & { format: string; value: unknown }>(api.readLayout()),
   putLayout: (expectedRevision: number, value: LayoutDoc) =>
     decode<Revision>(api.putLayout(JSON.stringify({ format: LAYOUT_FORMAT, expectedRevision, value }))),

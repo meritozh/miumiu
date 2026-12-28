@@ -9,6 +9,8 @@ import {
   formatReasoningEffort,
   LANGUAGE_SETTINGS,
   language,
+  restartCore,
+  restartRequired,
   saveSettingsPatch,
   settingsSnapshot,
   updateAppearance,
@@ -49,7 +51,7 @@ export function SettingsView() {
   const defaultModelDraft = draftOf((snap) => snap?.chatRoute?.model ?? "");
   const routeDirty = draftOf(() => false);
   const saving = signal(false);
-  const savedBanner = signal<"saved" | "savedRestart" | null>(null);
+  const saved = signal(false);
 
   const handleBrowseWorkspace = async () => {
     const picked = await bridge.pickFolder();
@@ -69,7 +71,7 @@ export function SettingsView() {
   const handleSave = async () => {
     if (saving()) return;
     saving.set(true);
-    savedBanner.set(null);
+    saved.set(false);
     try {
       const patchProviders: Record<string, ProviderSettingsPatch> = {};
       const keys = apiKeyDrafts();
@@ -104,7 +106,7 @@ export function SettingsView() {
       const res = await saveSettingsPatch(savePayload);
       if (res) {
         apiKeyDrafts.set({});
-        savedBanner.set(res.restartRequired ? "savedRestart" : "saved");
+        saved.set(true);
       }
     } finally {
       saving.set(false);
@@ -130,15 +132,16 @@ export function SettingsView() {
           />
         </View>
 
-        <If when={savedBanner()}>
-          {(banner) => (
-            <View
-              testID="settings-status-banner"
-              class="rounded-xl border border-primary/40 bg-primary/10 px-4 py-2.5"
-            >
-              <Text class="text-[13px] text-foreground">{t(`settings.${banner()}`)}</Text>
-            </View>
-          )}
+        <If when={saved() || restartRequired()}>
+          <View testID="settings-status-banner" class="flex-row items-center gap-3 rounded-xl border border-primary/40 bg-primary/10 px-4 py-2.5">
+            <Text class="flex-1 text-[13px] text-foreground">
+              {restartRequired() ? t("settings.savedRestart") : t("settings.saved")}
+            </Text>
+            <If when={restartRequired()}>
+              <Button testID="settings-restart-btn" label={t("app.restart")} onPress={restartCore}
+                class="rounded-lg bg-primary px-3 py-2" textClass="text-[13px] font-medium text-white" />
+            </If>
+          </View>
         </If>
 
         <View class="rounded-2xl border border-border bg-card p-4 gap-3">

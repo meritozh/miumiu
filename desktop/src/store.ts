@@ -2,7 +2,7 @@ import { layoutPersistence } from "./layout/persistence";
 import { defaultLayout, openPanel, togglePanel, visible, type LayoutDoc } from "./layout/doc";
 import { batch, computed, locale, setColorScheme, signal } from "nsh";
 import { setLocale, t } from "nsh/i18n";
-import { bridge } from "./bridge";
+import { bridge, type CoreStatus } from "./bridge";
 import { rpcCode } from "./daemonError";
 import {
   displayTurns, openGates, type Entry, type Gate, type GateCommand, type Hints, type InboxFrame,
@@ -15,7 +15,7 @@ import type {
   SetupProviderOption, UpdateSettingsRequest,
 } from "./types";
 
-export type AppPhase = "loading" | "onboarding" | "ready" | "error";
+export type AppPhase = "stopping" | "restarting" | "failed" | "recovery" | "loading" | "onboarding" | "ready" | "error";
 
 /**
  * A purge the owner is confirming: the session's preview once fetched, and
@@ -550,7 +550,13 @@ export async function submitGate(gate: Gate, command: GateCommand) {
   }
 }
 
+let lifecycle = 0;
+let generation = 0;
+export const service = signal<CoreStatus | null>(null);
+export const restartRequired = signal(false);
+
 export function cleanupStore(): void {
+  lifecycle++;
   persistence.dispose();
   stopElapsedTicker();
   inboxGeneration++;
@@ -562,14 +568,64 @@ export function cleanupStore(): void {
   memoryRead++;
   stopInbox?.();
   stopSession?.();
+  stopInbox = stopSession = undefined;
   queuedDrafts.clear();
 }
 
-export async function initApp(): Promise<void> {
+function failed(status: CoreStatus) {
+  cleanupStore();
+  service.set(status);
+  phase.set("failed");
+}
+
+export function watchCore() {
+  return bridge.watchCore(status => {
+    if (phase() === "stopping" || status.generation < generation) return;
+    generation = status.generation;
+    if (status.phase === "failed") failed(status);
+  });
+}
+
+export async function shutdownCore() {
+  phase.set("stopping");
+  cleanupStore();
+  await bridge.shutdownCore();
+}
+
+export function restartCore() {
+  if (phase() !== "failed" && phase() !== "ready") return;
+  generation++;
+  cleanupStore();
+  void start(bridge.restartCore, "restarting");
+}
+
+export function resetState() {
+  if (phase() === "recovery") void start(bridge.resetState, "loading");
+}
+
+export function initApp() {
+  return start(bridge.coreStatus, "loading");
+}
+
+async function start(open: () => Promise<CoreStatus>, progress: "loading" | "restarting") {
+  const current = ++lifecycle;
   try {
-    phase.set("loading");
+    phase.set(progress);
     bootError.set(null);
+    const status = await open();
+    if (current !== lifecycle) return;
+    generation = status.generation;
+    service.set(status);
+    if (status.phase === "failed") return failed(status);
+    if (status.phase === "recovery") {
+      phase.set("recovery");
+      return;
+    }
+    restartRequired.set(false);
+    toastError.set(null);
+    gates.set([]);
     const launch = await bridge.getLaunchState();
+    if (current !== lifecycle) return;
     applyAppearance(launch.appearance);
     applyLanguage(launch.language);
     batch(() => {
@@ -580,15 +636,17 @@ export async function initApp(): Promise<void> {
       phase.set("onboarding");
       return;
     }
-    await connectAndLoadWorkspace();
+    await connectAndLoadWorkspace(current);
   } catch (err) {
+    if (current !== lifecycle) return;
     bootError.set(err instanceof Error ? err.message : String(err));
     phase.set("error");
   }
 }
 
-export async function connectAndLoadWorkspace(): Promise<void> {
+async function connectAndLoadWorkspace(current: number): Promise<void> {
   const { bootstrap, settings } = await bridge.connectBootstrap();
+  if (current !== lifecycle) return;
   applySharedBootstrap(bootstrap, settings);
   dataRoot.set(bootstrap.dataRoot);
   projects.set(sortProjects(bootstrap.projects));
@@ -599,18 +657,22 @@ export async function connectAndLoadWorkspace(): Promise<void> {
 }
 
 async function finishOnboarding(action: () => Promise<unknown>): Promise<void> {
+  const current = ++lifecycle;
   try {
     phase.set("loading");
     toastError.set(null);
     await action();
   } catch (err) {
+    if (current !== lifecycle) return;
     showError(err);
     phase.set("onboarding");
     return;
   }
+  if (current !== lifecycle) return;
   try {
-    await connectAndLoadWorkspace();
+    await connectAndLoadWorkspace(current);
   } catch (err) {
+    if (current !== lifecycle) return;
     bootError.set(String(err));
     phase.set("error");
   }
@@ -1046,7 +1108,7 @@ export async function updateLanguage(choice: LanguageSetting): Promise<void> {
   const prev = language();
   applyLanguage(choice);
   try {
-    const res = await bridge.updateSettings({ language: choice });
+    const res = await updateSettings({ language: choice });
     settingsRead++;
     settingsSnapshot.set(res.settings);
     applyLanguage(res.settings.language);
@@ -1060,7 +1122,7 @@ export async function updateAppearance(mode: AppearanceMode): Promise<void> {
   const prev = appearance();
   applyAppearance(mode);
   try {
-    const res = await bridge.updateSettings({ appearance: mode });
+    const res = await updateSettings({ appearance: mode });
     settingsRead++;
     settingsSnapshot.set(res.settings);
     applyAppearance(res.settings.appearance);
@@ -1070,11 +1132,17 @@ export async function updateAppearance(mode: AppearanceMode): Promise<void> {
   }
 }
 
+async function updateSettings(input: UpdateSettingsRequest) {
+  const saved = await bridge.updateSettings(input);
+  if (saved.restartRequired) restartRequired.set(true);
+  return saved;
+}
+
 export function saveSettingsPatch(
   input: UpdateSettingsRequest,
 ): Promise<{ restartRequired: boolean } | null> {
   return withErrorToast(async () => {
-    const res = await bridge.updateSettings(input);
+    const res = await updateSettings(input);
     const hasProviderOrRouteUpdate =
       Object.keys(input.providers ?? {}).length > 0 || input.chatRoute !== undefined;
 
@@ -1088,6 +1156,6 @@ export function saveSettingsPatch(
       if (res.settings.language) applyLanguage(res.settings.language);
       if (res.settings.workspaceRoot) workspaceRoot.set(res.settings.workspaceRoot);
     }
-    return { restartRequired: res.restartRequired };
+    return { restartRequired: restartRequired() };
   });
 }

@@ -1,4 +1,5 @@
 import { cleanup, ErrorBoundary, linkedSignal, mount, Scroll, signal, Text, View } from "nsh";
+import { Application } from "nsh/desktop";
 import { dispatch, installCommands } from "./src/commands/registry";
 import { Palette } from "./src/commands/Palette";
 import * as adapters from "./src/panels/adapters";
@@ -29,6 +30,11 @@ import {
   dataRoot,
   dismissError,
   initApp,
+  watchCore,
+  resetState,
+  restartCore,
+  service,
+  shutdownCore,
   phase,
   setupProviders,
   settingsOpen,
@@ -207,9 +213,57 @@ function HostFrame() {
   );
 }
 
+function RecoveryScreen() {
+  const confirm = signal(false);
+  return (
+    <View class="flex-1 items-center justify-center p-8">
+      <View class="w-full max-w-[480px] rounded-2xl border border-border bg-card p-6 gap-4">
+        <Text class="text-[18px] font-semibold text-foreground">{t("app.recovery.title")}</Text>
+        <Text class="text-[13px] text-muted-foreground">
+          {confirm() ? t("app.recovery.confirm") : t("app.recovery.detail")}
+        </Text>
+        <View class="flex-row justify-end gap-3">
+          <If when={confirm()}>
+            <Button testID="cancel-reset-btn" label={t("common.cancel")} class="px-4 py-2"
+              textClass="text-foreground" onPress={() => confirm.set(false)} />
+          </If>
+          <Button testID={confirm() ? "confirm-reset-btn" : "reset-state-btn"}
+            label={confirm() ? t("app.recovery.accept") : t("app.recovery.review")}
+            class="rounded-lg bg-destructive px-4 py-2" textClass="text-white font-medium"
+            onPress={() => confirm() ? resetState() : confirm.set(true)} />
+        </View>
+      </View>
+    </View>
+  );
+}
+
+function failureMessage() {
+  const status = service();
+  const reason = status?.reason === "Busy" ? t("app.busy") : status?.reason || t("app.startFailed.unknown");
+  return status?.logPath ? t("app.failure", { reason, path: status.logPath }) : reason;
+}
+
 export function App() {
+  let quitting = false;
+  const stopQuit = Application.on("quitRequest", async () => {
+    if (quitting) return;
+    quitting = true;
+    try {
+      await shutdownCore();
+    } catch (error) {
+      console.warn(error);
+    } finally {
+      Application.quit();
+    }
+  });
+  Application.setQuitRequestOptions({ system: true });
+  const stopCore = watchCore();
   void initApp();
-  cleanup(() => cleanupStore());
+  cleanup(() => {
+    stopQuit();
+    stopCore();
+    cleanupStore();
+  });
 
   return (
     <ErrorBoundary
@@ -228,6 +282,22 @@ export function App() {
           <View class="flex-1 items-center justify-center bg-background">
             <Text class="text-[14px] text-muted-foreground">{t("app.starting")}</Text>
           </View>
+        </If>
+
+        <If when={phase() === "stopping" || phase() === "restarting"}>
+          <View class="flex-1 items-center justify-center">
+            <Text class="text-[14px] text-muted-foreground">
+              {phase() === "stopping" ? t("app.stopping") : t("app.restarting")}
+            </Text>
+          </View>
+        </If>
+
+        <If when={phase() === "recovery"}><RecoveryScreen /></If>
+
+        <If when={phase() === "failed"}>
+          <CenteredErrorView title={t("app.failed")} message={failureMessage()}
+            buttonLabel={t("app.restart")} accessibilityLabel={t("app.restart")}
+            testID="restart-core-btn" onRetry={restartCore} />
         </If>
 
         <If when={phase() === "error"}>
