@@ -264,7 +264,6 @@ settings:
     apiKey: "API 密钥（留空则保留当前密钥）"
     apiKeyPlaceholder: "输入 API 密钥…"
     baseUrl: "Base URL"
-    subscription: "使用 ChatGPT 订阅（未登录时运行 `codex login`）。"
 
 project:
   new: "新建项目"

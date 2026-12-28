@@ -248,7 +248,6 @@ fn settings() -> Settings {
         providers: vec![ProviderSettings {
             id: "openai".into(),
             label: "provider".into(),
-            uses_subscription: false,
             default_base_url: String::new(),
             default_model: String::new(),
             base_url: None,
@@ -348,8 +347,8 @@ fn all_response_payloads() {
             projects: vec![],
             sessions: vec![session()],
             providers: vec![crate::ProviderSummary {
-                id: ProviderId::Codex,
-                key_source: KeySource::Subscription,
+                id: ProviderId::OpenAi,
+                key_source: KeySource::Config,
                 enabled: true,
                 authenticated: true,
                 model_count: 1,

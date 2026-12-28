@@ -1,7 +1,4 @@
 pub mod catalog;
-pub mod codex {
-    pub use plugin_config::codex::*;
-}
 pub mod providers;
 pub mod registry;
 pub mod router;

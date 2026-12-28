@@ -789,23 +789,8 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
         }
     }
 
-    let codex_status = llm
-        .routing
-        .values()
-        .any(|route| ProviderId::from_route_name(&route.provider) == Some(ProviderId::Codex))
-        .then(crate::codex::status);
     for (&task_type, route) in &llm.routing {
         let provider = validate_route(route, task_type, &paths.config)?;
-        if provider == ProviderId::Codex {
-            let status = codex_status.as_ref().expect("Codex status must be loaded for a Codex route");
-            if !status.chatgpt_logged_in {
-                return Err(ConfigError::Validation(format!(
-                    "Codex is not logged in with ChatGPT (used by routing.{task_type:?}): {}; run `codex login`",
-                    status.detail
-                )));
-            }
-            continue;
-        }
         let api_key = llm
             .providers
             .get(provider.as_route_name())

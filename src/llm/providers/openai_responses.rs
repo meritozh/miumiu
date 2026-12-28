@@ -1,4 +1,4 @@
-//! Native OpenAI Responses API & ChatGPT Codex subscription client
+//! Native OpenAI Responses API client
 //! (`POST {base_url}/responses`).
 
 use std::collections::{BTreeMap, HashMap};
@@ -16,7 +16,6 @@ use serde_json::{json, Map, Value};
 use super::sse::{build_http_client, check_http_status, resolve_image_base64, sse_events};
 
 const OPENAI_DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
-const CODEX_DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResponsesToolDefinition {
@@ -155,8 +154,6 @@ pub struct OpenAiResponsesModel {
     bearer_token: String,
     model_id: String,
     session_id: Option<String>,
-    account_id: Option<String>,
-    codex_mode: bool,
 }
 
 impl OpenAiResponsesModel {
@@ -174,31 +171,10 @@ impl OpenAiResponsesModel {
             session_id: session_id
                 .map(|v| v.trim().to_owned())
                 .filter(|v| !v.is_empty()),
-            account_id: None,
-            codex_mode: false,
         })
     }
 
-    pub fn codex(
-        base_url: Option<&str>,
-        access_token: String,
-        account_id: Option<String>,
-        model_id: String,
-    ) -> Result<Self, ModelError> {
-        Ok(Self {
-            client: build_http_client()?,
-            endpoint: normalize_endpoint(base_url, CODEX_DEFAULT_BASE_URL),
-            bearer_token: access_token,
-            model_id,
-            session_id: None,
-            account_id: account_id
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty()),
-            codex_mode: true,
-        })
-    }
-
-    fn headers(&self, body: &Value) -> Result<HeaderMap, ModelError> {
+    fn headers(&self) -> Result<HeaderMap, ModelError> {
         let mut headers = HeaderMap::new();
         let auth = HeaderValue::from_str(&format!("Bearer {}", self.bearer_token)).map_err(|error| {
             ModelError::InvalidRequest(format!("invalid Bearer token header: {error}"))
@@ -208,30 +184,12 @@ impl OpenAiResponsesModel {
             reqwest::header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
-        let session_id = if self.codex_mode {
-            body.get("prompt_cache_key").and_then(Value::as_str)
-        } else {
-            self.session_id.as_deref()
-        };
+        let session_id = self.session_id.as_deref();
         if let Some(session_id) = session_id {
             let value = HeaderValue::from_str(session_id).map_err(|error| {
                 ModelError::InvalidRequest(format!("invalid x-session-id value: {error}"))
             })?;
             headers.insert("x-session-id", value);
-        }
-        if self.codex_mode {
-            headers.insert("originator", HeaderValue::from_static("miumiu"));
-            let ua = format!("miumiu/{}", env!("CARGO_PKG_VERSION"));
-            let ua_val = HeaderValue::from_str(&ua).map_err(|error| {
-                ModelError::InvalidRequest(format!("invalid User-Agent header: {error}"))
-            })?;
-            headers.insert(reqwest::header::USER_AGENT, ua_val);
-            if let Some(account_id) = &self.account_id {
-                let value = HeaderValue::from_str(account_id).map_err(|error| {
-                    ModelError::InvalidRequest(format!("invalid chatgpt-account-id value: {error}"))
-                })?;
-                headers.insert("chatgpt-account-id", value);
-            }
         }
         Ok(headers)
     }
@@ -278,9 +236,9 @@ impl OpenAiResponsesModel {
         body.insert("model".into(), json!(model));
         body.insert("input".into(), Value::Array(input));
         body.insert("store".into(), Value::Bool(false));
-        body.insert("stream".into(), Value::Bool(stream || self.codex_mode));
+        body.insert("stream".into(), Value::Bool(stream));
 
-        if self.codex_mode || !instructions.is_empty() {
+        if !instructions.is_empty() {
             body.insert("instructions".into(), Value::String(instructions));
         }
 
@@ -299,14 +257,12 @@ impl OpenAiResponsesModel {
             body.insert("include".into(), json!(["reasoning.encrypted_content"]));
         }
 
-        if !self.codex_mode {
-            if let Some(max_tokens) = request.max_tokens {
-                body.insert("max_output_tokens".into(), json!(max_tokens));
-            }
-            if reasoning_wire.is_none() {
-                if let Some(temperature) = request.temperature {
-                    body.insert("temperature".into(), json!(temperature));
-                }
+        if let Some(max_tokens) = request.max_tokens {
+            body.insert("max_output_tokens".into(), json!(max_tokens));
+        }
+        if reasoning_wire.is_none() {
+            if let Some(temperature) = request.temperature {
+                body.insert("temperature".into(), json!(temperature));
             }
         }
 
@@ -345,13 +301,11 @@ impl OpenAiResponsesModel {
         scope: &[u8; 32],
     ) -> Result<(), ModelError> {
         // A custom Responses endpoint may reject OpenAI-specific fields.
-        let base = if self.codex_mode { CODEX_DEFAULT_BASE_URL } else { OPENAI_DEFAULT_BASE_URL };
+        let base = OPENAI_DEFAULT_BASE_URL;
         if self.endpoint != normalize_endpoint(None, base) {
             return Ok(());
         }
-        // A Codex token rotates independently of the account. For an API key
-        // there is no account id, so partition by credential without storing it.
-        let account = self.account_id.as_deref().unwrap_or(&self.bearer_token);
+        let account = &self.bearer_token;
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"miumiu.cache.v1");
         hasher.update(blake3::hash(account.as_bytes()).as_bytes());
@@ -361,9 +315,7 @@ impl OpenAiResponsesModel {
         )).map_err(|error| ModelError::InvalidRequest(error.to_string()))?;
         let key = hasher.finalize().to_hex();
         body.insert("prompt_cache_key".into(), json!(&key[..32]));
-        if !self.codex_mode {
-            set_retention(body, model);
-        }
+        set_retention(body, model);
         Ok(())
     }
 }
@@ -392,20 +344,8 @@ impl ModelClient for OpenAiResponsesModel {
     }
 
     async fn complete(&self, request: ModelRequest) -> Result<ModelResponse, ModelError> {
-        if self.codex_mode {
-            let mut stream = self.stream(request).await?;
-            while let Some(item) = stream.next().await {
-                if let ModelStreamEvent::Completed(response) = item? {
-                    return Ok(response);
-                }
-            }
-            return Err(ModelError::Stream(
-                "Codex Responses stream ended without a completed response".into(),
-            ));
-        }
-
         let body = self.build_body(&request, false)?;
-        let headers = self.headers(&body)?;
+        let headers = self.headers()?;
         let resp = self
             .client
             .post(&self.endpoint)
@@ -424,7 +364,7 @@ impl ModelClient for OpenAiResponsesModel {
 
     async fn stream(&self, request: ModelRequest) -> Result<ModelStream, ModelError> {
         let body = self.build_body(&request, true)?;
-        let headers = self.headers(&body)?;
+        let headers = self.headers()?;
         let resp = self
             .client
             .post(&self.endpoint)
@@ -1125,21 +1065,11 @@ mod tests {
         let proxy = OpenAiResponsesModel::openai(Some("https://proxy.example"), "k".into(), "mock".into(), None).unwrap();
         let compatible = proxy.build_body(&request, true).unwrap();
         assert!(!compatible.as_object().unwrap().keys().any(|k| k.starts_with("prompt_cache")));
-        let codex = |token: &str, account: &str| {
-            OpenAiResponsesModel::codex(None, token.into(), Some(account.into()), "mock".into()).unwrap()
-        };
-        let client = codex("old", "account");
-        let body = client.build_body(&request, true).unwrap();
-        assert_eq!(client.headers(&body).unwrap()["x-session-id"], body["prompt_cache_key"].as_str().unwrap());
-        assert_eq!(body["prompt_cache_key"], key(&codex("new", "account"), &request));
-        assert_ne!(body["prompt_cache_key"], key(&codex("new", "other"), &request));
-        assert!(body.get("prompt_cache_options").is_none());
         request.model = "gpt-5.6-unknown".into();
         let unknown = api.build_body(&request, true).unwrap();
         assert!(unknown.get("prompt_cache_options").is_none() && unknown.get("prompt_cache_retention").is_none());
         request.cache_scope = None;
         assert!(key(&api, &request).is_null());
-        assert!(!client.headers(&client.build_body(&request, true).unwrap()).unwrap().contains_key("x-session-id"));
     }
 
     #[test]
@@ -1316,7 +1246,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn codex_forces_streaming_and_replays_reasoning_and_tool_calls() {
+    async fn stream_replays_reasoning_and_tool_calls() {
         let mut server = mockito::Server::new_async().await;
         let sse = concat!(
             r#"data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_1","call_id":"call_1","name":"echo","arguments":""}}"#,
@@ -1330,16 +1260,13 @@ mod tests {
         );
 
         let endpoint = server
-            .mock("POST", "/codex/responses")
-            .match_header("authorization", "Bearer oauth-jwt")
-            .match_header("chatgpt-account-id", "acct-123")
-            .match_header("originator", "miumiu")
+            .mock("POST", "/v1/responses")
+            .match_header("authorization", "Bearer test-key")
             .match_body(mockito::Matcher::AllOf(vec![
                 mockito::Matcher::PartialJson(json!({
                     "model": "gpt-5.4",
                     "store": false,
                     "stream": true,
-                    "instructions": "",
                     "reasoning": { "effort": "medium" },
                     "include": ["reasoning.encrypted_content"]
                 })),
@@ -1351,16 +1278,16 @@ mod tests {
             .create_async()
             .await;
 
-        let model = OpenAiResponsesModel::codex(
-            Some(&format!("{}/codex", server.url())),
-            "oauth-jwt".into(),
-            Some("acct-123".into()),
+        let model = OpenAiResponsesModel::openai(
+            Some(&format!("{}/v1", server.url())),
+            "test-key".into(),
             "gpt-5.4".into(),
+            None,
         )
         .unwrap();
 
-        let resp = model
-            .complete(ModelRequest {
+        let stream = model
+            .stream(ModelRequest {
                 cache_scope: None,
                 history_len: 0,
                 model: "gpt-5.4".into(),
@@ -1407,6 +1334,9 @@ mod tests {
             .await
             .unwrap();
 
+        let ModelStreamEvent::Completed(resp) = stream.collect::<Vec<_>>().await.pop().unwrap().unwrap() else {
+            panic!("missing completion")
+        };
         endpoint.assert_async().await;
         assert_eq!(resp.stop_reason, StopReason::ToolCalls);
         assert_eq!(

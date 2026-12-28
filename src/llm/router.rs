@@ -63,15 +63,6 @@ impl LlmRouter {
 }
 
 fn extract_api_key(routed: &RoutedModel, task: TaskType) -> anyhow::Result<&str> {
-    if routed.provider.id.uses_subscription() {
-        if routed.provider.is_authenticated() {
-            return Ok("");
-        }
-        return Err(anyhow::anyhow!(
-            "provider {} is not logged in with ChatGPT for task {task:?} — run `codex login`",
-            routed.provider.id,
-        ));
-    }
     Ok(routed
         .provider
         .api_key

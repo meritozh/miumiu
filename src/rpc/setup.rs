@@ -19,7 +19,6 @@ pub(crate) fn setup_provider_options() -> Vec<SetupProviderOption> {
             SetupProviderOption {
                 id: pid.as_route_name().to_string(),
                 label: meta.label.to_string(),
-                uses_subscription: pid.uses_subscription(),
                 default_base_url: meta.default_base_url.to_string(),
                 default_model: meta.default_model.to_string(),
             }
@@ -63,10 +62,7 @@ pub(crate) fn validate_runtime_configuration(paths: &RuntimePaths) -> anyhow::Re
                 .with_context(|| format!("failed to read catalog at {}", paths.catalog));
         }
     };
-    let mut catalog = crate::llm::catalog::parse_and_validate(&catalog_json)?;
-    if let Ok(models) = crate::llm::codex::load_cached_models() {
-        catalog.extend(models);
-    }
+    let catalog = crate::llm::catalog::parse_and_validate(&catalog_json)?;
     crate::llm::registry::Registry::build(catalog, &config.llm)?;
     Ok(())
 }
@@ -169,13 +165,11 @@ fn persist_choices_impl(
             {
                 let providers = ensure_obj(llm, "providers", "providers")?;
                 let provider = ensure_obj(providers, request.provider.as_route_name(), "provider")?;
-                if !request.provider.uses_subscription() {
-                    if !request.api_key.is_empty() {
-                        provider.insert("apiKey".into(), json!(request.api_key));
-                    }
-                    if !request.base_url.is_empty() {
-                        provider.insert("baseUrl".into(), json!(request.base_url));
-                    }
+                if !request.api_key.is_empty() {
+                    provider.insert("apiKey".into(), json!(request.api_key));
+                }
+                if !request.base_url.is_empty() {
+                    provider.insert("baseUrl".into(), json!(request.base_url));
                 }
             }
             let routing = ensure_obj(llm, "routing", "routing")?;

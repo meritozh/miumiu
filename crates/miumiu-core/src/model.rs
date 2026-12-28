@@ -12,7 +12,6 @@ pub enum KeySource {
     None,
     Env(String),
     Config,
-    Subscription,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -38,7 +37,7 @@ pub struct ProviderEntry {
 
 impl ProviderEntry {
     pub fn is_authenticated(&self) -> bool {
-        self.api_key.is_some() || self.key_source == KeySource::Subscription
+        self.api_key.is_some()
     }
 }
 

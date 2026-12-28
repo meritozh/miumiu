@@ -55,23 +55,9 @@ fn connect_openai(routed: &RoutedModel, api_key: &str) -> Result<Arc<dyn ModelCl
     Ok(Arc::new(model))
 }
 
-/// Reads the subscription credentials on every connect, so each attempt uses the
-/// current `codex login`.
-fn connect_codex(routed: &RoutedModel, _key: &str) -> Result<Arc<dyn ModelClient>> {
-    let credentials = plugin_config::codex::credentials()?;
-    let model = openai_responses::OpenAiResponsesModel::codex(
-        routed.provider.base_url.as_deref(),
-        credentials.access_token().to_string(),
-        credentials.account_id().map(str::to_owned),
-        routed.route.model.clone(),
-    )?;
-    Ok(Arc::new(model))
-}
-
 /// Match every supported provider to its wire adapter at startup.
 pub(crate) fn mount(id: ProviderId) -> (ProviderId, ConnectModel) {
     let connect: ConnectModel = match id {
-        ProviderId::Codex => Arc::new(connect_codex),
         ProviderId::Anthropic => Arc::new(connect_anthropic),
         ProviderId::OpenAi => Arc::new(connect_openai),
     };

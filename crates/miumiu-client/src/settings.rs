@@ -11,7 +11,6 @@ use std::collections::HashMap;
 pub struct SetupProviderOption {
     pub id: String,
     pub label: String,
-    pub uses_subscription: bool,
     pub default_base_url: String,
     pub default_model: String,
 }
@@ -41,8 +40,6 @@ pub struct ProviderSettingsView {
     pub id: String,
     #[serde(default)]
     pub label: String,
-    #[serde(default)]
-    pub uses_subscription: bool,
     #[serde(default)]
     pub default_base_url: String,
     #[serde(default)]

@@ -37,24 +37,13 @@ pub fn load_catalog(paths: &RuntimePaths) -> Result<Vec<ModelInfo>> {
                 "failed to seed catalog at {}: {error} — loading bundled catalog in-memory",
                 paths.catalog,
             );
-            let mut entries = parse_and_validate(BUNDLED_SEED)?;
-            append_codex_models(&mut entries);
-            return Ok(entries);
+            return parse_and_validate(BUNDLED_SEED);
         }
     }
 
     let json = std::fs::read_to_string(user_path)
         .with_context(|| format!("failed to read catalog at {}", paths.catalog))?;
-    let mut entries = parse_and_validate(&json)?;
-    append_codex_models(&mut entries);
-    Ok(entries)
-}
-
-fn append_codex_models(entries: &mut Vec<ModelInfo>) {
-    match crate::llm::codex::load_cached_models() {
-        Ok(models) => entries.extend(models),
-        Err(error) => tracing::debug!("Codex model cache unavailable: {error}"),
-    }
+    parse_and_validate(&json)
 }
 
 /// Parse JSON and validate. Exposed for testing and for the refresh path.
@@ -159,7 +148,7 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&paths.catalog).unwrap(),
             custom,
-            "dynamic Codex models must not rewrite the user's catalog"
+            "loading must not rewrite the user's catalog"
         );
     }
 }

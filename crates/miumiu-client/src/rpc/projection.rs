@@ -91,7 +91,6 @@ pub(super) fn settings(s: Settings) -> Reply<view::SettingsSnapshot> {
         .map(|p| view::ProviderSettingsView {
             id: p.id,
             label: p.label,
-            uses_subscription: p.uses_subscription,
             default_base_url: p.default_base_url,
             default_model: p.default_model,
             base_url: p.base_url,

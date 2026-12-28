@@ -96,18 +96,16 @@ function OnboardingScreen() {
           </View>
         </Field>
 
-        <If when={!currentProvider()?.usesSubscription}>
-          <Field label={t("onboarding.apiKey")}>
-            <Input
-              testID="onboarding-apikey-input"
-              masked={true}
-              placeholder={t("onboarding.apiKeyPlaceholder")}
-              value={apiKey()}
-              onChange={(e) => apiKey.set(e.value)}
-              class={INPUT_CLASS}
-            />
-          </Field>
-        </If>
+        <Field label={t("onboarding.apiKey")}>
+          <Input
+            testID="onboarding-apikey-input"
+            masked={true}
+            placeholder={t("onboarding.apiKeyPlaceholder")}
+            value={apiKey()}
+            onChange={(e) => apiKey.set(e.value)}
+            class={INPUT_CLASS}
+          />
+        </Field>
 
         <Field label={t("onboarding.baseUrl")}>
           <Input

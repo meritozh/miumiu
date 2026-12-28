@@ -85,7 +85,6 @@ pub(super) fn build_settings_snapshot(
             ProviderSettingsView {
                 id: id_str.to_string(),
                 label: meta.label.to_string(),
-                uses_subscription: pid.uses_subscription(),
                 default_base_url: meta.default_base_url.to_string(),
                 default_model: meta.default_model.to_string(),
                 base_url,
@@ -131,12 +130,6 @@ fn first_authenticated_patched_provider(
             .get("providers")
             .and_then(Value::as_object)
             .and_then(|map| map.get(key));
-        if pid.uses_subscription() {
-            if crate::llm::codex::status().chatgpt_logged_in {
-                return Some(*pid);
-            }
-            continue;
-        }
         let has_config_key = provider_entry
             .and_then(|v| v.get("apiKey").and_then(Value::as_str))
             .is_some_and(|s| !s.trim().is_empty());
@@ -294,9 +287,7 @@ fn apply_providers(
     let providers = ensure_obj(llm, "providers", "llm.providers")?;
     for (pid, patch) in patches {
         let entry = ensure_obj(providers, pid.as_route_name(), "provider entry")?;
-        if !pid.uses_subscription() {
-            apply_connection(entry, patch);
-        }
+        apply_connection(entry, patch);
     }
     for (pid, patch) in patches {
         if let Some(enabled) = patch.enabled {
@@ -400,7 +391,7 @@ mod tests {
         apply_chat_route_update(
             llm.as_object_mut().unwrap(),
             &ModelRouteRequest {
-                provider: "codex".into(),
+                provider: "openai".into(),
                 model: "new-chat".into(),
                 reasoning_effort: None,
             },
@@ -408,7 +399,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             llm["routing"]["chat"],
-            json!({ "provider": "codex", "model": "new-chat" })
+            json!({ "provider": "openai", "model": "new-chat" })
         );
         assert_eq!(
             llm["routing"]["general"],

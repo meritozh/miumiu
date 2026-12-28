@@ -1,5 +1,4 @@
 //! Validated application configuration and runtime paths published at startup.
-pub mod codex;
 mod config;
 mod llm;
 mod paths;

@@ -257,40 +257,33 @@ export function SettingsView() {
                       : t("settings.providers.notConfigured")}
                   </Text>
                 </View>
-                <If
-                  when={prov().usesSubscription}
-                  else={
-                    <View class="gap-2">
-                      <View class="gap-1">
-                        <Text class="text-[11px] text-muted-foreground">{t("settings.providers.apiKey")}</Text>
-                        <Input
-                          testID={`provider-key-${prov().id}`}
-                          masked={true}
-                          placeholder={prov().apiKeyMasked || t("settings.providers.apiKeyPlaceholder")}
-                          value={apiKeyDrafts()[prov().id] ?? ""}
-                          onChange={(e) =>
-                            apiKeyDrafts.update((prev) => ({ ...prev, [prov().id]: e.value }))
-                          }
-                          class={smallInputCls}
-                        />
-                      </View>
-                      <View class="gap-1">
-                        <Text class="text-[11px] text-muted-foreground">{t("settings.providers.baseUrl")}</Text>
-                        <Input
-                          testID={`provider-url-${prov().id}`}
-                          placeholder={prov().defaultBaseUrl || t("common.urlPlaceholder")}
-                          value={baseUrlDrafts()[prov().id] ?? ""}
-                          onChange={(e) =>
-                            baseUrlDrafts.update((prev) => ({ ...prev, [prov().id]: e.value }))
-                          }
-                          class={smallInputCls}
-                        />
-                      </View>
-                    </View>
-                  }
-                >
-                  <Text class="text-[12px] text-muted-foreground">{t("settings.providers.subscription")}</Text>
-                </If>
+                <View class="gap-2">
+                  <View class="gap-1">
+                    <Text class="text-[11px] text-muted-foreground">{t("settings.providers.apiKey")}</Text>
+                    <Input
+                      testID={`provider-key-${prov().id}`}
+                      masked={true}
+                      placeholder={prov().apiKeyMasked || t("settings.providers.apiKeyPlaceholder")}
+                      value={apiKeyDrafts()[prov().id] ?? ""}
+                      onChange={(e) =>
+                        apiKeyDrafts.update((prev) => ({ ...prev, [prov().id]: e.value }))
+                      }
+                      class={smallInputCls}
+                    />
+                  </View>
+                  <View class="gap-1">
+                    <Text class="text-[11px] text-muted-foreground">{t("settings.providers.baseUrl")}</Text>
+                    <Input
+                      testID={`provider-url-${prov().id}`}
+                      placeholder={prov().defaultBaseUrl || t("common.urlPlaceholder")}
+                      value={baseUrlDrafts()[prov().id] ?? ""}
+                      onChange={(e) =>
+                        baseUrlDrafts.update((prev) => ({ ...prev, [prov().id]: e.value }))
+                      }
+                      class={smallInputCls}
+                    />
+                  </View>
+                </View>
               </View>
             )}
           </Each>

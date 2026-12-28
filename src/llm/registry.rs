@@ -199,9 +199,6 @@ impl Registry {
             bail!("provider {pid} is disabled by config");
         }
         if !entry.is_authenticated() {
-            if pid.uses_subscription() {
-                bail!("provider {pid} is not logged in — run `codex login`");
-            }
             bail!(
                 "provider {pid} has no API key — set providers.{}.apiKey or export {}",
                 pid.as_route_name(),
@@ -483,16 +480,6 @@ fn resolve_key(
     id: ProviderId,
     pcfg: Option<&LlmProviderConfig>,
 ) -> (Option<SecretString>, KeySource) {
-    if id.uses_subscription() {
-        return (
-            None,
-            if crate::llm::codex::status().chatgpt_logged_in {
-                KeySource::Subscription
-            } else {
-                KeySource::None
-            },
-        );
-    }
     if let Some(key) = pcfg.and_then(|c| c.api_key.as_ref()).filter(|k| !k.is_empty()) {
         return (Some(key.clone()), KeySource::Config);
     }
@@ -591,8 +578,7 @@ mod tests {
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
-    fn config_key_beats_env_key_and_subscription_authenticates() {
-        assert!(ProviderEntry { id: ProviderId::Codex, api_key: None, base_url: None, session_id: None, key_source: KeySource::Subscription, enabled: true, model_count: 1 }.is_authenticated());
+    fn config_key_beats_env_key() {
 
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = std::env::var_os("ANTHROPIC_API_KEY");

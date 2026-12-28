@@ -93,7 +93,6 @@ pub struct Model {
 pub struct ProviderSettings {
     pub id: String,
     pub label: String,
-    pub uses_subscription: bool,
     pub default_base_url: String,
     pub default_model: String,
     pub base_url: Option<String>,

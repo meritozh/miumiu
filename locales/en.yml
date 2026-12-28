@@ -264,7 +264,6 @@ settings:
     apiKey: "API Key (leave blank to keep current)"
     apiKeyPlaceholder: "Enter API key..."
     baseUrl: "Base URL"
-    subscription: "Uses ChatGPT subscription (run `codex login` if not signed in)."
 
 project:
   new: "New Project"

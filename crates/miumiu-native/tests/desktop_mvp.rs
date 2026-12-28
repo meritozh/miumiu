@@ -192,7 +192,7 @@ impl Peer {
                 language: Language::System,
                 appearance: "system".into(),
                 setup_providers: decode(
-                    &json!([{"id":"openai","label":"Offline","usesSubscription":false,
+                    &json!([{"id":"openai","label":"Offline",
                     "defaultBaseUrl":"http://127.0.0.1","defaultModel":"fixture"}]),
                 ),
             }),

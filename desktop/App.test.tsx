@@ -112,7 +112,6 @@ function createNativeStubs(opts: StubOptions) {
       {
         id: "openai",
         label: "OpenAI",
-        usesSubscription: false,
         defaultBaseUrl: "https://api.openai.com/v1",
         defaultModel: "gpt-4o",
         baseUrl: opts.unconfigured ? null : "https://api.openai.com/v1",
@@ -205,7 +204,7 @@ function createNativeStubs(opts: StubOptions) {
             appearance: "system",
             language: settings.language,
             dataRoot: "/tmp/miumiu-test",
-            setupProviders: [{ id: "openai", label: "OpenAI", usesSubscription: false, defaultBaseUrl: "https://api.openai.com/v1", defaultModel: "gpt-4o" }],
+            setupProviders: [{ id: "openai", label: "OpenAI", defaultBaseUrl: "https://api.openai.com/v1", defaultModel: "gpt-4o" }],
           }),
         "MiuMiuNative.applySetup": (payloadJson: string) => {
           submittedSetup = JSON.parse(payloadJson) as Record<string, unknown>;

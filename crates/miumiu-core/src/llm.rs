@@ -146,8 +146,6 @@ impl MemoryInferenceConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ProviderId {
-    #[serde(rename = "codex")]
-    Codex,
     #[serde(rename = "anthropic")]
     Anthropic,
     #[serde(rename = "openai")]
@@ -155,8 +153,7 @@ pub enum ProviderId {
 }
 
 impl ProviderId {
-    pub const ALL: [ProviderId; 3] = [
-        ProviderId::Codex,
+    pub const ALL: [ProviderId; 2] = [
         ProviderId::Anthropic,
         ProviderId::OpenAi,
     ];
@@ -164,7 +161,6 @@ impl ProviderId {
     /// Canonical string used in `RouteConfig::provider` and on the wire.
     pub fn as_route_name(self) -> &'static str {
         match self {
-            Self::Codex => "codex",
             Self::Anthropic => "anthropic",
             Self::OpenAi => "openai",
         }
@@ -172,7 +168,6 @@ impl ProviderId {
 
     pub fn from_route_name(name: &str) -> Option<Self> {
         Some(match name {
-            "codex" => Self::Codex,
             "anthropic" => Self::Anthropic,
             "openai" => Self::OpenAi,
             _ => return None,
@@ -183,19 +178,13 @@ impl ProviderId {
     /// present.
     pub fn api_key_env_var(self) -> Option<&'static str> {
         Some(match self {
-            Self::Codex => return None,
             Self::Anthropic => "ANTHROPIC_API_KEY",
             Self::OpenAi => "OPENAI_API_KEY",
         })
     }
 
-    pub fn uses_subscription(self) -> bool {
-        self == Self::Codex
-    }
-
     pub const fn meta(self) -> ProviderMeta {
         match self {
-            Self::Codex => ProviderMeta { label: "Codex (ChatGPT)", default_base_url: "", default_model: "gpt-5.4" },
             Self::Anthropic => ProviderMeta { label: "Anthropic", default_base_url: "https://api.anthropic.com", default_model: "claude-sonnet-4-5" },
             Self::OpenAi => ProviderMeta { label: "OpenAI", default_base_url: "https://api.openai.com/v1", default_model: "gpt-4o" },
         }

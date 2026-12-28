@@ -8,7 +8,6 @@ export type ReasoningEffort = "low" | "medium" | "high" | "max";
 export interface SetupProviderOption {
   id: string;
   label: string;
-  usesSubscription: boolean;
   defaultBaseUrl: string;
   defaultModel: string;
 }
@@ -38,7 +37,7 @@ export interface ProjectRecord {
   updatedAtTs: number;
 }
 
-export type KeySource = "None" | "Config" | "Subscription" | { Env: string };
+export type KeySource = "None" | "Config" | { Env: string };
 
 export interface ProviderSummary {
   id: string;
@@ -88,7 +87,6 @@ export interface DaemonBootstrap {
 export interface ProviderSettingsView {
   id: string;
   label?: string;
-  usesSubscription?: boolean;
   defaultBaseUrl?: string;
   defaultModel?: string;
   baseUrl?: string | null;
