@@ -843,15 +843,16 @@ async fn delegation_attenuates_to_the_current_mode_even_with_a_wider_head() {
     let dir = tempfile::tempdir().unwrap();
     let (kernel, root, _) = start(chat(dir.path()), [vec![delegate()], done(), done()]).await;
     let plan = EffectiveMode {
+        requested: Some(miumiu_core::permission::RuntimeMode::FullAccess),
         interaction: InteractionMode::Plan,
         ..Default::default()
     };
-    kernel.change_mode(root, plan).await.unwrap();
+    kernel.change_mode(root, ask_mode(plan)).await.unwrap();
     let rows = run(&kernel, root).await;
     let (id, _) = child(&rows);
     assert_eq!(kernel.head(id).await.unwrap().head.spec.mode_ceiling, plan);
     assert!(matches!(
-        kernel.change_mode(id, plan).await,
+        kernel.change_mode(id, ask_mode(plan)).await,
         Err(Error::Rejected(Rejection::Denied))
     ));
     kernel.shutdown().await.unwrap();

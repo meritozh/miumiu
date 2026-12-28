@@ -493,7 +493,7 @@ async fn a_narrower_mode_changes_the_external_brief_and_breaks_continuation() {
         .await
         .unwrap();
     through_turn(&mut kernel.watch(id, None), 1).await;
-    kernel.change_mode(id, plan).await.unwrap();
+    kernel.change_mode(id, ask_mode(plan)).await.unwrap();
     kernel
         .submit(id, input("two", WhenBusy::Reject))
         .await

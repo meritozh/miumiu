@@ -61,7 +61,7 @@ impl From<kernel::Error> for ApiError {
                 | Rejection::NotPending
                 | Rejection::NotRunning,
             ) => StatusCode::CONFLICT,
-            K::Rejected(_) | K::Head(_) => StatusCode::BAD_REQUEST,
+            K::Rejected(_) | K::Head(_) | K::Mode(_) => StatusCode::BAD_REQUEST,
             K::MemoryConflict { current } | K::SettingConflict { current } => {
                 return ApiError(
                     StatusCode::CONFLICT,

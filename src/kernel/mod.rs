@@ -19,7 +19,7 @@ use miumiu_core::{
     model::ModelClient,
     decide::{ChangeSet, Receipt, Rejection, Submission},
     entry::{Answer, Resolution},
-    permission::{exposes, EffectiveMode},
+    permission::{exposes, resolve, Asked, Bound, DriverModes, EffectiveMode, Reach, Runner},
     session::{
         AgentRef, GateId, GateRevision, HeadError, Model, ReceiptId, Seq, SessionHead, SessionId,
         SessionKind, SessionSpec,
@@ -49,6 +49,8 @@ pub enum Error {
     Rejected(#[from] Rejection),
     #[error(transparent)]
     Head(#[from] HeadError),
+    #[error("{0}")]
+    Mode(String),
     #[error("memory revision changed to {current}")]
     MemoryConflict { current: u64 },
     #[error("setting revision changed to {current}")]
@@ -92,8 +94,38 @@ pub struct OpenSession {
     pub owner_card: Option<String>,
 }
 
+/// Host bindings shared by session creation and serialized mode edits.
+pub struct ModePolicy {
+    pub bound: Bound,
+    pub builtin: DriverModes,
+    pub external: std::collections::BTreeMap<String, DriverModes>,
+}
+
+impl ModePolicy {
+    pub fn resolve(
+        &self,
+        profile: Option<&str>,
+        features: &FeatureSnapshot,
+        asked: Asked,
+    ) -> Result<EffectiveMode> {
+        let modes = match profile {
+            None => self.builtin,
+            Some(id) => *self.external.get(id)
+                .ok_or_else(|| Error::Mode("unknown or unauthorized external agent".into()))?,
+        };
+        let runner = Runner {
+            in_process: profile.is_none(),
+            modes,
+            profile_ceiling: None,
+        };
+        resolve(asked, self.bound, runner, Reach::of(features))
+            .map_err(|refused| Error::Mode(refused.reason))
+    }
+}
+
 #[derive(Clone)]
 pub struct Drivers {
+    pub modes: Arc<ModePolicy>,
     /// Only explicitly bound profiles may receive a disclosure.
     pub external: std::collections::BTreeMap<String, Arc<dyn ports::ExternalAgent>>,
     pub tools: Arc<dyn ToolHost>,
@@ -303,7 +335,11 @@ impl Kernel {
         self.reader.read(|db| Ok(db.visibility_epoch()?)).await
     }
 
-    pub async fn change_mode(&self, session: SessionId, mode: EffectiveMode) -> Result<()> {
+    pub fn modes(&self) -> &ModePolicy {
+        &self.drivers.modes
+    }
+
+    pub async fn change_mode(&self, session: SessionId, mode: Asked) -> Result<()> {
         self.mailbox(session).await?.change_mode(mode).await
     }
 

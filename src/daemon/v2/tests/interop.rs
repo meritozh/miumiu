@@ -415,3 +415,30 @@ async fn configured_turn_limits_apply_without_changing_receipt_identity() {
     assert_eq!(server.b.input(id, &message).await.unwrap(), receipt);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn concurrent_mode_patches_preserve_both_clients_changes() {
+    use miumiu_core::permission::InteractionMode;
+
+    let server = Server::start([]).await;
+    let id = server.a.open(&wire::Open::default()).await.unwrap();
+    let plan = wire::Mode {
+        interaction: Some(InteractionMode::Plan),
+        ..Default::default()
+    };
+    let ask = wire::Mode {
+        runtime: Some(RuntimeMode::ApprovalRequired),
+        ..Default::default()
+    };
+    let (a, b) = tokio::join!(
+        server.a.change_mode(id, &plan),
+        server.b.change_mode(id, &ask),
+    );
+    a.unwrap();
+    b.unwrap();
+    let session = server.a.session(id).await.unwrap();
+    assert_eq!(session.mode.runtime, RuntimeMode::ApprovalRequired);
+    assert_eq!(session.mode.interaction, InteractionMode::Plan);
+    assert_eq!(session.through, 2);
+    server.shutdown().await;
+}

@@ -18,7 +18,7 @@ use miumiu_core::{
         Submission, Supplied, TurnState, WhenBusy,
     },
     entry::{Answer, Ask, Entry, Intent, ModelItem, Outcome, Part, Resolution},
-    permission::EffectiveMode,
+    permission::Asked,
     render::render,
     session::{
         AgentRef, CallId, GateId, GateRevision, ReceiptId, Seq, SessionHead, SessionId, Turn,
@@ -45,7 +45,7 @@ enum Action {
     Fork(Seq, Option<Box<super::OpenSession>>, Reply<SessionId>),
     Purge(Option<PreviewDigest>, Reply<PurgeReport>),
     ExpireSession(u64, Reply<()>),
-    ChangeMode(EffectiveMode, Reply<()>),
+    ChangeMode(Asked, Reply<()>),
     Stop(Reply<()>),
     Expire(Turn, Option<GateId>),
     Answer(GateId, GateRevision, Answer, Reply<()>),
@@ -95,7 +95,7 @@ impl Mailbox {
         self.request(|reply| Action::Purge(confirm, reply)).await
     }
 
-    pub async fn change_mode(&self, mode: EffectiveMode) -> Result<()> {
+    pub async fn change_mode(&self, mode: Asked) -> Result<()> {
         self.request(|reply| Action::ChangeMode(mode, reply)).await
     }
 
@@ -287,7 +287,7 @@ impl Tree {
                 }
                 Action::ChangeMode(mode, reply) => {
                     let s = self.sessions.get_mut(&id).unwrap();
-                    let _ = reply.send(s.apply(Command::ChangeMode(mode)).await.map(drop));
+                    let _ = reply.send(s.change_mode(mode).await);
                 }
                 Action::Stop(reply) => {
                     let _ = reply.send(self.stop(id).await);
@@ -435,6 +435,21 @@ impl Session {
             turn.budget = miumiu_core::budget::attenuate(&cap, &turn.budget);
         }
         Ok(change)
+    }
+
+    async fn change_mode(&mut self, patch: Asked) -> Result<()> {
+        let spec = self.head.spec();
+        let profile = match &spec.agent {
+            AgentRef::Builtin { .. } => None,
+            AgentRef::External { profile } => Some(profile.as_str()),
+        };
+        let current = self.view.mode();
+        let asked = Asked {
+            runtime: patch.runtime.or(Some(current.runtime)),
+            interaction: patch.interaction.or(Some(current.interaction)),
+        };
+        let mode = self.drivers.modes.resolve(profile, &spec.features, asked)?;
+        self.apply(Command::ChangeMode(mode)).await.map(drop)
     }
 
     async fn apply(&mut self, command: Command) -> Result<Option<Receipt>> {

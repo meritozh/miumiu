@@ -2,12 +2,10 @@
 //! transport supplies the selected project and agent, never prompt bytes.
 use super::Composition;
 use crate::{kernel::OpenSession, llm::types::ProviderId, memory::owner_card};
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use miumiu_core::{
     agents::BUILTIN,
-    permission::{
-        resolve, Asked, Bound, DriverModes, EffectiveMode, Reach, Runner, RuntimeMode, RuntimeModes,
-    },
+    permission::{Asked, DriverModes},
     profiles::KNOWLEDGE_MEMORY,
     session::{AgentRef, Model},
     workspace::ProjectRecord,
@@ -42,7 +40,11 @@ impl Composition {
                 .or_else(|| options.project?.workspace_root.as_deref().map(Path::new)),
         )?;
         let features = self.features.clone();
-        let mode = self.requested_mode(options.agent, options.mode)?;
+        let profile = match options.agent {
+            SessionAgent::External(id) => Some(id),
+            _ => None,
+        };
+        let mode = self.kernel.modes().resolve(profile, &features, options.mode)?;
         let project = options.project.map(|p| p.id.clone());
         let pinned = match options.agent {
             SessionAgent::External(profile) => {
@@ -97,50 +99,9 @@ impl Composition {
         Ok(cwd)
     }
 
-    pub fn requested_mode(&self, agent: SessionAgent<'_>, asked: Asked) -> Result<EffectiveMode> {
-        resolve(
-            asked,
-            Bound::ceiling(self.config.max_runtime_mode),
-            self.runner(agent)?,
-            Reach::of(&self.features),
-        )
-        .map_err(|refused| anyhow::anyhow!(refused.reason))
-    }
-
     pub fn candidates(&self) -> impl Iterator<Item = (&str, DriverModes)> {
-        let builtin = self
-            .runner(SessionAgent::Builtin)
-            .expect("builtin mode table");
-        std::iter::once((BUILTIN, builtin.modes)).chain(
-            self.external_modes
-                .iter()
-                .map(|(id, modes)| (id.as_str(), *modes)),
-        )
-    }
-
-    fn runner(&self, agent: SessionAgent<'_>) -> Result<Runner> {
-        let (in_process, modes) = match agent {
-            SessionAgent::External(id) => (
-                false,
-                *self
-                    .external_modes
-                    .get(id)
-                    .context("unknown or unauthorized external agent")?,
-            ),
-            // The builtin has no autonomous reviewer.
-            _ => (
-                true,
-                DriverModes::Runtime(RuntimeModes::of(&[
-                    RuntimeMode::ApprovalRequired,
-                    RuntimeMode::AutoAcceptEdits,
-                    RuntimeMode::FullAccess,
-                ])),
-            ),
-        };
-        Ok(Runner {
-            in_process,
-            modes,
-            profile_ceiling: None,
-        })
+        let policy = self.kernel.modes();
+        std::iter::once((BUILTIN, policy.builtin))
+            .chain(policy.external.iter().map(|(id, modes)| (id.as_str(), *modes)))
     }
 }

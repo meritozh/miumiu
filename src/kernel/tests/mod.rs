@@ -41,6 +41,13 @@ macro_rules! auxiliary_writes {
 mod wire;
 mod writer;
 
+fn ask_mode(mode: EffectiveMode) -> Asked {
+    Asked {
+        runtime: Some(mode.runtime),
+        interaction: Some(mode.interaction),
+    }
+}
+
 fn chat(cwd: &Path) -> OpenSession {
     OpenSession {
         agent: AgentRef::Builtin {
@@ -72,7 +79,14 @@ impl Clock for TestClock {
 fn drivers(cwd: &Path, model: MockModel) -> Drivers {
     use crate::tools::{host::SnapshotHost, registry::ToolRegistry};
     let snapshot = ToolRegistry::new().snapshot(Default::default(), &standard_snapshot());
+    use miumiu_core::permission::{RuntimeMode, RuntimeModes};
+    let modes = DriverModes::Runtime(RuntimeModes::of(&RuntimeMode::ALL));
     Drivers {
+        modes: Arc::new(ModePolicy {
+            bound: Bound::ceiling(RuntimeMode::FullAccess),
+            builtin: modes,
+            external: [("peer".into(), modes)].into(),
+        }),
         external: Default::default(),
         tools: Arc::new(SnapshotHost::new(cwd.to_owned(), snapshot)),
         model: Arc::new(model),

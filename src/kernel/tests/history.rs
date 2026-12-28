@@ -244,7 +244,7 @@ async fn cold_fork_rebinds_the_head_without_reviving_a_previous_epochs_mode() {
     .unwrap();
     let id = kernel.open(chat(dir.path())).await.unwrap();
     kernel
-        .change_mode(id, EffectiveMode::default())
+        .change_mode(id, ask_mode(EffectiveMode::default()))
         .await
         .unwrap();
     let mut limited = control::required(dir.path());
@@ -263,7 +263,7 @@ async fn cold_fork_rebinds_the_head_without_reviving_a_previous_epochs_mode() {
     let warm = kernel.fork(branch, 1).await.unwrap();
     assert_eq!(kernel.head(warm).await.unwrap().mode, ceiling);
     assert!(matches!(
-        kernel.change_mode(warm, EffectiveMode::default()).await,
+        kernel.change_mode(warm, ask_mode(EffectiveMode::default())).await,
         Err(Error::Rejected(Rejection::Denied))
     ));
     let external = kernel

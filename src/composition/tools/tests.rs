@@ -186,9 +186,15 @@ async fn workspaces_keep_separate_handlers_limits_and_live_grants() {
 }
 
 fn start(dir: &Path, host: Arc<SessionToolHost>, model: &MockModel) -> Kernel {
+    use miumiu_core::permission::{Bound, DriverModes, RuntimeMode, RuntimeModes};
     Kernel::start(
         mmdb::Store::create(dir.join("store")).unwrap(),
         Drivers {
+            modes: Arc::new(crate::kernel::ModePolicy {
+                bound: Bound::ceiling(RuntimeMode::FullAccess),
+                builtin: DriverModes::Runtime(RuntimeModes::of(&RuntimeMode::ALL)),
+                external: Default::default(),
+            }),
             model: Arc::new(model.clone()),
             tools: host,
             clock: Arc::new(SystemClock),

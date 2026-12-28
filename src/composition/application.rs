@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     agents::acp,
-    kernel::{ports::SystemClock, Drivers, Kernel},
+    kernel::{ports::SystemClock, Drivers, Kernel, ModePolicy},
     llm::{
         catalog::load_catalog,
         providers::{self, ConnectModel},
@@ -23,7 +23,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use miumiu_core::{
-    permission::{DriverModes, Reach},
+    permission::{Bound, DriverModes, Reach, RuntimeMode, RuntimeModes},
     profiles::{KNOWLEDGE_MEMORY, WORKSPACE_READ},
     FeatureSnapshot,
 };
@@ -49,7 +49,6 @@ pub struct Composition {
     features: FeatureSnapshot,
     prompts: SessionPrompts,
     skills: Vec<crate::skills::SkillPackage>,
-    external_modes: BTreeMap<String, DriverModes>,
     mcp: McpRuntimeServices,
 }
 
@@ -75,7 +74,7 @@ impl Composition {
         let (tool_host, skills) = session_tools(tools.clone(), sandbox.clone(), &roots)?;
         host::report_diagnostics(&skills);
         let prompts = SessionPrompts::new(&config.standing_orders, &skills.packages)?;
-        let (drivers, external_modes) = bindings(&config, &features, &sandbox, &router, tool_host);
+        let drivers = bindings(&config, &features, &sandbox, &router, tool_host);
         let (kernel, mcp) = start_kernel(paths, &config, &tools, drivers).await?;
         let stop = CancellationToken::new();
         let app = Self {
@@ -92,7 +91,6 @@ impl Composition {
             features,
             prompts,
             skills: skills.packages,
-            external_modes,
             mcp,
         };
         app.start_background(tools);
@@ -205,7 +203,7 @@ fn bindings(
     sandbox: &Arc<Sandbox>,
     router: &Arc<LlmRouter>,
     tool_host: crate::tools::host::SessionToolHost,
-) -> (Drivers, BTreeMap<String, DriverModes>) {
+) -> Drivers {
     let env = acp::Env {
         vars: std::env::vars_os().collect(),
         home: dirs::home_dir(),
@@ -226,16 +224,23 @@ fn bindings(
         external.insert(id, driver as Arc<dyn crate::kernel::ports::ExternalAgent>);
     }
     let windows = router.clone();
-    let drivers = Drivers {
+    Drivers {
+        modes: Arc::new(ModePolicy {
+            bound: Bound::ceiling(config.max_runtime_mode),
+            builtin: DriverModes::Runtime(RuntimeModes::of(&[
+                RuntimeMode::ApprovalRequired,
+                RuntimeMode::AutoAcceptEdits,
+                RuntimeMode::FullAccess,
+            ])),
+            external: external_modes,
+        }),
         external,
         tools: Arc::new(tool_host),
         model: router.clone(),
         clock: Arc::new(SystemClock),
         turn_limits,
         input_tokens: Arc::new(move |model| windows.input_tokens(model)),
-    };
-
-    (drivers, external_modes)
+    }
 }
 
 async fn start_kernel(

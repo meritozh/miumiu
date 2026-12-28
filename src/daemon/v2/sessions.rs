@@ -11,7 +11,7 @@ use axum::{
 use miumiu_core::{
     entry::{Answer, Resolution},
     permission::Asked,
-    session::{AgentRef, BlobRef, GateId, ReceiptId, SessionId},
+    session::{BlobRef, GateId, ReceiptId, SessionId},
 };
 use uuid::Uuid;
 
@@ -171,17 +171,7 @@ async fn change_mode(
     Path(id): Path<Uuid>,
     Json(mode): Json<wire::Mode>,
 ) -> Reply<()> {
-    let row = app.kernel().head(SessionId(id)).await?;
-    let agent = match &row.head.spec.agent {
-        AgentRef::Builtin { .. } => SessionAgent::Builtin,
-        AgentRef::External { profile } => SessionAgent::External(profile),
-    };
-    let request = Asked {
-        runtime: mode.runtime.or(Some(row.mode.runtime)),
-        interaction: mode.interaction.or(Some(row.mode.interaction)),
-    };
-    let mode = app.requested_mode(agent, request).map_err(invalid)?;
-    Ok(Json(app.kernel().change_mode(SessionId(id), mode).await?))
+    Ok(Json(app.kernel().change_mode(SessionId(id), asked(mode)).await?))
 }
 
 async fn preview(State(app): State<App>, Path(id): Path<Uuid>) -> Reply<wire::Purge> {

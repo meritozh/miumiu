@@ -403,7 +403,8 @@ async fn changing_mode_keeps_frozen_tools_but_restricts_live_dispatch_and_forks(
         .seq;
     let mut mode = required(dir.path()).mode;
     mode.interaction = miumiu_core::permission::InteractionMode::Plan;
-    kernel.change_mode(id, mode).await.unwrap();
+    mode.requested = Some(mode.runtime);
+    kernel.change_mode(id, ask_mode(mode)).await.unwrap();
     let page = kernel.watch(id, Some(at)).next().await.unwrap();
     assert!(matches!(
         page.records.as_slice(),
@@ -443,7 +444,7 @@ async fn changing_mode_keeps_frozen_tools_but_restricts_live_dispatch_and_forks(
         .iter()
         .any(|m| m.text_estimate().contains("plan")));
     kernel
-        .change_mode(id, required(dir.path()).mode)
+        .change_mode(id, ask_mode(required(dir.path()).mode))
         .await
         .unwrap();
     kernel
@@ -452,7 +453,7 @@ async fn changing_mode_keeps_frozen_tools_but_restricts_live_dispatch_and_forks(
         .unwrap();
     let (gate, row) = approval(&mut kernel.inbox(None)).await;
     assert!(matches!(
-        kernel.change_mode(id, EffectiveMode::default()).await,
+        kernel.change_mode(id, ask_mode(EffectiveMode::default())).await,
         Err(Error::Rejected(Rejection::Busy))
     ));
     kernel
