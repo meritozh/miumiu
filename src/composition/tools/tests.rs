@@ -194,6 +194,7 @@ fn start(dir: &Path, host: Arc<SessionToolHost>, model: &MockModel) -> Kernel {
             tools: host,
             clock: Arc::new(SystemClock),
             external: Default::default(),
+            turn_limits: Default::default(),
             input_tokens: Arc::new(|_| Ok(128_000)),
         },
     )

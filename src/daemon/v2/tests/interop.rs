@@ -338,3 +338,24 @@ async fn runtime_profile_without_memory_denies_both_read_and_write() {
     ));
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn configured_turn_limits_apply_without_changing_receipt_identity() {
+    let call = Mock::tool_call("read", "read", json!({"path":"note.txt"}));
+    let server = Server::configured([vec![call], vec![Mock::text("must not run")]], |config| {
+        let mut agents =
+            serde_json::to_value(plugin_config::AgentProfilesConfig::default()).unwrap();
+        agents["runBudget"] = json!({"maxModelIterations":1,"maxDurationSecs":60});
+        config["agents"] = agents;
+    })
+    .await;
+    let id = server.a.open(&wire::Open::default()).await.unwrap();
+    let message = input("read");
+    let receipt = server.a.input(id, &message).await.unwrap();
+    let log = through_end(&mut server.b.watch(id, None)).await;
+    assert!(
+        matches!(&log.last().unwrap().content,Content::TurnEnd{outcome:Outcome::Failed(error),..} if error.contains("budget exhausted"))
+    );
+    assert_eq!(server.b.input(id, &message).await.unwrap(), receipt);
+    server.shutdown().await;
+}

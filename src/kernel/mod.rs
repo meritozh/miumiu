@@ -99,6 +99,8 @@ pub struct Drivers {
     pub tools: Arc<dyn ToolHost>,
     pub model: Arc<dyn ModelClient>,
     pub clock: Arc<dyn Clock>,
+    /// Host ceilings for newly admitted turns. Never supplied by an HTTP client.
+    pub turn_limits: miumiu_contracts::llm::AgentRunBudget,
     /// Lookup by the frozen model, with output space already reserved.
     pub input_tokens: Arc<dyn Fn(&Model) -> anyhow::Result<usize> + Send + Sync>,
 }

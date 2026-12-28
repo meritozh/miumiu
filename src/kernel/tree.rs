@@ -418,7 +418,23 @@ impl Session {
                 ..Ids::default()
             },
         };
-        Ok(decide(&self.view, command, &env)?)
+        let mut change = decide(&self.view, command, &env)?;
+        // A queue wait is not execution time. Bind the relative duration
+        // only when an input starts a turn, never on replay or a steer.
+        if change.state.last_turn > self.view.state.last_turn {
+            let turn = change.turn.as_mut().ok_or(Rejection::Stale)?;
+            let limits = &self.drivers.turn_limits;
+            let cap = miumiu_core::budget::Budget {
+                calls: limits.max_model_iterations.map(|n| n.get() as u64),
+                tokens: limits.max_total_tokens.map(|n| n.get()),
+                deadline_ms: limits.max_duration.map(|duration| {
+                    env.now_ms
+                        .saturating_add(duration.as_millis().try_into().unwrap_or(u64::MAX))
+                }),
+            };
+            turn.budget = miumiu_core::budget::attenuate(&cap, &turn.budget);
+        }
+        Ok(change)
     }
 
     async fn apply(&mut self, command: Command) -> Result<Option<Receipt>> {
@@ -493,6 +509,8 @@ impl Session {
                 if !self.drivers.external.contains_key(profile)
                     || input.author != miumiu_core::entry::Author::Owner
                     || input.budget.tokens.is_some()
+                    || self.drivers.turn_limits.max_total_tokens.is_some()
+                    || self.drivers.turn_limits.max_model_iterations.is_some()
                 {
                     return Err(Rejection::Denied.into());
                 }

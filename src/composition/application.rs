@@ -206,6 +206,7 @@ fn bindings(
         tools: Arc::new(tool_host),
         model: router.clone(),
         clock: Arc::new(SystemClock),
+        turn_limits: config.agents.run_budget.to_runtime(),
         input_tokens: Arc::new(move |model| windows.input_tokens(model)),
     };
 
