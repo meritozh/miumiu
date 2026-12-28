@@ -17,3 +17,12 @@ pub(crate) use error::invalid;
 use error::{encoding, internal};
 use miumiu_client::{self as wire, rpc::RpcError};
 type Reply<T> = Result<T, RpcError>;
+
+mod convert;
+mod dispatch;
+mod host;
+mod phase;
+mod server;
+mod subscriptions;
+
+pub use host::run_helper;
