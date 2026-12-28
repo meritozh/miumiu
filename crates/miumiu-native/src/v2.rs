@@ -1,5 +1,7 @@
 //! NSH owns the callback and promise lifetimes. Decode, run and encode on the
 //! I/O runtime, with all daemon paths, credentials and wire types in the client.
+pub(super) mod watch;
+
 use crate::{current_host, tokio_rt};
 use miumiu_client::{Client, Error, Result};
 use nsh_core::element::{JsError, Later};

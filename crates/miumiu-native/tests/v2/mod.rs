@@ -221,3 +221,5 @@ fn layout_and_memory_edits_preserve_the_displayed_revisions() {
         },
     );
 }
+
+mod watch;

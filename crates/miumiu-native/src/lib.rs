@@ -400,6 +400,26 @@ impl MiuMiuNative {
         })
     }
 
+    /// A null cursor requests a snapshot. A non-null cursor is JSON {era, cursor}.
+    /// Receives SessionFrame JSON or a terminal stream_error. Stop only unsubscribes.
+    pub fn watch_session(
+        session_id: String,
+        from_json: Option<String>,
+        on_event: Callback<String>,
+        cx: CallCx<'_>,
+    ) -> Stop {
+        v2::watch::start(Some(session_id), from_json, on_event, cx)
+    }
+
+    /// Same subscription contract as watchSession, delivering InboxFrame JSON.
+    pub fn watch_inbox(
+        from_json: Option<String>,
+        on_event: Callback<String>,
+        cx: CallCx<'_>,
+    ) -> Stop {
+        v2::watch::start(None, from_json, on_event, cx)
+    }
+
     /// Returns `{ needsSetup, appearance, language, dataRoot, setupProviders }` for startup routing.
     pub fn get_launch_state() -> Later<String> {
         spawn_blocking_json(|| current_host().launch_state())
