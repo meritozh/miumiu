@@ -47,23 +47,11 @@ pub fn bootstrap(data: wire::Bootstrap) -> Bootstrap {
     }
 }
 
-pub fn route(mut value: RouteConfig) -> Route {
-    fn step(value: RouteConfig) -> ModelRoute {
-        ModelRoute {
-            provider: value.provider,
-            model: value.model,
-            reasoning_effort: value.reasoning_effort,
-        }
-    }
-    let mut next = value.fallback.take();
-    let mut fallbacks = Vec::new();
-    while let Some(mut item) = next {
-        next = item.fallback.take();
-        fallbacks.push(step(*item));
-    }
-    Route {
-        primary: step(value),
-        fallbacks,
+pub fn route(value: RouteConfig) -> ModelRoute {
+    ModelRoute {
+        provider: value.provider,
+        model: value.model,
+        reasoning_effort: value.reasoning_effort,
     }
 }
 

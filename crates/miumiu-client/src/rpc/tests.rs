@@ -364,10 +364,7 @@ fn all_response_payloads() {
             restart_required: true,
             settings: settings(),
         },
-        Response::ChatRoute(Route {
-            primary: model_route(),
-            fallbacks: vec![model_route()],
-        }),
+        Response::ChatRoute(model_route()),
         Response::Catalog(vec![Model {
             id: "m".into(),
             provider: ProviderId::Anthropic,

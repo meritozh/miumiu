@@ -229,10 +229,7 @@ impl Peer {
                         reasoning_effort: primary.reasoning_effort
                     })),
                 );
-                Response::ChatRoute(Route {
-                    primary,
-                    fallbacks: vec![],
-                })
+                Response::ChatRoute(primary)
             }
             Request::ListSessions => Response::Sessions(
                 decode::<Vec<wire::Session>>(&self.bootstrap["sessions"])

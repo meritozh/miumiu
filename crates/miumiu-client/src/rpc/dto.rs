@@ -57,7 +57,7 @@ pub struct Bootstrap {
     pub mcp: Vec<McpConnectionStatus>,
     pub skills: Vec<SkillPackage>,
     pub models: Vec<Model>,
-    pub chat_route: Option<Route>,
+    pub chat_route: Option<ModelRoute>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -65,13 +65,6 @@ pub struct ModelRoute {
     pub provider: String,
     pub model: String,
     pub reasoning_effort: Option<ReasoningEffort>,
-}
-
-/// Ordered primary route and its fallbacks, without recursive wire decoding.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Route {
-    pub primary: ModelRoute,
-    pub fallbacks: Vec<ModelRoute>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -109,7 +102,7 @@ pub struct Settings {
     pub language: Language,
     pub keymap: Option<RawJson>,
     pub workspace_root: String,
-    pub chat_route: Option<Route>,
+    pub chat_route: Option<ModelRoute>,
     pub providers: Vec<ProviderSettings>,
     pub data_root: String,
 }

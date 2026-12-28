@@ -68,7 +68,6 @@ export interface ModelSummary {
 export interface RouteConfig {
   provider: string;
   model: string;
-  fallback?: RouteConfig | null;
   reasoningEffort?: ReasoningEffort | null;
 }
 

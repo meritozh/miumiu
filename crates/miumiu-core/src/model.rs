@@ -628,7 +628,6 @@ mod tests {
             route: RouteConfig {
                 provider: provider.as_route_name().into(),
                 model: "test-model".into(),
-                fallback: None,
                 reasoning_effort: Some(ReasoningEffort::Medium),
             },
         }

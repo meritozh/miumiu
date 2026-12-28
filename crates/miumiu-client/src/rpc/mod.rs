@@ -223,7 +223,7 @@ pub enum Response {
         restart_required: bool,
         settings: Settings,
     },
-    ChatRoute(Route),
+    ChatRoute(ModelRoute),
     Catalog(Vec<Model>),
     CatalogDiff(crate::CatalogDiff),
     Profiles(Vec<Profile>),

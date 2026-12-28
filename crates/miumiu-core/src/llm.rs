@@ -57,13 +57,10 @@ impl ReasoningEffort {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RouteConfig {
     pub provider: String,
     pub model: String,
-    /// Optional fallback provider+model to try if the primary route fails
-    /// after retries. Useful for resilience when a provider is down.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fallback: Option<Box<RouteConfig>>,
     #[serde(
         default,
         rename = "reasoningEffort",
@@ -116,7 +113,7 @@ pub struct LlmConfig {
     ///
     /// The chat route's primary provider is trusted implicitly because it
     /// already receives the conversation. Any other provider a background
-    /// route uses (including a fallback) must be listed explicitly. The
+    /// route uses must be listed explicitly. The
     /// `memoryInference` name predates the deletion of the Dream/Lawyer pipeline.
     #[serde(
         default,

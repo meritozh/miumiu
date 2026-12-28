@@ -468,8 +468,8 @@ mod tests {
         with_memory["memory"] = route("anthropic");
         assert_eq!(distill_task(&registry(with_memory.clone(), serde_json::json!([]))), None);
         assert_eq!(distill_task(&registry(with_memory, serde_json::json!(["anthropic"]))), Some(TaskType::Memory));
-        let mut untrusted_fallback = chat_general;
-        untrusted_fallback["general"]["fallback"] = route("anthropic");
-        assert_eq!(distill_task(&registry(untrusted_fallback, serde_json::json!([]))), None);
+        let mut untrusted_general = chat_general;
+        untrusted_general["general"] = route("anthropic");
+        assert_eq!(distill_task(&registry(untrusted_general, serde_json::json!([]))), None);
     }
 }

@@ -31,8 +31,7 @@ fn config() -> LlmConfig {
     serde_json::from_value(json!({
         "providers":{"openai":{"apiKey":"fixture"},"anthropic":{"apiKey":"fixture"}},
         "routing":{"chat":{
-            "provider":"openai","model":NAME,"reasoningEffort":"high",
-            "fallback":{"provider":"anthropic","model":NAME}
+            "provider":"openai","model":NAME,"reasoningEffort":"high"
         }}
     }))
     .unwrap()
@@ -162,10 +161,10 @@ async fn failed_calls_are_not_replayed_and_a_changed_endpoint_never_receives_his
 }
 
 #[tokio::test]
-async fn memory_trust_is_frozen_for_both_chat_fallbacks_and_pins() {
+async fn memory_trust_is_frozen_for_pins() {
     let (router, primary, other) = fixture();
     let pin = Some((ProviderId::Anthropic, NAME));
-    assert!(!router.session_binding(None).unwrap().1);
+    assert!(router.session_binding(None).unwrap().1);
     assert!(!router.session_binding(pin).unwrap().1);
     assert!(
         router
@@ -181,16 +180,15 @@ async fn memory_trust_is_frozen_for_both_chat_fallbacks_and_pins() {
         .push(ProviderId::Anthropic);
     router.registry().reload(catalog(), &trusted).unwrap();
     let (chat, true) = router.session_binding(None).unwrap() else {
-        panic!("trusted fallback")
+        panic!("trusted chat")
     };
     let (pinned, true) = router.session_binding(pin).unwrap() else {
         panic!("trusted pin")
     };
 
     router.registry().reload(catalog(), &config()).unwrap();
-    for frozen in [chat, pinned] {
-        assert!(router.input_tokens(&frozen).is_err());
-        assert!(router.stream(request(&frozen)).await.is_err());
-    }
+    assert!(router.input_tokens(&chat).is_ok());
+    assert!(router.input_tokens(&pinned).is_err());
+    assert!(router.stream(request(&pinned)).await.is_err());
     assert_eq!((primary.request_count(), other.request_count()), (0, 0));
 }

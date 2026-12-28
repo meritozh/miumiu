@@ -151,7 +151,7 @@ impl Registry {
     }
 
     /// Freeze a destination and its permission to receive personal content
-    /// under the same settings read. A pin replaces the entire route chain.
+    /// under the same settings read. A pin replaces the configured route.
     pub(super) fn resolve_with_trust(
         &self,
         task: TaskType,
@@ -162,7 +162,6 @@ impl Registry {
             Some((pid, model_id)) => RouteConfig {
                 provider: pid.as_route_name().to_string(),
                 model: model_id.to_string(),
-                fallback: None,
                 reasoning_effort: None,
             },
             None => state.routing.get(&task).cloned().ok_or_else(|| {
@@ -174,7 +173,7 @@ impl Registry {
         let pid = ProviderId::from_route_name(&route.provider).ok_or_else(|| {
             anyhow::anyhow!("route {task:?} provider '{}' unknown", route.provider)
         })?;
-        let trusted = chain_trusted(&state, &route);
+        let trusted = provider_trusted(&state, &route);
         let model = route.model.clone();
         Ok((resolve_locked(&state, pid, &model, route)?, trusted))
     }
@@ -223,14 +222,12 @@ impl Registry {
             RouteConfig {
                 provider: canonical_provider.clone(),
                 model: model.to_string(),
-                fallback: None,
                 reasoning_effort: normalized_effort,
             },
         );
         state.routing.entry(TaskType::General).or_insert_with(|| RouteConfig {
             provider: canonical_provider.clone(),
             model: model.to_string(),
-            fallback: None,
             reasoning_effort: None,
         });
         Ok(())
@@ -292,41 +289,22 @@ impl Registry {
             .clone()
     }
 
-    /// Whether `task`'s route may carry session content: every provider on its
-    /// chain, fallbacks included, is the chat route's provider or one listed
-    /// under `llm.memoryInference.trustedProviders`. A task without a route is
-    /// not trusted; without a chat route there is nothing to compare against,
-    /// and the route is.
+    /// Only the chat provider and explicitly trusted providers receive memory.
     pub fn route_trusted(&self, task: TaskType) -> bool {
         let state = self.state.read().expect("registry lock poisoned");
         state
             .routing
             .get(&task)
-            .is_some_and(|route| chain_trusted(&state, route))
+            .is_some_and(|route| provider_trusted(&state, route))
     }
 }
 
-/// Whether every provider on `route`'s chain is the chat route's provider or
-/// one listed under `llm.memoryInference.trustedProviders`.
-fn chain_trusted(state: &RegistryState, route: &RouteConfig) -> bool {
+fn provider_trusted(state: &RegistryState, route: &RouteConfig) -> bool {
     let Some(chat) = state.routing.get(&TaskType::Chat) else {
         return true;
     };
-    let trusted = |provider: &str| {
-        provider == chat.provider
-            || state
-                .trusted_memory_providers
-                .iter()
-                .any(|p| p.as_route_name() == provider)
-    };
-    let mut link = Some(route);
-    while let Some(route) = link {
-        if !trusted(&route.provider) {
-            return false;
-        }
-        link = route.fallback.as_deref();
-    }
-    true
+    route.provider == chat.provider
+        || state.trusted_memory_providers.iter().any(|p| p.as_route_name() == route.provider)
 }
 
 fn resolve_locked(
@@ -525,7 +503,7 @@ mod tests {
     fn cfg_routed_to(provider: &str, model: &str) -> LlmConfig {
         let routing = [TaskType::Chat, TaskType::General]
             .into_iter()
-            .map(|t| (t, RouteConfig { provider: provider.into(), model: model.into(), fallback: None, reasoning_effort: None }))
+            .map(|t| (t, RouteConfig { provider: provider.into(), model: model.into(), reasoning_effort: None }))
             .collect();
         LlmConfig { providers: HashMap::new(), routing, enabled_providers: None, disabled_providers: Vec::new(), memory_inference: Default::default() }
     }

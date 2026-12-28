@@ -67,21 +67,12 @@ pub(super) fn model(m: Model) -> view::ModelSummary {
     }
 }
 
-pub(super) fn route(r: Route) -> RouteConfig {
-    fn step(m: ModelRoute, fallback: Option<Box<RouteConfig>>) -> RouteConfig {
-        RouteConfig {
-            provider: m.provider,
-            model: m.model,
-            reasoning_effort: m.reasoning_effort,
-            fallback,
-        }
+pub(super) fn route(m: ModelRoute) -> RouteConfig {
+    RouteConfig {
+        provider: m.provider,
+        model: m.model,
+        reasoning_effort: m.reasoning_effort,
     }
-    let fallback = r
-        .fallbacks
-        .into_iter()
-        .rev()
-        .fold(None, |next, m| Some(Box::new(step(m, next))));
-    step(r.primary, fallback)
 }
 
 pub(super) fn settings(s: Settings) -> Reply<view::SettingsSnapshot> {

@@ -613,7 +613,6 @@ pub fn stub_config_json() -> serde_json::Value {
     let route = |model: &str| RouteConfig {
         provider: "openai".into(),
         model: model.into(),
-        fallback: None,
         reasoning_effort: None,
     };
     let cfg = AppConfig {
@@ -652,7 +651,7 @@ pub fn stub_config_json() -> serde_json::Value {
     serde_json::to_value(cfg).expect("stub config is always valid JSON")
 }
 
-/// Validate every provider in the fallback chain before opening storage.
+/// Validate the configured destination before opening storage.
 fn validate_route(
     route: &miumiu_core::llm::RouteConfig,
     task_type: miumiu_core::llm::TaskType,
@@ -667,9 +666,6 @@ fn validate_route(
         return Err(ConfigError::Validation(format!(
             "routing.{task_type:?}.model must not be empty in {config_path}"
         )));
-    }
-    if let Some(ref fallback) = route.fallback {
-        validate_route(fallback, task_type, config_path)?;
     }
     Ok(provider)
 }
@@ -1317,7 +1313,7 @@ mod tests {
         let mut llm = base_llm_json("openai", "sk-test");
         llm["routing"]["chat"]["fallback"] = serde_json::json!({ "provider": "no-such-provider", "model": "other" });
         std::fs::write(&paths.config, serde_json::json!({ "llm": llm }).to_string()).unwrap();
-        assert!(matches!(load_config(&paths).unwrap_err(), ConfigError::Validation(msg) if msg.contains("no-such-provider")));
+        assert!(load_config(&paths).unwrap_err().to_string().contains("fallback"));
 
         assert!(validate_workspace_root("").is_err());
         assert!(validate_workspace_root("/").is_err());
