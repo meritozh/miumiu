@@ -70,10 +70,8 @@ async fn cold_busy_is_terminal_but_a_handoff_retries_once() {
             Ok(peer(CorePhase::Ready))
         }
     });
-    assert_eq!(
-        host.start(false).await.unwrap().reason.as_deref(),
-        Some("Busy")
-    );
+    let status = serde_json::to_value(host.start(false).await.unwrap()).unwrap();
+    assert_eq!(status["failureKind"], "busy");
     assert!(host.connection().await.is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(host.start(true).await.unwrap().phase, "ready");
@@ -88,6 +86,7 @@ async fn permanent_busy_exhausts_the_handoff_and_other_exits_never_retry() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     let (host, calls) = scripted(|_| Err(Failure::Exit("exit status: 1".into())));
     let status = host.start(true).await.unwrap();
+    assert!(matches!(status.failure_kind, Some(FailureKind::Exit)));
     assert_eq!(status.reason.as_deref(), Some("exit status: 1"));
     assert_eq!(status.log_path.as_deref(), Some("run/daemon.log"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);

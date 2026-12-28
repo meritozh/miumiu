@@ -239,7 +239,7 @@ function RecoveryScreen() {
 
 function failureMessage() {
   const status = service();
-  const reason = status?.reason === "Busy" ? t("app.busy") : status?.reason || t("app.startFailed.unknown");
+  const reason = status?.failureKind === "busy" ? t("app.busy") : status?.reason || t("app.startFailed.unknown");
   return status?.logPath ? t("app.failure", { reason, path: status.logPath }) : reason;
 }
 

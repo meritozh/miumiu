@@ -11,6 +11,7 @@ import type {
 export type CoreStatus = {
   phase: "idle" | "spawning" | "setup" | "ready" | "recovery" | "draining" | "failed";
   generation: number;
+  failureKind: "busy" | "exit" | "reap" | null;
   reason: string | null;
   logPath: string | null;
 };

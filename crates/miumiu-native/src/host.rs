@@ -36,8 +36,17 @@ struct State {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+enum FailureKind {
+    Busy,
+    Exit,
+    Reap,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct Status {
-    pub phase: &'static str,
+    phase: &'static str,
+    failure_kind: Option<FailureKind>,
     generation: u64,
     reason: Option<String>,
     log_path: Option<String>,
@@ -54,11 +63,21 @@ impl State {
             Stage::Running(_, CorePhase::Recovery { reason }) => ("recovery", Some(reason.clone())),
             Stage::Failed(failure) => ("failed", Some(failure.to_string())),
         };
+        let failure_kind = if let Stage::Failed(failure) = &self.stage {
+            Some(match failure {
+                Failure::Busy => FailureKind::Busy,
+                Failure::Exit(_) => FailureKind::Exit,
+                Failure::Reap(_) => FailureKind::Reap,
+            })
+        } else {
+            None
+        };
         Status {
             phase,
             generation: self.generation,
             reason,
-            log_path: matches!(self.stage, Stage::Failed(_)).then(|| log.to_owned()),
+            log_path: failure_kind.is_some().then(|| log.to_owned()),
+            failure_kind,
         }
     }
 
@@ -225,11 +244,11 @@ impl LocalDaemonHost {
             Ok(g) => Self::wait(self.state.clone(), g).await,
             Err(e) => Err(e),
         };
-        let status = self.status();
-        if status.phase != "failed" {
+        let state = self.state.borrow();
+        if !matches!(state.stage, Stage::Failed(_)) {
             result?;
         }
-        Ok(status)
+        Ok(state.status(&self.log))
     }
 
     pub(crate) async fn reset(&self) -> Reply<Status> {

@@ -3,6 +3,7 @@ import { expect, open, test } from "nsh/test";
 
 interface StubOptions {
   recovery?: boolean;
+  busy?: boolean;
   failShutdown?: boolean;
   keymap?: import("nsh").KeymapSection[];
   layoutRequest?: (method: string, path: string, body: Record<string, unknown>) => string;
@@ -179,7 +180,10 @@ function createNativeStubs(opts: StubOptions) {
   return {
     modules: {
       "miumiu/native": {
-        "MiuMiuNative.coreStatus": () => opts.recovery ? JSON.stringify({ generation, phase: "recovery" }) : status(),
+        "MiuMiuNative.coreStatus": () => {
+          if (opts.busy) return JSON.stringify({ generation, phase: "failed", failureKind: "busy", reason: "lease held", logPath: "/fixture/run/daemon.log" });
+          return opts.recovery ? JSON.stringify({ generation, phase: "recovery" }) : status();
+        },
         "MiuMiuNative.resetState": () => {
           lifecycle.push("reset");
           needsSetup = true;
@@ -1110,10 +1114,16 @@ test("recovery waits for explicit confirmation before returning to setup", async
   expect(stubs.lifecycle).toEqual(["reset"]);
 });
 
+test("a busy data folder shows localized guidance on startup", async () => {
+  const { app } = await openApp({ needsSetup: false, busy: true, locale: "zh-CN" });
+  await app.waitFor("id:restart-core-btn");
+  expect(app.texts().join(" ")).toContain("另一个 MiuMiu 实例正在使用此数据目录。请退出该实例后再重启服务。");
+});
+
 test("a failed core stays down until restart and ignores late failures", async () => {
   const { app, stubs } = await openApp({ needsSetup: false });
   await app.waitFor("id:new-chat-btn");
-  const failure = { phase: "failed", generation: 1, reason: "exit status 1", logPath: "/fixture/run/daemon.log" };
+  const failure = { phase: "failed", generation: 1, failureKind: "exit", reason: "exit status 1", logPath: "/fixture/run/daemon.log" };
   await app.host.send("core", failure);
   await app.waitFor("id:restart-core-btn");
   expect(app.texts().join(" ")).toContain(failure.reason);
