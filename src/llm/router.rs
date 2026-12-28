@@ -1,6 +1,9 @@
 //! LLM router with retry, circuit breaker, and fallback support.
 //!
-//! Two entry points:
+//! The kernel uses `ModelClient` with a frozen [`LlmRouter::session_model`].
+//! Each generation goes only to that binding, without retry or fallback.
+//!
+//! The legacy entry points retain retry and fallback:
 //! - [`LlmRouterTrait::chat`] — single-shot completion.
 //! - [`LlmRouterTrait::run_agent`] — the persisted multi-turn agent loop (chat),
 //!   driven with the resolved provider model and shared run control.
@@ -13,6 +16,8 @@
 //!   calls immediately fail for `CIRCUIT_BREAKER_COOLDOWN_SECS` seconds.
 //! - **Fallback**: if the route has a `fallback` config and the primary fails
 //!   (or its circuit is open), try the fallback route instead.
+
+mod session;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
