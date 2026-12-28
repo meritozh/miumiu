@@ -188,6 +188,131 @@ impl MiuMiuNative {
         v2::command(async { v2::client().await?.bootstrap().await })
     }
 
+    pub fn settings() -> Later<String> {
+        v2::command(async { v2::client().await?.settings().await })
+    }
+
+    pub fn update_settings(request_json: String) -> Later<String> {
+        v2::request(request_json, |client, body| async move {
+            client.update_settings(&body).await
+        })
+    }
+
+    pub fn set_chat_route(request_json: String) -> Later<String> {
+        v2::request(request_json, |client, body| async move {
+            client.set_chat_route(&body).await
+        })
+    }
+
+    pub fn catalog(provider: Option<String>) -> Later<String> {
+        v2::command(async move { v2::client().await?.catalog(provider.as_deref()).await })
+    }
+
+    pub fn refresh_catalog() -> Later<String> {
+        v2::command(async { v2::client().await?.refresh_catalog().await })
+    }
+
+    pub fn diff_catalog() -> Later<String> {
+        v2::command(async { v2::client().await?.diff_catalog().await })
+    }
+
+    pub fn reset_catalog() -> Later<String> {
+        v2::command(async { v2::client().await?.reset_catalog().await })
+    }
+
+    pub fn list_projects() -> Later<String> {
+        v2::command(async { v2::client().await?.projects().await })
+    }
+
+    pub fn create_project(request_json: String) -> Later<String> {
+        v2::request(request_json, |client, body| async move {
+            client.create_project(&body).await
+        })
+    }
+
+    pub fn update_project(project_id: String, patch_json: String) -> Later<String> {
+        v2::request(patch_json, move |client, patch| async move {
+            client.update_project(&project_id, &patch).await
+        })
+    }
+
+    pub fn delete_project(project_id: String, expected_json: String) -> Later<String> {
+        v2::request(expected_json, move |client, body: miumiu_client::Expected| async move {
+            client.delete_project(&project_id, body.expected_revision).await
+        })
+    }
+
+    pub fn read_layout() -> Later<String> {
+        v2::command(async { v2::client().await?.layout().await })
+    }
+
+    pub fn put_layout(request_json: String) -> Later<String> {
+        v2::request(request_json, |client, body| async move {
+            client.put_layout(&body).await
+        })
+    }
+
+    pub fn delete_layout(expected_json: String) -> Later<String> {
+        v2::request(expected_json, |client, body: miumiu_client::Expected| async move {
+            client.delete_layout(body.expected_revision).await
+        })
+    }
+
+    pub fn workspace_files(query_json: String) -> Later<String> {
+        v2::request(query_json, |client, query| async move {
+            client.workspace_files(&query).await
+        })
+    }
+
+    pub fn list_profiles() -> Later<String> {
+        v2::command(async { v2::client().await?.profiles().await })
+    }
+
+    pub fn save_profile(profile_json: String) -> Later<String> {
+        v2::request(profile_json, |client, profile| async move {
+            client.save_profile(&profile).await
+        })
+    }
+
+    pub fn list_candidates() -> Later<String> {
+        v2::command(async { v2::client().await?.candidates().await })
+    }
+
+    pub fn list_memories(query_json: String) -> Later<String> {
+        v2::request(query_json, |client, query| async move {
+            client.memories(&query).await
+        })
+    }
+
+    pub fn memory(memory_id: String) -> Later<String> {
+        v2::command(async move {
+            let id = v2::id(&memory_id)?;
+            v2::client().await?.memory(id).await
+        })
+    }
+
+    pub fn remember(request_json: String) -> Later<String> {
+        v2::request(request_json, |client, body| async move {
+            client.remember(&body).await
+        })
+    }
+
+    pub fn revise_memory(memory_id: String, request_json: String) -> Later<String> {
+        v2::request_by_id(memory_id, request_json, |client, id, body| async move {
+            client.revise(id, &body).await
+        })
+    }
+
+    pub fn forget_memory(memory_id: String, request_json: String) -> Later<String> {
+        v2::request_by_id(memory_id, request_json, |client, id, body| async move {
+            client.forget(id, &body).await
+        })
+    }
+
+    pub fn clear_memory() -> Later<String> {
+        v2::command(async { v2::client().await?.clear_memory().await })
+    }
+
     pub fn list_sessions() -> Later<String> {
         v2::command(async { v2::client().await?.sessions().await })
     }

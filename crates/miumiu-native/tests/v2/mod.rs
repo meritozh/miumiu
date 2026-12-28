@@ -1,11 +1,11 @@
 use axum::{
-    extract::Request,
+    extract::{Path, Query, Request},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
-    routing::{get, post},
+    routing::{get, patch, post, put},
     Json, Router,
 };
-use miumiu_client::{API_VERSION, API_VERSION_HEADER};
+use miumiu_client::{Expected, WorkspaceFilesQuery, API_VERSION, API_VERSION_HEADER};
 use miumiu_contracts::daemon::{
     daemon_identity_proof, DAEMON_HEALTH_NONCE_HEADER, DAEMON_IDENTITY_PROOF_HEADER,
     MEMORY_OPERATOR_CAPABILITY_HEADER,
@@ -161,5 +161,63 @@ fn session_commands_use_shared_payloads_and_surface_gate_conflicts() {
             sample["input"].clone(),
             sample["answer"].clone()
         ]
+    );
+}
+
+#[test]
+fn layout_and_memory_edits_preserve_the_displayed_revisions() {
+    async fn revise(Path(id): Path<String>, Json(body): Json<Value>) -> Json<Value> {
+        assert_eq!(id, fixture()["input"]["receiptId"]);
+        assert_eq!(
+            body,
+            json!({
+                "operation":fixture()["snapshot"]["data"]["head"]["id"],
+                "expectedRevision":7, "text":"prefer notes"
+            })
+        );
+        Json(json!({
+            "id":id, "class":"personal", "revision":8, "origin":"owner",
+            "text":body["text"], "forgotten":false, "revisedAtMs":100, "sources":[]
+        }))
+    }
+
+    let layout = put(|Json(body): Json<Value>| async move {
+        assert_eq!(
+            body,
+            json!({
+                "format":"desktop.v1", "expectedRevision":3, "value":{"sidebar":false}
+            })
+        );
+        Json(json!({"revision":4}))
+    })
+    .delete(|Query(expected): Query<Expected>| async move {
+        assert_eq!(expected.expected_revision, 4);
+        Json(json!({"revision":5}))
+    });
+
+    let routes = Router::new()
+        .route("/v2/ui/layout", layout)
+        .route("/v2/memory/{id}", patch(revise))
+        .route(
+            "/v2/workspace/files",
+            get(|Query(q): Query<WorkspaceFilesQuery>| async move {
+                assert_eq!(q.query.as_deref(), Some("a & b"));
+                Json(json!({"files":["a & b.txt"]}))
+            }),
+        );
+    exercise(
+        routes,
+        r#"
+        const layout = {format: "desktop.v1", expectedRevision: 3, value: {sidebar: false}};
+        const saved = JSON.parse(await api.putLayout(JSON.stringify(layout)));
+        const removed = JSON.parse(await api.deleteLayout(JSON.stringify({expectedRevision: saved.revision})));
+        const edit = {operation: session, expectedRevision: 7, text: "prefer notes"};
+        const memory = JSON.parse(await api.reviseMemory(fixture.input.receiptId, JSON.stringify(edit)));
+        const files = JSON.parse(await api.workspaceFiles(JSON.stringify({query: "a & b"})));
+        result.set([removed.revision, memory.revision, files.files[0]].join(" "));
+    "#,
+        |app| {
+            app.wait_for("5 8 a & b.txt").unwrap();
+        },
     );
 }
