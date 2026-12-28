@@ -4,7 +4,7 @@
 mod v2;
 
 use axum::{
-    extract::{Path as Id, Query, State},
+    extract::{Path as Id, Query, RawQuery, State},
     http::StatusCode,
     response::{sse::Event, IntoResponse, Response, Sse},
     routing::{get, post},
@@ -75,6 +75,7 @@ struct Peer {
     watch: Value,
     inbox_tx: broadcast::Sender<Value>,
     watch_tx: broadcast::Sender<Value>,
+    watch_queries: Vec<Option<String>>,
     requests: Vec<(String, Value)>,
     memory: Vec<Value>,
     layout: Option<Value>,
@@ -119,6 +120,7 @@ impl Peer {
             inbox: sample["inbox"].clone(),
             inbox_tx: broadcast::channel(16).0,
             watch_tx: broadcast::channel(16).0,
+            watch_queries: Vec::new(),
             requests: vec![],
             layout: None,
         }
@@ -157,10 +159,24 @@ fn events(start: Value, rx: broadcast::Receiver<Value>) -> Response {
     Sse::new(all).into_response()
 }
 
-async fn watch(State(peer): State<Shared>, Id(id): Id<String>) -> Response {
-    let p = peer.lock().unwrap();
+async fn watch(
+    State(peer): State<Shared>,
+    Id(id): Id<String>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let mut p = peer.lock().unwrap();
+    p.watch_queries.push(query);
     let mut start = p.watch.clone();
-    start["data"]["head"]["id"] = json!(id);
+    if id == FORK {
+        let branch = &p.bootstrap["sessions"][1];
+        start["data"]["head"] = branch["head"].clone();
+        start["cursor"] = branch["through"].clone();
+        start["data"]["entries"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(branch["through"].as_u64().unwrap() as usize);
+        start["data"]["draft"] = Value::Null;
+    }
     events(start, p.watch_tx.subscribe())
 }
 
@@ -180,7 +196,15 @@ async fn open(State(peer): State<Shared>, Json(body): Json<Value>) -> Json<Value
     let mut p = peer.lock().unwrap();
     let mut fork = p.bootstrap["sessions"][0].clone();
     fork["head"]["id"] = json!(FORK);
-    fork["head"]["projectId"] = body["options"]["projectId"].clone();
+    fork["head"]["forkedFrom"] = body["fork"].clone();
+    if !body["options"].is_null() {
+        fork["head"]["projectId"] = body["options"]["projectId"].clone();
+    }
+    fork["through"] = json!(body["fork"]["at"].as_u64().unwrap_or(0));
+    if fork["through"] == 0 {
+        fork["lastTurn"] = json!(0);
+        fork["state"] = Value::Null;
+    }
     fork["root"] = json!(FORK);
     fork["title"] = json!("Branch");
     p.record("open", body);
@@ -216,7 +240,14 @@ async fn gate(State(peer): State<Shared>, Id(id): Id<String>, Json(body): Json<V
     p.inbox["cursor"] = frame["cursor"].clone();
     p.inbox["data"]["gates"] = json!([]);
     p.inbox_tx.send(frame).unwrap();
-    p.watch_tx.send(fixture()["delta"].clone()).unwrap();
+    let delta = fixture()["delta"].clone();
+    p.watch["data"]["entries"]
+        .as_array_mut()
+        .unwrap()
+        .extend_from_slice(delta["data"]["entries"].as_array().unwrap());
+    p.watch["cursor"] = delta["cursor"].clone();
+    p.bootstrap["sessions"][0]["through"] = delta["cursor"].clone();
+    p.watch_tx.send(delta).unwrap();
     p.stopped();
     Json(Value::Null).into_response()
 }
@@ -462,10 +493,35 @@ fn fixture_stream_delivers_preview_gate_answer_tool_result_and_exact_fork() {
             .unwrap();
             app.wait_press("id:fork-turn-1");
             app.wait_for("Branch").unwrap();
+            app.wait_for("Done").unwrap();
             let p = peer.lock().unwrap();
             assert_eq!(p.requests[0], (GATE.into(), fixture()["answer"].clone()));
             assert_eq!(p.requests[1].1["fork"], json!({"session":SID,"at":8}));
             assert_eq!(p.requests[1].1["options"], Value::Null);
+        },
+    );
+}
+
+#[test]
+fn a_cursor_gap_reopens_without_a_cursor_and_replaces_history_and_draft() {
+    run(
+        |p| p.watch["data"]["draft"] = json!({"turn":1, "text":"Old preview"}),
+        |app, peer| {
+            app.wait_for("Write a note").unwrap();
+            app.wait_for("Old preview").unwrap();
+            {
+                let mut p = peer.lock().unwrap();
+                p.watch["data"]["entries"][0]["parts"][0]["text"] = json!("Restored note");
+                p.watch["data"]["draft"] = Value::Null;
+                let mut gap = fixture()["delta"].clone();
+                gap["previous"] = json!(4);
+                p.watch_tx.send(gap).unwrap();
+            }
+            app.wait_for("Restored note").unwrap();
+            assert!(!app.screen().shows("Write a note"));
+            assert!(!app.screen().shows("Old preview"));
+            assert!(!app.screen().shows("Done"));
+            assert_eq!(peer.lock().unwrap().watch_queries, [None, None]);
         },
     );
 }
