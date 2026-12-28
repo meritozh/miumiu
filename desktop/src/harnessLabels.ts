@@ -1,14 +1,6 @@
 import { t } from "nsh/i18n";
 import type { RuntimeMode, Session } from "./watch";
 
-/** The runtime modes the picker offers, from the most asking to the least. */
-export const RUNTIME_MODES: readonly RuntimeMode[] = [
-  "approval-required",
-  "auto-accept-edits",
-  "auto",
-  "full-access",
-];
-
 const MODE_KEYS: Record<RuntimeMode, "approvalRequired" | "autoAcceptEdits" | "auto" | "fullAccess"> = {
   "approval-required": "approvalRequired",
   "auto-accept-edits": "autoAcceptEdits",

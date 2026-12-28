@@ -1,8 +1,8 @@
 import { Overlay, signal, Text, View, type ViewRef } from "nsh";
 import { t } from "nsh/i18n";
-import { modeChipLabel, modeHint, modeLabel, modeNotice, RUNTIME_MODES } from "../harnessLabels";
+import { modeChipLabel, modeHint, modeLabel, modeNotice } from "../harnessLabels";
 import { activeSession, activeSessionExpired, candidates, changeAgent, changeMode, refreshCandidates } from "../store";
-import type { RuntimeMode } from "../watch";
+import { RUNTIME_MODES, type RuntimeMode } from "../watch";
 import { CheckIcon } from "./Icons";
 import { accentBlue } from "./ui";
 
@@ -87,6 +87,7 @@ export function ModePicker() {
             <Text class="text-[11px] font-medium text-muted-foreground px-1 pb-1">
               {t("harness.runtimeModes")}
             </Text>
+            <Text class="text-[11px] text-muted-foreground px-1">{t("harness.modeForkHint")}</Text>
             <Each of={MODE_CHOICES} key={(mode) => mode ?? "default"}>
               {(mode) => (
                 <OptionRow

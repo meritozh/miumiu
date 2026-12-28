@@ -45,7 +45,7 @@ const makeModel = (id: string, name: string, selectable: boolean) => ({
 const mode = { runtime: "approval-required", interaction: "default", fallback: false };
 const session = (id: string, title: string, lastActivityMs = 0) => ({
   head: { ...fixture.snapshot.data.head, id }, title, mode: { ...mode },
-  lastActivityMs, expiredAtMs: null as number | null, pending: [] as string[], state: null as null | string,
+  lastActivityMs, lastTurn: 0, expiredAtMs: null as number | null, pending: [] as string[], state: null as null | string,
 });
 const commandRequest = (id: string, root: string, description: string) => ({
   ...fixture.inbox.data.gates[0], id, root, session: root, ask: { kind: "approval", description },
@@ -248,6 +248,7 @@ function createNativeStubs(opts: StubOptions) {
           opened.push(request);
           const branch = session(`fork-${opened.length}`, "New branch", 4);
           branch.head.agent = request.options?.agent?.profile ?? "builtin";
+          Object.assign(branch.mode, request.options?.mode);
           bootstrap.sessions.push(branch);
           return JSON.stringify(branch.head.id);
         },
@@ -784,8 +785,57 @@ test("a mode edit stays in the chat and an agent selection starts a branch", asy
   await app.waitFor("id:session-row-fork-1");
   expect(stubs.opened[0]).toEqual({
     fork: { session: "sess-1", at: 0 },
-    options: { projectId: null, agent: { kind: "external", profile: "reviewer" } },
+    options: {
+      projectId: null, agent: { kind: "external", profile: "reviewer" },
+      mode: { runtime: "approval-required", interaction: "plan" },
+    },
   });
+});
+
+test("widening the ceiling starts a branch at the last finished entry", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false });
+  await app.host.send("watch-sess-1", fixture.snapshot);
+  await app.host.send("watch-sess-1", fixture.delta);
+  await app.waitFor("id:fork-turn-1");
+  await app.press("id:mode-picker-btn");
+  await app.press("id:mode-option-full-access");
+  await app.waitFor("id:session-row-fork-1");
+  expect(stubs.modes).toEqual([]);
+  expect(stubs.opened).toEqual([{
+    fork: { session: "sess-1", at: 8 },
+    options: { projectId: null, agent: { kind: "builtin" }, mode: { runtime: "full-access", interaction: "default" } },
+  }]);
+});
+
+test("a missing branch point never silently forks an empty transcript", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false });
+  await app.host.send("watch-sess-1", {
+    ...fixture.snapshot,
+    data: {
+      ...fixture.snapshot.data,
+      entries: [{ ...fixture.snapshot.data.entries[0], seq: 140, turn: 5 }],
+    },
+  });
+  await app.waitFor("id:load-older");
+  await app.press("id:mode-picker-btn");
+  await app.press("id:mode-option-full-access");
+  await app.waitFor("Load the last finished turn before starting a branch.");
+  expect(stubs.opened).toEqual([]);
+});
+
+test("switching models preserves the effective permissions of the selected chat", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false });
+  await app.press("id:mode-picker-btn");
+  await app.press("id:mode-plan-toggle");
+  await app.waitFor("Plan · Approval required");
+  await app.press("id:mode-picker-btn");
+  await app.press("id:model-picker-btn");
+  await app.press("id:model-option-gpt-4.1");
+  await app.waitFor("id:session-row-fork-1");
+  expect(stubs.opened).toEqual([{
+    fork: { session: "sess-1", at: 0 },
+    options: { projectId: null, agent: { kind: "builtin" }, mode: { runtime: "approval-required", interaction: "plan" } },
+  }]);
 });
 
 test("withdraw uses a queued receipt from another client", async () => {

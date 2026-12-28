@@ -30,6 +30,7 @@ effort:
   max: "最高"
 
 errors:
+  branchHistory: "请先加载最近完成的轮次，再创建分支。"
   noChatModel: "还没有选择聊天模型。请在下方选择模型，或在设置中设定默认模型。"
   noProvider: "还没有配置模型供应商。请打开设置配置一个供应商。"
   memoryNotEnabled: "这个 daemon 没有启用记忆（knowledge/memory）。"
@@ -119,6 +120,7 @@ harness:
     fullAccess: "从不询问。"
   modePicker: "模式"
   runtimeModes: "运行模式"
+  modeForkHint: "超出本次对话最初授予的权限时，会从最近完成的轮次创建分支。"
   plan: "计划"
   planHint: "轮次只读，不做任何修改。"
   externalAgentsHint: "在任何模式下，外部 agent 都自己决定哪些操作要问，可能不问就改文件、跑命令，计划模式也一样。MiuMiu 只回答它问的，按这里选的模式；其余的不会到你这里。"

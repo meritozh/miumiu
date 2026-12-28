@@ -5,7 +5,7 @@ import { setLocale, t } from "nsh/i18n";
 import { bridge } from "./bridge";
 import { httpStatus } from "./daemonError";
 import {
-  displayTurns, openGates, type Entry, type Gate, type GateCommand, type Hints, type InboxFrame,
+  displayTurns, needsBranch, openGates, type Entry, type Gate, type GateCommand, type Hints, type InboxFrame,
   type Mode, type Session, type SessionFrame,
 } from "./watch";
 import type {
@@ -946,16 +946,33 @@ export async function forkFromTurn(turn: EnrichedTurn): Promise<void> {
   if (session && at !== null) await withErrorToast(() => openChat(undefined, { session, at }));
 }
 
-function branchPoint() {
-  const session = activeSessionId();
+function branchPoint(session: Session | null) {
   if (!session) return undefined;
-  return { session, at: turns().findLast(t => t.end !== null)?.end ?? 0 };
+  const at = turns().findLast(t => t.end !== null)?.end;
+  // The first page can consist entirely of an unfinished turn. Never
+  // substitute an empty branch for a missing closed entry.
+  if (at == null && (olderBefore() || session.lastTurn > 1 || (session.lastTurn === 1 && !isStreamingActive()))) {
+    throw new Error(t("errors.branchHistory"));
+  }
+  return { session: session.head.id, at: at ?? 0 };
+}
+
+function branchOptions(session: Session | null, agent: string, change?: Partial<Mode>) {
+  const mode = session?.mode;
+  return {
+    projectId: session?.head.projectId ?? null,
+    agent: agent === "builtin" ? { kind: "builtin" as const } : { kind: "external" as const, profile: agent },
+    mode: mode && { runtime: mode.runtime, interaction: mode.interaction, ...change },
+  };
 }
 
 export async function changeMode(mode: Partial<Mode>) {
   await withErrorToast(async () => {
     const session = activeSession();
     if (!session) return openChat({ projectId: null, mode });
+    if (needsBranch(session.head.ceiling, mode)) {
+      return openChat(branchOptions(session, session.head.agent, mode), branchPoint(session));
+    }
     await bridge.changeMode(session.head.id, mode);
     await refreshSessions();
   });
@@ -966,11 +983,9 @@ export async function refreshCandidates() {
 }
 
 export async function changeAgent(id: string) {
-  if (activeSession()?.head.agent === id) return;
-  await withErrorToast(() => openChat({
-    projectId: activeSession()?.head.projectId ?? null,
-    agent: id === "builtin" ? { kind: "builtin" } : { kind: "external", profile: id },
-  }, branchPoint()));
+  const session = activeSession();
+  if (session?.head.agent === id) return;
+  await withErrorToast(() => openChat(branchOptions(session, id), branchPoint(session)));
 }
 
 export async function setModelAndEffort(
@@ -978,14 +993,14 @@ export async function setModelAndEffort(
   model: string,
   reasoningEffort: ReasoningEffort | null | undefined,
 ) {
-  const fork = branchPoint();
-  const projectId = activeSession()?.head.projectId ?? null;
+  const session = activeSession();
   const generation = sessionGeneration;
   await withErrorToast(async () => {
+    const fork = branchPoint(session);
     const route = await bridge.setChatRoute({ provider, model, reasoningEffort });
     settingsRead++;
     chatRoute.set(route);
-    if (generation === sessionGeneration && fork) await openChat({ projectId }, fork);
+    if (generation === sessionGeneration && fork) await openChat(branchOptions(session, "builtin"), fork);
   });
 }
 

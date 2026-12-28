@@ -30,6 +30,7 @@ effort:
   max: "Max"
 
 errors:
+  branchHistory: "Load the last finished turn before starting a branch."
   noChatModel: "No chat model selected yet. Choose a model below or set a default in Settings."
   noProvider: "No model provider configured yet. Open Settings to configure a provider."
   memoryNotEnabled: "This daemon doesn't have memory (knowledge/memory) enabled."
@@ -119,6 +120,7 @@ harness:
     fullAccess: "Never asks."
   modePicker: "Mode"
   runtimeModes: "Runtime mode"
+  modeForkHint: "Granting more access than this chat originally allowed starts a branch at the last finished turn."
   plan: "Plan"
   planHint: "Turns only read and change nothing."
   externalAgentsHint: "In every mode, an external agent decides which of its actions to ask about and may edit files or run commands without asking, even in Plan. MiuMiu answers only what it asks, by this mode; the rest never reaches you."

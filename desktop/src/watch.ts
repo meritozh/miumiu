@@ -1,6 +1,8 @@
 import type { ArtifactRef, AttachmentRef, ConversationItemRecord, EnrichedTurn } from "./types";
 
-export type RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access";
+/** Picker order, from the least to the most permission. The daemon enforces the grant. */
+export const RUNTIME_MODES = ["approval-required", "auto-accept-edits", "auto", "full-access"] as const;
+export type RuntimeMode = (typeof RUNTIME_MODES)[number];
 export interface Mode {
   runtime: RuntimeMode;
   interaction: "plan" | "default";
@@ -19,10 +21,16 @@ export interface Session {
   head: Head;
   title: string | null;
   mode: Mode & { requested?: RuntimeMode | null; fallback: boolean };
+  lastTurn: number;
   state: "running" | "stopping" | { ended: Outcome } | null;
   pending?: string[];
   lastActivityMs: number;
   expiredAtMs: number | null;
+}
+
+export function needsBranch(ceiling: Mode, change: Partial<Mode>) {
+  return (change.interaction === "default" && ceiling.interaction === "plan") ||
+    (change.runtime !== undefined && RUNTIME_MODES.indexOf(change.runtime) > RUNTIME_MODES.indexOf(ceiling.runtime));
 }
 
 export type ApprovalDecision = "accept" | "acceptForSession" | "decline" | "cancel";
