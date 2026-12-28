@@ -413,7 +413,7 @@ pub fn builtin_gate(effect: &ToolEffectContract, mode: &EffectiveMode, session_c
     if !exposes(effect, mode) {
         return Gate::Refuse;
     }
-    if never_asks(effect) || mode.runtime == RuntimeMode::FullAccess {
+    if never_asks(effect) || (mode.runtime == RuntimeMode::FullAccess && effect.approval != ApprovalClass::Explicit) {
         return Gate::Allow;
     }
     if session_consent {
@@ -512,6 +512,14 @@ mod tests {
             assert_eq!(exposes(&effect, &mode(Full, InteractionMode::Plan)), in_plan == Allow, "{name} exposed in plan");
             assert!(exposes(&effect, &mode(Required, InteractionMode::Default)), "{name} exposed outside plan");
         }
+    }
+
+    #[test]
+    fn explicit_writes_need_consent_even_in_full_access() {
+        let write = ToolEffectContract::non_idempotent_write().with_approval(ApprovalClass::Explicit);
+        let full = EffectiveMode::default();
+        assert_eq!(builtin_gate(&write, &full, false), Gate::Ask);
+        assert_eq!(builtin_gate(&write, &full, true), Gate::Allow);
     }
 
     #[test]

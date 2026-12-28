@@ -12,8 +12,10 @@ pub enum ApprovalClass {
     Child,
     /// Writes only what MiuMiu itself records.
     Internal,
+    /// Requires explicit Owner consent even in full access mode.
+    Explicit,
     /// Anything else: a command, a script, a tool from outside. The most
-    /// conservative, so the default.
+    /// common case and the default.
     #[default]
     Command,
 }
