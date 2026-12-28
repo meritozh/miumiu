@@ -314,7 +314,7 @@ async fn memory_operations_publish_inbox_hints_and_preserve_revision_conflicts()
     let page = b.memories(&q).await.unwrap();
     assert_eq!(
         page.distillation,
-        miumiu_contracts::memory::DistillationState::Active
+        miumiu_core::memory::DistillationState::Active
     );
     assert_eq!(page.memories[0].id, first.id);
     q.after = page.next;

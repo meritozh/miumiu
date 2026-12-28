@@ -19,11 +19,10 @@ pub use profiles::{driver_for, external_drivers};
 pub(crate) use profiles::configured_drivers;
 use launch::Connect;
 pub use launch::Env;
-use miumiu_contracts::agents::{DriverTraits, NativeBinding};
-use miumiu_contracts::permission::EffectiveMode;
 use miumiu_core::{
+    agents::{DriverTraits, NativeBinding},
     brief::Disclosure,
-    permission::{Jail, ModeRow},
+    permission::{EffectiveMode, Jail, ModeRow},
 };
 use std::{os::unix::fs::MetadataExt, time::SystemTime};
 use tokio::sync::mpsc;

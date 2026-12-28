@@ -88,7 +88,7 @@ pub trait ToolHandler: Send + Sync {
     ) -> anyhow::Result<serde_json::Value>;
 }
 
-pub type Tool = miumiu_contracts::tool::Tool<Arc<dyn ToolHandler>>;
+pub type Tool = miumiu_core::tool::Tool<Arc<dyn ToolHandler>>;
 
 /// Result of a tool execution.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

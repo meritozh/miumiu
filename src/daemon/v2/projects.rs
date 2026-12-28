@@ -9,7 +9,7 @@ use axum::{
     routing::{get, patch},
     Json, Router,
 };
-use miumiu_contracts::session::ProjectRecord;
+use wire::ProjectRecord;
 use miumiu_core::{profiles::WORKSPACE_READ, session::SessionId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

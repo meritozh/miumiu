@@ -6,8 +6,8 @@ use super::{
     Error, Result,
 };
 use futures::FutureExt;
-use miumiu_contracts::agents::NativeBinding;
 use miumiu_core::{
+    agents::NativeBinding,
     brief::{brief, Bounds, Brief, Disclosure, Export, Goal, Purpose, SourcePin},
     decide::{Event, ExternalResult, Rejection, SessionView},
     entry::{

@@ -1,5 +1,5 @@
-use miumiu_contracts::{
-    daemon::SetupProviderOption,
+use miumiu_contracts::daemon::SetupProviderOption;
+use miumiu_core::{
     llm::{ModelInfo, ProviderId, ReasoningEffort, RouteConfig},
     model::{KeySource, ModelSource},
 };

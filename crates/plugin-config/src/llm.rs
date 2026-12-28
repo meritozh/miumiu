@@ -4,7 +4,7 @@
 //! the runtime model registry. This module is now just
 //! a thin parser + required-task-type sanity check.
 
-use miumiu_contracts::llm::{LlmConfig, REQUIRED_TASK_TYPES};
+use miumiu_core::llm::{LlmConfig, REQUIRED_TASK_TYPES};
 
 pub fn load_llm_config(raw: &serde_json::Value) -> anyhow::Result<LlmConfig> {
     let llm = raw
@@ -66,7 +66,7 @@ mod tests {
         raw["llm"]["memoryInference"] = serde_json::json!({ "trustedProviders": ["anthropic"] });
         let config = load_llm_config(&raw).unwrap();
         assert!(config.providers.is_empty());
-        assert_eq!(config.memory_inference.trusted_providers, vec![miumiu_contracts::llm::ProviderId::Anthropic]);
+        assert_eq!(config.memory_inference.trusted_providers, vec![miumiu_core::llm::ProviderId::Anthropic]);
 
         let raw = serde_json::json!({
             "llm": {

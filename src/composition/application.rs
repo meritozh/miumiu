@@ -128,8 +128,8 @@ impl Composition {
         self.router.registry()
     }
 
-    pub fn distillation_state(&self) -> miumiu_contracts::memory::DistillationState {
-        use miumiu_contracts::memory::DistillationState;
+    pub fn distillation_state(&self) -> miumiu_core::memory::DistillationState {
+        use miumiu_core::memory::DistillationState;
         if !self.config.memory.distill.enabled {
             return DistillationState::Disabled;
         }

@@ -1,11 +1,9 @@
 //! Plan maintenance only between complete call groups. The expensive model
 //! work runs outside the actor. Its answer carries the exact epoch and tip.
 use super::Result;
-use miumiu_contracts::{
+use miumiu_core::{
     llm::StopReason,
     model::{AssistantContent, ModelResponse},
-};
-use miumiu_core::{
     decide::{Rejection, SessionView},
     entry::{Author, Entry, Part},
     render::{Compaction, Message, RequestPlan},

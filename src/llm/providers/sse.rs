@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use base64::Engine;
 use futures::{Stream, StreamExt};
-use miumiu_contracts::llm::ImageSource;
-use miumiu_contracts::model::ModelError;
+use miumiu_core::llm::ImageSource;
+use miumiu_core::model::ModelError;
 
 const MAX_ERROR_BODY_BYTES: usize = 4_096;
 /// A stream that delivers no bytes for this long is treated as stalled. Providers send

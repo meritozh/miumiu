@@ -1,12 +1,12 @@
 //! Capabilities supplied by the host. Drivers report observations and have
 //! no handle to the actor's session state or the writer.
 use async_trait::async_trait;
-use miumiu_contracts::{agents::NativeBinding, permission::RequestKind};
 use miumiu_core::{
+    agents::NativeBinding,
     brief::Disclosure,
     decide::{ChangeSet, Completion},
     entry::{Execution, Intent},
-    permission::{EffectiveMode, Reach},
+    permission::{EffectiveMode, Reach, RequestKind},
     session::{EffectKey, SessionSpec, ToolDefinition},
     tool::ToolEffectContract,
 };

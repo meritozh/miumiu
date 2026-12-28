@@ -1,6 +1,6 @@
 //! Shared prefix assertions against both production encoders.
 use super::{anthropic::AnthropicModel, openai_responses::OpenAiResponsesModel};
-use miumiu_contracts::model::{ModelMessage, ModelRequest};
+use miumiu_core::model::{ModelMessage, ModelRequest};
 use serde_json::{json, Value};
 
 // The JSON envelope isn't itself appendable. Compare all fixed fields and the

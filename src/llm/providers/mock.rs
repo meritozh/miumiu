@@ -3,8 +3,8 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use miumiu_contracts::llm::{StopReason, TokenUsage};
-use miumiu_contracts::model::{
+use miumiu_core::llm::{StopReason, TokenUsage};
+use miumiu_core::model::{
     AssistantContent, ModelClient, ModelError, ModelRequest, ModelResponse, ModelStream,
     ModelStreamEvent, ModelToolCall,
 };

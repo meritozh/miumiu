@@ -7,12 +7,12 @@ use std::sync::RwLock;
 
 use anyhow::{bail, Result};
 
-use miumiu_contracts::llm::{
+use miumiu_core::llm::{
     Capabilities, LlmConfig, LlmProviderConfig, Modalities, Modality, ModelInfo, ModelLimit,
     PartialModelInfo, ProviderId, ReasoningEffort, RouteConfig, SecretString, TaskType,
 };
 
-pub use miumiu_contracts::model::{
+pub use miumiu_core::model::{
     KeySource, ModelSource, ProviderEntry, ResolvedModel, RoutedModel,
 };
 
@@ -507,7 +507,7 @@ fn resolve_key(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use miumiu_contracts::llm::{PartialModelLimit, RouteConfig};
+    use miumiu_core::llm::{PartialModelLimit, RouteConfig};
 
     fn catalog_sample() -> Vec<ModelInfo> {
         let caps = |img| Capabilities {

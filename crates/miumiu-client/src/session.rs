@@ -1,4 +1,4 @@
-use miumiu_contracts::llm::ProviderId;
+use miumiu_core::llm::ProviderId;
 use miumiu_core::permission::{EffectiveMode, InteractionMode, RuntimeMode};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;

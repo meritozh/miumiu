@@ -13,7 +13,7 @@ use acp_router::{
 };
 use anyhow::{ensure, Context, Result};
 use futures::future::BoxFuture;
-use miumiu_contracts::permission::RuntimeMode::*;
+use miumiu_core::permission::RuntimeMode::*;
 use plugin_config::{CustomAgent, HarnessEntry};
 use crate::kernel::ports::ExternalAgent;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
@@ -237,7 +237,7 @@ fn result_usage(meta: &Meta, _: bool) -> Option<(u64, u64)> {
 mod tests {
     use super::*;
     use crate::kernel::ports::ExternalTarget;
-    use miumiu_contracts::permission::{EffectiveMode, InteractionMode};
+    use miumiu_core::permission::{EffectiveMode, InteractionMode};
     use std::os::unix::fs::PermissionsExt;
 
     #[test]

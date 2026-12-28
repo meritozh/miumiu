@@ -8,7 +8,7 @@ pub(crate) mod wire;
 use crate::llm::registry::RoutedModel;
 use crate::llm::types::ProviderId;
 use anyhow::Result;
-use miumiu_contracts::model::ModelClient;
+use miumiu_core::model::ModelClient;
 use std::sync::Arc;
 
 /// Builds the wire client for one authenticated route. The router calls it on every

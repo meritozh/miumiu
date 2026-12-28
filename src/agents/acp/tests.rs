@@ -5,13 +5,13 @@ use super::{
     AcpDriver,
 };
 use crate::kernel::ports::{Observed, ExternalAgent, ExternalEnd, ExternalTarget, ExternalSpec, Probe, Verdict};
-use miumiu_core::{brief::Disclosure, session::EffectKey, permission::Reach};
-use miumiu_contracts::agents::DriverModes;
 use crate::tools::sandbox::{ProtectedPath, Protection, Sandbox};
 use acp_core::schema as v2;
-use miumiu_contracts::{
+use miumiu_core::{
     agents::NativeBinding,
-    permission::{EffectiveMode, InteractionMode, RuntimeMode},
+    brief::Disclosure,
+    permission::{DriverModes, EffectiveMode, InteractionMode, Reach, RuntimeMode},
+    session::EffectKey,
 };
 use plugin_config::{AcpModes, CustomAgent};
 use std::path::{Path, PathBuf};
@@ -613,7 +613,7 @@ async fn each_mode_holds_the_session_to_the_agents_mode_its_table_maps() {
         let rig = Rig::new(Script::answering([answer(vec!["held"])]), entry(None));
         assert_eq!(
             rig.driver.traits().modes,
-            DriverModes::Runtime(miumiu_contracts::permission::RuntimeModes::of(&RuntimeMode::ALL))
+            DriverModes::Runtime(miumiu_core::permission::RuntimeModes::of(&RuntimeMode::ALL))
         );
         let (outcome, _) = rig.run(Run::at(mode)).await;
         assert!(matches!(&outcome, ExternalEnd::Answered { .. }), "{outcome:?}");

@@ -389,14 +389,14 @@ mod tests {
             .unwrap()
         });
         let router = |memory_provider: &str| {
-            let config: miumiu_contracts::llm::LlmConfig = serde_json::from_value(serde_json::json!({
+            let config: miumiu_core::llm::LlmConfig = serde_json::from_value(serde_json::json!({
                 "providers": {"openai": {"apiKey": "test-only"}, "anthropic": {"apiKey": "test-only"}},
                 "routing": {"chat": {"provider": "openai", "model": "m"}, "general": {"provider": "openai", "model": "m"}, "memory": {"provider": memory_provider, "model": "m"}}
             }))
             .unwrap();
             let connect = model.clone();
             let provider: crate::llm::providers::ConnectModel = Arc::new(move |_: &crate::llm::registry::RoutedModel, _: &str| {
-                Ok(Arc::new(connect.clone()) as Arc<dyn miumiu_contracts::model::ModelClient>)
+                Ok(Arc::new(connect.clone()) as Arc<dyn miumiu_core::model::ModelClient>)
             });
             let registry = Arc::new(Registry::build(models.to_vec(), &config).unwrap());
             Arc::new(LlmRouter::new(registry, [(crate::llm::types::ProviderId::OpenAi, provider.clone()), (crate::llm::types::ProviderId::Anthropic, provider)]))
@@ -418,7 +418,7 @@ mod tests {
 
     #[test]
     fn the_task_is_memory_when_routed_and_trusted_else_general_when_trusted() {
-        use miumiu_contracts::llm::LlmConfig;
+        use miumiu_core::llm::LlmConfig;
         let models = ["openai", "anthropic"].map(|provider| -> crate::llm::types::ModelInfo {
             serde_json::from_value(serde_json::json!({
                 "id": "m", "provider": provider, "name": "M", "limit": {"context": 1000, "output": 100},

@@ -8,7 +8,7 @@ use super::{
     types::{AssistantMessage, ChatRequest, ProviderId, TaskType},
 };
 use anyhow::Context;
-use miumiu_contracts::model::{ModelClient, ModelRequest};
+use miumiu_core::model::{ModelClient, ModelRequest};
 use std::{collections::HashMap, sync::Arc};
 
 pub struct LlmRouter {

@@ -1,8 +1,8 @@
 use crate::load_llm_config;
 use crate::RuntimePaths;
-use miumiu_contracts::llm::{LlmConfig, LlmProviderConfig, ProviderId, RouteConfig, TaskType};
-use miumiu_contracts::mcp::McpServerConfig;
-use miumiu_contracts::permission::RuntimeMode;
+use miumiu_core::llm::{LlmConfig, LlmProviderConfig, ProviderId, RouteConfig, TaskType};
+use miumiu_core::mcp::McpServerConfig;
+use miumiu_core::permission::RuntimeMode;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -114,7 +114,7 @@ pub struct AppConfig {
     pub harnesses: BTreeMap<String, HarnessEntry>,
     #[serde(default, rename = "shadowPlannerEnabled")]
     pub shadow_planner_enabled: bool,
-    pub llm: miumiu_contracts::llm::LlmConfig,
+    pub llm: miumiu_core::llm::LlmConfig,
     pub agents: AgentProfilesConfig,
     /// Filesystem root that the LLM-driven file tools (`read`, `write`, `edit`,
     /// `glob`, `grep`) are allowed to touch. If unset, defaults to the process
@@ -285,8 +285,8 @@ impl AgentRunBudgetConfig {
             && self.max_duration_secs.is_none()
     }
 
-    pub fn to_runtime(&self) -> miumiu_contracts::llm::AgentRunBudget {
-        miumiu_contracts::llm::AgentRunBudget {
+    pub fn to_runtime(&self) -> miumiu_core::llm::AgentRunBudget {
+        miumiu_core::llm::AgentRunBudget {
             max_model_iterations: self.max_model_iterations,
             max_total_tokens: self.max_total_tokens,
             max_duration: self
@@ -497,10 +497,10 @@ fn validate_shell_env(names: &[String]) -> Result<(), ConfigError> {
 fn validate_harnesses(agents: &BTreeMap<String, HarnessEntry>) -> Result<(), ConfigError> {
     let invalid = |id: &str, reason: &str| Err(ConfigError::Validation(format!("harnesses.{id}: {reason}")));
     for (id, agent) in agents {
-        if id == miumiu_contracts::agents::BUILTIN {
+        if id == miumiu_core::agents::BUILTIN {
             return invalid(id, "builtin is reserved for the built-in harness");
         }
-        if !miumiu_contracts::agents::is_profile_id(id) {
+        if !miumiu_core::agents::is_profile_id(id) {
             return invalid(id, "the id must be 1 to 64 lowercase letters, digits or '-'");
         }
         let (command, env, model, modes) = match agent {
@@ -664,8 +664,8 @@ pub fn stub_config_json() -> serde_json::Value {
 
 /// Validate every provider in the fallback chain before opening storage.
 fn validate_route(
-    route: &miumiu_contracts::llm::RouteConfig,
-    task_type: miumiu_contracts::llm::TaskType,
+    route: &miumiu_core::llm::RouteConfig,
+    task_type: miumiu_core::llm::TaskType,
     config_path: &str,
 ) -> Result<ProviderId, ConfigError> {
     let provider = ProviderId::from_route_name(&route.provider).ok_or_else(|| {
@@ -769,7 +769,7 @@ pub fn load_config(paths: &RuntimePaths) -> Result<LoadConfigResult, ConfigError
         }
     }
     let mut read_warnings = read_older_profile_features(&mut parsed)?;
-    let retired = miumiu_contracts::llm::RETIRED_TOPIC_ROUTE;
+    let retired = miumiu_core::llm::RETIRED_TOPIC_ROUTE;
     if parsed["llm"]["routing"].get(retired).is_some() {
         read_warnings.push(format!("Topic routing was retired. Remove the ignored `llm.routing.{retired}` from config.json."));
     }

@@ -21,7 +21,7 @@ use tokio::sync::{Mutex, Semaphore};
 // Configuration
 // ---------------------------------------------------------------------------
 
-pub use miumiu_contracts::mcp::*;
+pub use miumiu_core::mcp::*;
 
 // Internal connection state
 // ---------------------------------------------------------------------------

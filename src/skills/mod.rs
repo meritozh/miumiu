@@ -9,7 +9,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub use miumiu_contracts::extensions::{
+pub use miumiu_core::extensions::{
     SkillLoadDiagnostic, SkillLoadReport, SkillPackage, SkillScript,
 };
 

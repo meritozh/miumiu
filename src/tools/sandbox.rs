@@ -4,7 +4,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub use miumiu_contracts::workspace::SandboxLimits;
+pub use miumiu_core::workspace::SandboxLimits;
 
 /// Workspace jail and process confinement. All file-tool paths must canonicalize to a
 /// descendant of `root`. Symlinks that escape the root are rejected, and so is any path

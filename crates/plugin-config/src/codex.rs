@@ -14,8 +14,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::Deserialize;
 
-use miumiu_contracts::llm::SecretString;
-use miumiu_contracts::llm::{
+use miumiu_core::llm::SecretString;
+use miumiu_core::llm::{
     Capabilities, Modalities, Modality, ModelInfo, ModelLimit, ProviderId,
 };
 

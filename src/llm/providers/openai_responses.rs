@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use futures::StreamExt;
-use miumiu_contracts::llm::{ReasoningEffort, StopReason, TokenUsage};
-use miumiu_contracts::model::{
+use miumiu_core::llm::{ReasoningEffort, StopReason, TokenUsage};
+use miumiu_core::model::{
     AssistantContent, ModelClient, ModelError, ModelMessage, ModelRequest, ModelResponse,
     ModelStream, ModelStreamEvent, ModelToolCall, ReasoningProviderKind, ToolResultContent,
     UserContent,
@@ -1081,7 +1081,7 @@ impl ResponsesStreamState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use miumiu_contracts::model::ModelToolDefinition;
+    use miumiu_core::model::ModelToolDefinition;
 
     #[test]
     fn cache_keys_partition_accounts_sessions_and_heads_but_not_input_or_token_refresh() {

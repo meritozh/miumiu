@@ -15,8 +15,8 @@ mod watch;
 
 use committer::Committer;
 pub use history::{PreviewDigest, PurgeReport};
-use miumiu_contracts::model::ModelClient;
 use miumiu_core::{
+    model::ModelClient,
     decide::{ChangeSet, Receipt, Rejection, Submission},
     entry::{Answer, Resolution},
     permission::{exposes, EffectiveMode},
@@ -100,7 +100,7 @@ pub struct Drivers {
     pub model: Arc<dyn ModelClient>,
     pub clock: Arc<dyn Clock>,
     /// Host ceilings for newly admitted turns. Never supplied by an HTTP client.
-    pub turn_limits: miumiu_contracts::llm::AgentRunBudget,
+    pub turn_limits: miumiu_core::llm::AgentRunBudget,
     /// Lookup by the frozen model, with output space already reserved.
     pub input_tokens: Arc<dyn Fn(&Model) -> anyhow::Result<usize> + Send + Sync>,
 }
@@ -108,7 +108,7 @@ pub struct Drivers {
 impl Drivers {
     /// The host can stop an external agent on a deadline but cannot count
     /// its private model requests or enforce its token limit.
-    pub(crate) fn permits_external(limits: &miumiu_contracts::llm::AgentRunBudget) -> bool {
+    pub(crate) fn permits_external(limits: &miumiu_core::llm::AgentRunBudget) -> bool {
         limits.max_model_iterations.is_none() && limits.max_total_tokens.is_none()
     }
 }

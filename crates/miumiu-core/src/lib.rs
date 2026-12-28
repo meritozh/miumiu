@@ -1,19 +1,27 @@
+//! Session decisions and shared domain types. Hosts supply I/O.
+pub mod agents;
+pub mod brief;
+pub mod budget;
+pub mod decide;
 pub mod effect;
+pub mod entry;
+pub mod extensions;
 pub mod feature;
+pub mod llm;
+pub mod mcp;
+pub mod memory;
+pub mod model;
 pub mod permission;
+pub mod profiles;
+pub mod prompt;
+pub mod render;
+pub mod restart;
+pub mod session;
+pub mod tool;
+pub mod workspace;
 
 pub use effect::EffectClass;
 pub use feature::{
     FeatureId, FeatureProfile, FeatureProfileError, FeatureScopeId, FeatureSnapshot,
     ProfileFeature,
 };
-
-pub mod profiles;
-pub mod tool;
-pub mod entry;
-pub mod restart;
-pub mod session;
-pub mod render;
-pub mod budget;
-pub mod brief;
-pub mod decide;

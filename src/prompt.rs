@@ -60,7 +60,7 @@ pub fn configured_system_prompt(standing_orders: &[serde_json::Value]) -> String
     system_prompt(&format_standing_orders(standing_orders))
 }
 
-pub use miumiu_contracts::prompt::*;
+pub use miumiu_core::prompt::*;
 
 #[derive(Clone)]
 struct RegisteredContribution {

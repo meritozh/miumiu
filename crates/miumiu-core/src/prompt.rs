@@ -10,7 +10,7 @@ pub enum PromptTarget {
 pub struct PromptRequest {
     pub session_id: String,
     /// The same session project snapshot used to bind the turn's tools.
-    pub project: Option<crate::session::ProjectRecord>,
+    pub project: Option<crate::workspace::ProjectRecord>,
 }
 
 pub type PromptRenderer = Arc<dyn Fn(&PromptRequest) -> String + Send + Sync>;

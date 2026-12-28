@@ -6,7 +6,7 @@ use crate::llm::{
     },
     types::{LlmConfig, ModelInfo},
 };
-use miumiu_contracts::model::ModelMessage;
+use miumiu_core::model::ModelMessage;
 use serde_json::json;
 
 const NAME: &str = "vendor/same-name";

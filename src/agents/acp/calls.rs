@@ -16,8 +16,9 @@ use crate::tools::sandbox::canonical;
 use acp_core::{acp_v2, schema as v2};
 use anyhow::{Context, Result};
 use futures::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
-use miumiu_contracts::permission::{EffectiveMode, RequestKind};
-use miumiu_core::permission::{agent_disposition, Disposition, ModeRow, Operation, OperationKind};
+use miumiu_core::permission::{
+    agent_disposition, Disposition, EffectiveMode, ModeRow, Operation, OperationKind, RequestKind,
+};
 use serde_json::{json, Value};
 use std::{collections::HashMap, path::PathBuf};
 use tokio::sync::mpsc;

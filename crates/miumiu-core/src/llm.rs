@@ -1,4 +1,5 @@
-pub use crate::secret::SecretString;
+mod key;
+pub use key::SecretString;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 

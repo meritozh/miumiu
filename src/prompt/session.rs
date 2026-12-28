@@ -2,7 +2,7 @@
 //! context belong in entries. The owner card is a separate head field.
 use super::{PromptRequest, PromptRuntime, PromptTarget, MEMORY_PROMPT_GUIDANCE};
 use crate::skills::SkillPackage;
-use miumiu_contracts::session::ProjectRecord;
+use miumiu_core::workspace::ProjectRecord;
 use miumiu_core::profiles::{FeatureId, FeatureSnapshot, KNOWLEDGE_MEMORY};
 use std::path::Path;
 

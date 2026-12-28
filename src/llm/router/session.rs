@@ -3,7 +3,7 @@ use super::{LlmRouter, ProviderId, Registry, RoutedModel, TaskType};
 use crate::llm::{types::ReasoningEffort, window::WindowBudget};
 use anyhow::{ensure, Context};
 use futures::StreamExt;
-use miumiu_contracts::model::{
+use miumiu_core::model::{
     ModelClient, ModelError, ModelRequest, ModelResponse, ModelStream, ModelStreamEvent,
 };
 use miumiu_core::session::{self, Model};

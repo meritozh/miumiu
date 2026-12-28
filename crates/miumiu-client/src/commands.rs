@@ -3,7 +3,8 @@ use crate::{
     connection::{bounded, command, successful},
     *,
 };
-use miumiu_contracts::{daemon::path_segment, llm::RouteConfig};
+use miumiu_contracts::daemon::path_segment;
+use miumiu_core::llm::RouteConfig;
 use reqwest::Method;
 use uuid::Uuid;
 

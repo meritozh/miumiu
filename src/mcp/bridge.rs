@@ -8,7 +8,7 @@ use crate::features::{FeatureId, FeatureScopeId, EXTENSION_MCP};
 use crate::mcp::client::McpClientManager;
 use crate::tools::registry::{ToolRegistration, ToolRegistry};
 use crate::tools::types::{Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
-use miumiu_contracts::mcp::McpToolInfo;
+use miumiu_core::mcp::McpToolInfo;
 
 struct McpToolHandler {
     server_name: String,

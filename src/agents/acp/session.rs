@@ -6,15 +6,14 @@ use super::{
     spec::{narrowest_row, session_mode},
 };
 use crate::kernel::ports::{Observed, ExternalEnd};
-use miumiu_core::permission::{Jail, ModeRow, Reach};
 use acp_core::{
     acp::{self, Client, ConnectTo},
     schema as v2,
 };
 use anyhow::{bail, ensure, Context, Result};
-use miumiu_contracts::{
+use miumiu_core::{
     agents::NativeBinding,
-    permission::{EffectiveMode, RuntimeMode},
+    permission::{EffectiveMode, Jail, ModeRow, Reach, RuntimeMode},
 };
 use plugin_config::AcpModes;
 use std::{path::Path, time::Duration};

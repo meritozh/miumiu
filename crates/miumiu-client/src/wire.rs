@@ -1,6 +1,7 @@
 use crate::{Entry, Gate, Head, ModelSummary, ProviderSummary, Session, UpdateProjectRequest};
-pub use miumiu_contracts::memory::DistillationState;
-use miumiu_contracts::{llm::RouteConfig, session::ProjectRecord};
+pub use miumiu_core::memory::DistillationState;
+use miumiu_core::llm::RouteConfig;
+pub use miumiu_core::workspace::ProjectRecord;
 use miumiu_core::permission::DriverModes;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -28,9 +29,9 @@ pub struct Bootstrap {
     pub sessions: Vec<Session>,
     pub providers: Vec<ProviderSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mcp: Vec<miumiu_contracts::mcp::McpConnectionStatus>,
+    pub mcp: Vec<miumiu_core::mcp::McpConnectionStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub skills: Vec<miumiu_contracts::extensions::SkillPackage>,
+    pub skills: Vec<miumiu_core::extensions::SkillPackage>,
     pub models: Vec<ModelSummary>,
     pub chat_route: Option<RouteConfig>,
 }

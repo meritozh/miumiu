@@ -1,5 +1,5 @@
 //! Agent profile names, execution capabilities and native session bindings.
-pub use miumiu_core::permission::DriverModes;
+use crate::permission::DriverModes;
 use serde::{Deserialize, Serialize};
 
 pub const BUILTIN: &str = "builtin";

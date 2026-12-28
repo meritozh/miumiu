@@ -1,9 +1,8 @@
 //! Session coverage and revision identity are independent of the transport.
 use super::{hash, Stamp};
-use miumiu_contracts::agents::{DriverModes, DriverTraits};
-use miumiu_core::permission::ModeRow;
+use miumiu_core::agents::DriverTraits;
 use acp_core::{schema as v2, PermissionMode};
-use miumiu_contracts::permission::{RuntimeMode, RuntimeModes};
+use miumiu_core::permission::{DriverModes, ModeRow, RuntimeMode, RuntimeModes};
 use plugin_config::{AcpModes, HarnessEntry};
 use std::{os::unix::fs::MetadataExt, path::Path};
 

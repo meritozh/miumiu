@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use futures::StreamExt;
-use miumiu_contracts::llm::{ReasoningEffort, StopReason, TokenUsage};
-use miumiu_contracts::model::{
+use miumiu_core::llm::{ReasoningEffort, StopReason, TokenUsage};
+use miumiu_core::model::{
     AssistantContent, ModelClient, ModelError, ModelMessage, ModelRequest, ModelResponse,
     ModelStream, ModelStreamEvent, ModelToolCall, ReasoningProviderKind, ToolResultContent,
     UserContent,
@@ -919,7 +919,7 @@ impl AnthropicStreamState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use miumiu_contracts::model::ModelToolDefinition;
+    use miumiu_core::model::ModelToolDefinition;
 
     #[test]
     fn endpoint_normalization_and_body_construction_handle_cache_thinking_and_merges() {

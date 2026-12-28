@@ -11,8 +11,8 @@ use crate::{
     },
 };
 use control::{approval, required};
-use miumiu_contracts::model::{ModelMessage, ModelRequest, UserContent};
 use miumiu_core::{
+    model::{ModelMessage, ModelRequest, UserContent},
     entry::{Ask, ContextKind, ModelItem, Outcome, ToolResult},
     permission::InteractionMode,
     profiles::{ORCHESTRATION_DELEGATE, WORKSPACE_READ},

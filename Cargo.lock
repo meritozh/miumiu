@@ -3612,22 +3612,21 @@ name = "miumiu-contracts"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "blake3",
- "futures-core",
  "libc",
- "miumiu-core",
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.24",
 ]
 
 [[package]]
 name = "miumiu-core"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "async-trait",
  "blake3",
+ "futures-core",
  "proptest",
  "serde",
  "serde_json",
@@ -5265,7 +5264,6 @@ dependencies = [
  "base64 0.23.1",
  "dirs",
  "http",
- "miumiu-contracts",
  "miumiu-core",
  "serde",
  "serde_json",
