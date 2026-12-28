@@ -842,7 +842,7 @@ const queuedDrafts = new Map<string, Draft>();
 
 async function submit(id: string, draft: Draft) {
   const receiptId = crypto.randomUUID();
-  const receipt = await bridge.sendInput(id, receiptId, draft.text, draft.attachments, activeWorkspaceRoot());
+  const receipt = await bridge.sendInput(id, receiptId, draft.text, draft.attachments);
   if (receipt.status === "pending") {
     queuedDrafts.set(receiptId, draft);
     void withErrorToast(refreshSessions);
@@ -994,11 +994,13 @@ export async function setModelAndEffort(
 }
 
 export async function pickAttachments(): Promise<void> {
-  await withErrorToast(async () => {
-    const picked = await bridge.pickFiles(true);
-    if (picked.length === 0) return;
-    attach(picked);
-  });
+  const bytes = pendingAttachments().reduce((n, item) => n + (item.isImage ? item.sizeBytes ?? 0 : 0), 0);
+  try {
+    const picked = await bridge.pickFiles(bytes);
+    if (picked.length) attach(picked);
+  } catch {
+    showError(t("errors.attachFiles"));
+  }
 }
 
 export const removePendingAttachment = (path: string) =>

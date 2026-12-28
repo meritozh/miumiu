@@ -188,6 +188,7 @@ function createNativeStubs(opts: StubOptions) {
           needsSetup = false;
           return JSON.stringify({ saved: true, restartRequired: false });
         },
+        "MiuMiuNative.pickFiles": () => { throw new Error("/Desktop/private.png"); },
         "MiuMiuNative.watchInbox": () => {
           inboxReads++;
           return inbox(waiting);
@@ -1031,4 +1032,11 @@ test("failed reads inhibit writes and a future format waits for an edit", async 
     await app.wait(600);
     expect(requests).toEqual(failed ? ["GET"] : ["GET", "PUT"]);
   }
+});
+
+test("a failed picker shows a localized message without the selected path", async () => {
+  const { app } = await openApp({ needsSetup: false, language: "zh" });
+  await app.press("id:attach-btn");
+  await app.waitFor("无法添加附件。请检查文件是否可读，并确保图片总大小不超过 32 MiB。");
+  expect(app.texts().some(text => text.includes("private.png"))).toBe(false);
 });

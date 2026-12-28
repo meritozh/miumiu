@@ -1,3 +1,4 @@
+import { t } from "nsh/i18n";
 import { MiuMiuNative as api } from "miumiu/native";
 import { LAYOUT_FORMAT, type LayoutDoc } from "./layout/doc";
 import { excerpt, type Entry, type GateCommand, type InboxFrame, type Mode, type Session, type SessionFrame } from "./watch";
@@ -28,11 +29,10 @@ function listen<T>(callback: Listener<T>) {
   return (raw: string) => callback(JSON.parse(raw));
 }
 
-async function attachmentPart(item: AttachmentRef, root: string) {
+function attachmentPart(item: AttachmentRef) {
   if (!item.isImage) return { kind: "file", name: item.name, path: item.path };
-  const url = await api.readImageDataUrl(item.path, root);
-  if (!url) throw new Error(item.path);
-  return { kind: "image", base64: url.slice(url.indexOf(",") + 1) };
+  if (!item.imageBase64) throw new Error(t("errors.attachFiles"));
+  return { kind: "image", base64: item.imageBase64 };
 }
 
 export const bridge = {
@@ -72,9 +72,9 @@ export const bridge = {
   },
   history: (id: string, before: number) =>
     decode<{ entries: Entry[]; before: number | null }>(api.sessionHistory(id, JSON.stringify({ before }))),
-  async sendInput(id: string, receiptId: string, text: string, attachments: AttachmentRef[], root: string) {
+  async sendInput(id: string, receiptId: string, text: string, attachments: AttachmentRef[]) {
     const parts: object[] = text ? [{ kind: "text", text }] : [];
-    for (const item of attachments) parts.push(await attachmentPart(item, root));
+    for (const item of attachments) parts.push(attachmentPart(item));
     return decode<Receipt>(api.sendInput(id, JSON.stringify({ receiptId, parts, whenBusy: "queue" })));
   },
   stop: (session: string) => api.stopTurn(session),
@@ -110,7 +110,7 @@ export const bridge = {
     api.forgetMemory(id, JSON.stringify({ operation: crypto.randomUUID(), expectedRevision })),
   clearDistilledMemories: () => decode<number>(api.clearMemory()),
 
-  pickFiles: (multiple: boolean) => decode<AttachmentRef[]>(api.pickFiles(multiple)),
+  pickFiles: (selectedBytes: number) => decode<AttachmentRef[]>(api.pickFiles(true, selectedBytes)),
   pickFolder: () => api.pickFolder(),
   openPath: (path: string, reveal: boolean, root: string) => api.openPath(path, reveal, root),
   copyText: (text: string) => api.copyText(text),

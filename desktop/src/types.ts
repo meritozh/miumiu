@@ -138,6 +138,7 @@ export interface AttachmentRef {
   name: string;
   mimeType?: string | null;
   sizeBytes?: number | null;
+  imageBase64?: string;
   isImage: boolean;
 }
 

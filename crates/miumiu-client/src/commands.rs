@@ -160,7 +160,7 @@ impl Client {
             )
             .send()
             .await?;
-        bounded(successful(response).await?, 32 * 1024 * 1024).await
+        bounded(successful(response).await?, MAX_MEDIA_BYTES).await
     }
     pub async fn gate(&self, id: Uuid, command_body: &GateCommand) -> Result<()> {
         command(

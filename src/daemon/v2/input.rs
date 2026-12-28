@@ -9,8 +9,7 @@ use miumiu_core::{
 };
 use std::{collections::BTreeMap, path::Path};
 
-const MAX_MEDIA: usize = 32 * 1024 * 1024;
-pub(super) const BODY_LIMIT: usize = MAX_MEDIA * 4 / 3 + 128 * 1024;
+pub(super) const BODY_LIMIT: usize = wire::MAX_MEDIA_BYTES * 4 / 3 + 128 * 1024;
 
 pub(super) struct Upload {
     pub input: Submission,
@@ -32,7 +31,7 @@ pub(super) fn normalize(request: wire::Input) -> Result<Upload, ApiError> {
             wire::InputPart::Image { base64 } => {
                 let bytes = STANDARD.decode(base64).map_err(invalid)?;
                 media_bytes += bytes.len();
-                if media_bytes > MAX_MEDIA {
+                if media_bytes > wire::MAX_MEDIA_BYTES {
                     return Err(ApiError::bad_request("images exceed 32 MiB"));
                 }
                 let mime = infer::get(&bytes)

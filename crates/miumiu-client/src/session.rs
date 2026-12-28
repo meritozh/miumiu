@@ -3,6 +3,9 @@ use miumiu_core::permission::{EffectiveMode, InteractionMode, RuntimeMode};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// Total decoded image bytes in a single input.
+pub const MAX_MEDIA_BYTES: usize = 32 * 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AttachmentRef {
@@ -15,6 +18,9 @@ pub struct AttachmentRef {
     pub size_bytes: Option<u64>,
     #[serde(default)]
     pub is_image: bool,
+    /// Frozen at selection. The input command sends only the image bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_base64: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

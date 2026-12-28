@@ -357,16 +357,19 @@ impl MiuMiuNative {
         v2::watch::start(None, from_json, on_event, cx)
     }
 
-    /// Opens the native file picker and returns JSON-encoded `AttachmentRef[]`.
-    pub fn pick_files(multiple: bool) -> Later<String> {
+    /// Capture selected images within the remaining input budget. The
+    /// caller supplies only the byte count of previously selected images.
+    pub fn pick_files(multiple: bool, selected_image_bytes: u32) -> Later<String> {
         Later::new(async move {
             let paths = if multiple {
                 file_dialog().open_files().await?
             } else {
                 file_dialog().open_file().await?.into_iter().collect()
             };
-            let refs = attachments_from_paths(paths);
-            serde_json::to_string(&refs).map_err(|e| e.to_string())
+            tokio_rt().spawn_blocking(move || {
+                let refs = attachments_from_paths(paths, selected_image_bytes)?;
+                Ok::<_, anyhow::Error>(serde_json::to_string(&refs)?)
+            }).await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())
         })
     }
 

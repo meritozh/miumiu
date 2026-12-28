@@ -679,3 +679,27 @@ fn memory_revision_language_and_theme_cross_the_native_boundary() {
         },
     );
 }
+
+#[test]
+fn picking_a_screenshot_outside_the_workspace_freezes_only_selected_bytes() {
+    run(
+        |_| {},
+        |app, peer| {
+            app.wait_press("id:stop-btn");
+            let desktop = tempfile::tempdir().unwrap();
+            let screenshot = desktop.path().join("screenshot.png");
+            let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZnQAAAAASUVORK5CYII=";
+            use base64::Engine;
+            std::fs::write(&screenshot, base64::engine::general_purpose::STANDARD.decode(png).unwrap()).unwrap();
+            app.on_open_dialog(vec![screenshot.clone()]).unwrap();
+            app.wait_press("id:attach-btn");
+            app.wait_for("id:pending-attachment-screenshot.png").unwrap();
+            std::fs::write(&screenshot, "replacement").unwrap();
+            app.wait_press("id:send-btn");
+            app.wait_for("id:queued-input-withdraw").unwrap();
+            let p = peer.lock().unwrap();
+            let input = &p.requests.iter().find(|(name, _)| name == "input").unwrap().1;
+            assert_eq!(input["parts"], json!([{"kind":"image","base64":png}]));
+        },
+    );
+}

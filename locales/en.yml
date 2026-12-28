@@ -30,6 +30,7 @@ effort:
   max: "Max"
 
 errors:
+  attachFiles: "Could not attach files. Check that they are readable and that the images total 32 MiB or less."
   noChatModel: "No chat model selected yet. Choose a model below or set a default in Settings."
   noProvider: "No model provider configured yet. Open Settings to configure a provider."
   memoryNotEnabled: "This daemon doesn't have memory (knowledge/memory) enabled."

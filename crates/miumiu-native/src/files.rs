@@ -1,33 +1,60 @@
 use base64::Engine;
-use miumiu_client::AttachmentRef;
+use miumiu_client::{AttachmentRef, MAX_MEDIA_BYTES};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const MAX_IMAGE_DATA_URL_BYTES: u64 = 10 * 1024 * 1024;
 
-pub(crate) fn attachments_from_paths(paths: Vec<PathBuf>) -> Vec<AttachmentRef> {
-    paths
-        .into_iter()
-        .filter_map(|p| {
-            let canonical = std::fs::canonicalize(&p).unwrap_or(p);
-            let meta = std::fs::metadata(&canonical).ok()?;
-            if !meta.is_file() {
-                return None;
-            }
-            let (mime_type, is_image) = mime_type_for_path(&canonical);
-            let name = canonical
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("attachment")
-                .to_string();
-            Some(AttachmentRef {
-                path: canonical.to_string_lossy().into_owned(),
-                name,
-                mime_type,
-                size_bytes: Some(meta.len()),
-                is_image,
-            })
-        })
-        .collect()
+/// Only the platform dialog supplies these paths. Freeze bytes here so
+/// neither a later rename nor a JS path can redirect an upload.
+pub(crate) fn attachments_from_paths(
+    paths: Vec<PathBuf>,
+    selected_bytes: u32,
+) -> anyhow::Result<Vec<AttachmentRef>> {
+    let mut remaining = MAX_MEDIA_BYTES.saturating_sub(selected_bytes as usize);
+    let mut attachments = Vec::with_capacity(paths.len());
+    for path in paths {
+        let canonical = path.canonicalize()?;
+        let meta = canonical.metadata()?;
+        anyhow::ensure!(meta.is_file(), "selection is not a regular file");
+        let (mime_type, is_image) = mime_type_for_path(&canonical);
+        let image_base64 = if is_image {
+            let bytes = read_selected_image(&canonical, &meta, remaining)?;
+            remaining -= bytes.len();
+            Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+        } else {
+            None
+        };
+        let name = canonical.file_name().and_then(|n| n.to_str()).unwrap_or("attachment");
+        attachments.push(AttachmentRef {
+            path: canonical.to_string_lossy().into_owned(),
+            name: name.to_owned(),
+            mime_type,
+            size_bytes: Some(meta.len()),
+            is_image,
+            image_base64,
+        });
+    }
+    Ok(attachments)
+}
+
+fn read_selected_image(
+    path: &Path,
+    selected: &std::fs::Metadata,
+    remaining: usize,
+) -> anyhow::Result<Vec<u8>> {
+    use std::os::unix::fs::MetadataExt;
+    anyhow::ensure!(selected.len() <= remaining as u64, "image limit exceeded");
+    let file = std::fs::File::open(path)?;
+    let opened = file.metadata()?;
+    anyhow::ensure!(
+        opened.is_file() && (opened.dev(), opened.ino()) == (selected.dev(), selected.ino()),
+        "selected image changed"
+    );
+    let mut bytes = Vec::with_capacity(selected.len() as usize);
+    file.take(selected.len() + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 == selected.len(), "selected image changed");
+    Ok(bytes)
 }
 
 pub(crate) fn read_image_data_url(
@@ -144,6 +171,29 @@ mod tests {
     }
 
     #[test]
+    fn picked_images_share_the_input_limit_and_cannot_be_redirected() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("large.png");
+        let file = std::fs::File::create(&image).unwrap();
+        file.set_len(MAX_MEDIA_BYTES as u64).unwrap();
+        let pick = |used| attachments_from_paths(vec![image.clone()], used);
+        let picked = pick(0).unwrap();
+        assert_eq!(
+            picked[0].image_base64.as_ref().unwrap().len(),
+            MAX_MEDIA_BYTES.div_ceil(3) * 4
+        );
+        assert!(pick(1).is_err());
+        file.set_len(MAX_MEDIA_BYTES as u64 + 1).unwrap();
+        assert!(pick(0).is_err());
+
+        file.set_len(16).unwrap();
+        let selected = file.metadata().unwrap();
+        std::fs::remove_file(&image).unwrap();
+        std::fs::write(&image, [0; 16]).unwrap();
+        assert!(read_selected_image(&image, &selected, MAX_MEDIA_BYTES).is_err());
+    }
+
+    #[test]
     fn attachments_and_preview_paths_stay_confined() {
         let temp = tempfile::tempdir().unwrap();
         let base = temp.path();
@@ -163,7 +213,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&outside_img, dir.join("escape.png")).unwrap();
 
-        let refs = attachments_from_paths(vec![img.clone(), pdf.clone()]);
+        let refs = attachments_from_paths(vec![img.clone(), pdf.clone()], 0).unwrap();
         assert_eq!(
             (refs.len(), refs[0].is_image, refs[0].mime_type.as_deref()),
             (2, true, Some("image/png"))
