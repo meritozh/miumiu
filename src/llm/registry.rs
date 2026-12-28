@@ -147,21 +147,36 @@ impl Registry {
     }
 
     pub fn resolve_route(&self, task: TaskType) -> Result<RoutedModel> {
+        Ok(self.resolve_with_trust(task, None)?.0)
+    }
+
+    /// Freeze a destination and its permission to receive personal content
+    /// under the same settings read. A pin replaces the entire route chain.
+    pub(super) fn resolve_with_trust(
+        &self,
+        task: TaskType,
+        pinned: Option<(ProviderId, &str)>,
+    ) -> Result<(RoutedModel, bool)> {
         let state = self.state.read().expect("registry lock poisoned");
-        let route = state
-            .routing
-            .get(&task)
-            .cloned()
-            .ok_or_else(|| {
+        let route = match pinned {
+            Some((pid, model_id)) => RouteConfig {
+                provider: pid.as_route_name().to_string(),
+                model: model_id.to_string(),
+                fallback: None,
+                reasoning_effort: None,
+            },
+            None => state.routing.get(&task).cloned().ok_or_else(|| {
                 anyhow::anyhow!(
                     "no route configured for {task:?}; configure a model provider in Settings"
                 )
-            })?;
+            })?,
+        };
         let pid = ProviderId::from_route_name(&route.provider).ok_or_else(|| {
             anyhow::anyhow!("route {task:?} provider '{}' unknown", route.provider)
         })?;
+        let trusted = chain_trusted(&state, &route);
         let model = route.model.clone();
-        resolve_locked(&state, pid, &model, route)
+        Ok((resolve_locked(&state, pid, &model, route)?, trusted))
     }
 
     /// Swap the chat task's route at runtime (the `/model` command). Validates
@@ -264,18 +279,7 @@ impl Registry {
     /// without looking at the per-task routing table. Used for fallback
     /// routes that aren't the primary configured task route.
     pub fn resolve_provider_model(&self, pid: ProviderId, model_id: &str) -> Result<RoutedModel> {
-        let state = self.state.read().expect("registry lock poisoned");
-        resolve_locked(
-            &state,
-            pid,
-            model_id,
-            RouteConfig {
-                provider: pid.as_route_name().to_string(),
-                model: model_id.to_string(),
-                fallback: None,
-                reasoning_effort: None,
-            },
-        )
+        Ok(self.resolve_with_trust(TaskType::Chat, Some((pid, model_id)))?.0)
     }
 
     /// Current route for a task, if configured. Clones out from under the

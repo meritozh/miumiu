@@ -23,14 +23,12 @@ struct Route {
     routed: RoutedModel,
     model: Model,
     budget: WindowBudget,
+    trusted: bool,
 }
 
 impl Route {
     fn resolve(registry: &Registry, pinned: Option<(ProviderId, &str)>) -> anyhow::Result<Self> {
-        let routed = match pinned {
-            Some((provider, name)) => registry.resolve_provider_model(provider, name)?,
-            None => registry.resolve_route(TaskType::Chat)?,
-        };
+        let (routed, trusted) = registry.resolve_with_trust(TaskType::Chat, pinned)?;
         let info = &routed.model.info;
         let limit = &info.limit;
         let budget = WindowBudget::resolve(limit.context, limit.input, limit.output, None)?;
@@ -45,6 +43,7 @@ impl Route {
             &routed.provider.session_id,
             limit,
             &info.capabilities,
+            trusted,
         ))?);
         let scope = if pinned.is_some() { "pinned" } else { "chat" };
         let provider = routed.provider.id.as_route_name();
@@ -56,6 +55,7 @@ impl Route {
             routed,
             model,
             budget,
+            trusted,
         })
     }
 
@@ -95,12 +95,21 @@ impl LlmRouter {
     /// Resolve the default chat route or an explicit profile pin at open.
     /// The returned id is opaque to the kernel and survives daemon restart.
     pub fn session_model(&self, pinned: Option<(ProviderId, &str)>) -> anyhow::Result<Model> {
+        Ok(self.session_binding(pinned)?.0)
+    }
+
+    /// The trust bit is part of the opaque binding. Even a pinned model
+    /// must refuse a frozen card if a settings change revokes that trust.
+    pub fn session_binding(
+        &self,
+        pinned: Option<(ProviderId, &str)>,
+    ) -> anyhow::Result<(Model, bool)> {
         let route = Route::resolve(&self.registry, pinned)?;
         ensure!(
             self.has_provider(route.routed.provider.id) && route.routed.provider.is_authenticated(),
             "model adapter or credentials unavailable"
         );
-        Ok(route.model)
+        Ok((route.model, route.trusted))
     }
 
     /// Supply this lookup to Drivers.input_tokens before reserving a call.
