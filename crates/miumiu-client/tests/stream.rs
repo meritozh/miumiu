@@ -32,6 +32,7 @@ async fn disconnect_resumes_last_delivery_but_gap_and_era_jump_require_new_snaps
         serde_json::from_value(fixture["snapshot"]["data"]["head"]["id"].clone()).unwrap();
     let snapshot = fixture["snapshot"].clone();
     let delta = fixture["delta"].clone();
+    let inbox = fixture["inbox"].clone();
     let observed = Arc::new(Mutex::new(Vec::new()));
     let queries = observed.clone();
     let app = Router::new()
@@ -53,6 +54,14 @@ async fn disconnect_resumes_last_delivery_but_gap_and_era_jump_require_new_snaps
             }),
         )
         .route("/v2/bootstrap", get(move || async move { Json(bootstrap) }))
+        .route(
+            "/v2/inbox/watch",
+            get(move |Query(q): Query<WatchQuery>| {
+                let mut frame = inbox.clone();
+                frame["previous"] = json!(q.from);
+                async move { format!("data: {frame}\n\n") }
+            }),
+        )
         .route(
             "/v2/sessions/{id}/watch",
             get(move |Query(q): Query<WatchQuery>| {
@@ -99,6 +108,22 @@ async fn disconnect_resumes_last_delivery_but_gap_and_era_jump_require_new_snaps
         ]
     );
     drop(stream);
+    // A new process may have the very same era, cursor and settings hint.
+    let mut inbox = client.inbox(Some(Cursor {
+        era: era.into(),
+        cursor: 4,
+    }));
+    let resumed = inbox.next().await.unwrap().unwrap();
+    assert_eq!(resumed.previous, Some(4));
+    let restarted = tokio::time::timeout(Duration::from_secs(4), inbox.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(restarted.position(), resumed.position());
+    assert_eq!(restarted.data.hints, resumed.data.hints);
+    assert!(restarted.is_snapshot());
+    drop(inbox);
     server.abort();
     let _ = server.await;
 }

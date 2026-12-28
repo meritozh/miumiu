@@ -15,6 +15,11 @@ use uuid::Uuid;
 const FIRST_RETRY: Duration = Duration::from_millis(100);
 const MAX_RETRY: Duration = Duration::from_secs(5);
 
+enum Reconnect {
+    Resume,
+    Snapshot,
+}
+
 impl Client {
     pub fn watch(
         &self,
@@ -24,24 +29,31 @@ impl Client {
         self.subscribe(
             format!("/v2/sessions/{session}/watch"),
             from,
+            Reconnect::Resume,
             move |frame| valid_session(session, frame),
         )
     }
 
     pub fn inbox(&self, from: Option<Cursor>) -> BoxStream<'static, Result<InboxFrame>> {
-        self.subscribe("/v2/inbox/watch".into(), from, |_: &InboxFrame| true)
+        // A daemon restart can reset the settings revision without changing
+        // the store era or cursor. Invalidate those views on every reconnect.
+        self.subscribe("/v2/inbox/watch".into(), from, Reconnect::Snapshot, |_| {
+            true
+        })
     }
 
     fn subscribe<T: DeserializeOwned + Send + 'static>(
         &self,
         path: String,
         from: Option<Cursor>,
+        reconnect: Reconnect,
         validate: impl Fn(&Frame<T>) -> bool + Send + Sync + 'static,
     ) -> BoxStream<'static, Result<Frame<T>>> {
         let subscription = Subscription {
             client: self.clone(),
             path,
             from,
+            reconnect,
             reader: None,
             retry: Duration::ZERO,
         };
@@ -82,6 +94,7 @@ struct Subscription {
     client: Client,
     path: String,
     from: Option<Cursor>,
+    reconnect: Reconnect,
     reader: Option<Reader>,
     retry: Duration,
 }
@@ -108,6 +121,9 @@ impl Subscription {
                 Err(error) => return Err(error),
             }
             self.reader = None;
+            if matches!(self.reconnect, Reconnect::Snapshot) {
+                self.from = None;
+            }
             self.retry = (self.retry * 2).clamp(FIRST_RETRY, MAX_RETRY);
         }
     }
