@@ -403,7 +403,7 @@ fn never_asks(effect: &ToolEffectContract) -> bool {
 /// attempt sees only the tools that never ask: a child it starts runs in
 /// plan too.
 pub fn exposes(effect: &ToolEffectContract, mode: &EffectiveMode) -> bool {
-    mode.interaction != InteractionMode::Plan || never_asks(effect)
+    mode.interaction != InteractionMode::Plan || (!effect.plan_hidden && never_asks(effect))
 }
 
 /// Whether the builtin runs an effect of `effect` at `mode`, asks first, or
@@ -511,6 +511,21 @@ mod tests {
             assert_eq!(planned, [in_plan; 4], "{name} in plan");
             assert_eq!(exposes(&effect, &mode(Full, InteractionMode::Plan)), in_plan == Allow, "{name} exposed in plan");
             assert!(exposes(&effect, &mode(Required, InteractionMode::Default)), "{name} exposed outside plan");
+        }
+    }
+
+    #[test]
+    fn plan_hidden_overrides_even_reads_and_internal_writes() {
+        for effect in [
+            ToolEffectContract::read_only(),
+            ToolEffectContract::non_idempotent_write().with_approval(ApprovalClass::Internal),
+        ] {
+            let hidden = effect.with_plan_hidden();
+            let plan = mode(RuntimeMode::FullAccess, InteractionMode::Plan);
+            assert!(exposes(&effect, &plan));
+            assert!(!exposes(&hidden, &plan));
+            assert_eq!(builtin_gate(&hidden, &plan, true), Gate::Refuse);
+            assert!(exposes(&hidden, &mode(RuntimeMode::ApprovalRequired, InteractionMode::Default)));
         }
     }
 

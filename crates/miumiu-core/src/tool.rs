@@ -28,6 +28,10 @@ pub enum ApprovalClass {
 pub struct ToolEffectContract {
     pub effect_class: EffectClass,
     pub approval: ApprovalClass,
+    /// The tool must not be offered or dispatched while planning, even
+    /// when its effect would otherwise run without asking.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub plan_hidden: bool,
     /// Opt-in for independent reads which may overlap other declared reads.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub concurrent_read: bool,
@@ -44,6 +48,7 @@ impl ToolEffectContract {
         Self {
             effect_class,
             approval: ApprovalClass::Command,
+            plan_hidden: false,
             concurrent_read: false,
             cooperative_cancel: false,
             max_duration_ms: None,
@@ -68,6 +73,11 @@ impl ToolEffectContract {
 
     pub const fn with_approval(mut self, approval: ApprovalClass) -> Self {
         self.approval = approval;
+        self
+    }
+
+    pub const fn with_plan_hidden(mut self) -> Self {
+        self.plan_hidden = true;
         self
     }
 
