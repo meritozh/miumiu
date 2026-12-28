@@ -2,7 +2,7 @@ use super::*;
 use crate::agents::acp::peer::{Asking, Prompted, Script};
 use acp_core::schema as v2;
 use external::{expert, peer};
-use miumiu_contracts::harness::NativeBinding;
+use miumiu_contracts::agents::NativeBinding;
 use miumiu_core::{
     brief::Disclosure,
     entry::{ModelItem, Outcome, ToolResult},

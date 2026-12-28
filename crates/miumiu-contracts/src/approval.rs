@@ -2,7 +2,7 @@
 //! (`POST /v1/approvals/{id}`), and the approval events a session's streams
 //! carry.
 use crate::{
-    harness::AttemptKey,
+    agents::AttemptKey,
     permission::{ApprovalDecision, RequestKind},
 };
 use serde::{Deserialize, Serialize};

@@ -497,10 +497,10 @@ fn validate_shell_env(names: &[String]) -> Result<(), ConfigError> {
 fn validate_harnesses(agents: &BTreeMap<String, HarnessEntry>) -> Result<(), ConfigError> {
     let invalid = |id: &str, reason: &str| Err(ConfigError::Validation(format!("harnesses.{id}: {reason}")));
     for (id, agent) in agents {
-        if id == miumiu_contracts::harness::BUILTIN {
+        if id == miumiu_contracts::agents::BUILTIN {
             return invalid(id, "builtin is reserved for the built-in harness");
         }
-        if !miumiu_contracts::harness::is_profile_id(id) {
+        if !miumiu_contracts::agents::is_profile_id(id) {
             return invalid(id, "the id must be 1 to 64 lowercase letters, digits or '-'");
         }
         let (command, env, model, modes) = match agent {

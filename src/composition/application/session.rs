@@ -3,7 +3,7 @@
 use super::Composition;
 use crate::{kernel::OpenSession, llm::types::ProviderId, memory::owner_card};
 use anyhow::{ensure, Context, Result};
-use miumiu_contracts::{harness::BUILTIN, session::ProjectRecord};
+use miumiu_contracts::{agents::BUILTIN, session::ProjectRecord};
 use miumiu_core::{
     permission::{
         resolve, Asked, Bound, DriverModes, EffectiveMode, Reach, Runner, RuntimeMode, RuntimeModes,

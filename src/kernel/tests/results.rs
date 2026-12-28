@@ -8,7 +8,7 @@ use crate::{
 use acp_core::schema as v2;
 use delegation::{child, ended, expert_call};
 use external::{answer, expert, peer};
-use miumiu_contracts::harness::NativeBinding;
+use miumiu_contracts::agents::NativeBinding;
 use miumiu_core::{
     brief::{brief, Bounds, Brief, Disclosure, Export, Goal, Purpose, SourcePin},
     entry::{ContextKind, ModelItem, Outcome, ToolResult},

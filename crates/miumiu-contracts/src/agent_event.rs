@@ -1,6 +1,6 @@
 use crate::{
     approval::{ApprovalResolution, ApprovalView},
-    harness::AttemptKey,
+    agents::AttemptKey,
     llm::{StopReason, TokenUsage},
 };
 use serde::{Deserialize, Serialize};

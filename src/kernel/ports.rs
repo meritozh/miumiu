@@ -1,7 +1,7 @@
 //! Capabilities supplied by the host. Drivers report observations and have
 //! no handle to the actor's session state or the writer.
 use async_trait::async_trait;
-use miumiu_contracts::{harness::NativeBinding, permission::RequestKind};
+use miumiu_contracts::{agents::NativeBinding, permission::RequestKind};
 use miumiu_core::{
     brief::Disclosure,
     decide::{ChangeSet, Completion},

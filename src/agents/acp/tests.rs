@@ -6,11 +6,11 @@ use super::{
 };
 use crate::kernel::ports::{Observed, ExternalAgent, ExternalEnd, ExternalTarget, ExternalSpec, Probe, Verdict};
 use miumiu_core::{brief::Disclosure, session::EffectKey, permission::Reach};
-use miumiu_contracts::harness::DriverModes;
+use miumiu_contracts::agents::DriverModes;
 use crate::tools::sandbox::{ProtectedPath, Protection, Sandbox};
 use acp_core::schema as v2;
 use miumiu_contracts::{
-    harness::NativeBinding,
+    agents::NativeBinding,
     permission::{EffectiveMode, InteractionMode, RuntimeMode},
 };
 use plugin_config::{AcpModes, CustomAgent};

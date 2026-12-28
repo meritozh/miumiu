@@ -13,7 +13,7 @@ use acp_core::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use miumiu_contracts::{
-    harness::NativeBinding,
+    agents::NativeBinding,
     permission::{EffectiveMode, RuntimeMode},
 };
 use plugin_config::AcpModes;
