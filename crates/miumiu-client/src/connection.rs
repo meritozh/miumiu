@@ -26,7 +26,7 @@ pub enum Error {
     },
     #[error("invalid daemon response: {0}")]
     Decode(#[from] serde_json::Error),
-    #[error("daemon API version mismatch (expected 3)")]
+    #[error("daemon API version mismatch (expected {API_VERSION})")]
     Version,
     #[error("unverified daemon identity or data root")]
     Identity,
@@ -40,14 +40,11 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
     pub(crate) fn transient(&self) -> bool {
-        matches!(
-            self,
-            Self::Transport(_)
-                | Self::Http {
-                    status: 502..=504,
-                    ..
-                }
-        )
+        match self {
+            Self::Transport(error) => !error.is_builder(),
+            Self::Http { status, .. } => matches!(status, 502..=504),
+            _ => false,
+        }
     }
 }
 
@@ -84,57 +81,77 @@ impl Client {
             .read_timeout(Duration::from_secs(45))
             .build()?;
         let url = format!("http://127.0.0.1:{}", config.port);
-        let deadline = Instant::now() + START_TIMEOUT;
+        let token = config.effective_auth_token();
+        let connect = || Self::handshake(&http, &url, paths, token.as_deref());
+        let Some(executable) = executable else {
+            return connect().await;
+        };
+
         let mut child = None;
+        let deadline = Instant::now() + START_TIMEOUT;
         loop {
-            let probe = Self::probe(&http, &url, paths).await;
-            match probe {
-                Ok((capability, health)) => {
-                    let client = Self {
-                        http,
-                        endpoint: Arc::new(Endpoint {
-                            url,
-                            root: paths.root.clone(),
-                            token: config.effective_auth_token(),
-                            capability,
-                        }),
-                    };
-                    if health.status == "setup" {
-                        client.setup_status().await?;
-                    } else {
-                        client.bootstrap().await?;
-                    }
-                    return Ok(client);
+            let error = match tokio::time::timeout_at(deadline, connect()).await {
+                Ok(Err(error)) if error.transient() => error,
+                Ok(result) => return result,
+                Err(_) => {
+                    return Err(anyhow::anyhow!(
+                        "daemon startup timed out, see {}",
+                        paths.daemon_log
+                    )
+                    .into())
                 }
-                Err(error)
-                    if executable.is_none() || !error.transient() || Instant::now() >= deadline =>
-                {
-                    return Err(error)
-                }
-                Err(_) => {}
-            }
+            };
             let running = read_pid_file(Path::new(&paths.pid_file)).is_some_and(is_pid_alive);
-            if child.is_none() && !running {
+            if !running
+                && child.is_none()
+                && matches!(error, Error::Transport(ref e) if e.is_connect())
+            {
                 paths.bootstrap_directories().map_err(anyhow::Error::from)?;
                 child = Some(SpawnedDaemonChild::new(spawn_daemon_process(
-                    executable.expect("startup enabled"),
+                    executable,
                     &paths.root,
                     &paths.daemon_log,
                 )?));
             }
             if let Some(started) = child.as_mut() {
-                if let Some(exit) = started.try_wait().map_err(anyhow::Error::from)? {
-                    if !running {
-                        return Err(anyhow::anyhow!(
-                            "daemon exited before startup ({exit}), see {}",
-                            paths.daemon_log
-                        )
-                        .into());
-                    }
+                let exit = started.try_wait().map_err(anyhow::Error::from)?;
+                if let Some(exit) = exit.filter(|_| !running) {
+                    return Err(anyhow::anyhow!(
+                        "daemon exited before startup ({exit}), see {}",
+                        paths.daemon_log
+                    )
+                    .into());
                 }
+            }
+            if Instant::now() >= deadline {
+                return Err(error);
             }
             sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    async fn handshake(
+        http: &reqwest::Client,
+        url: &str,
+        paths: &RuntimePaths,
+        token: Option<&str>,
+    ) -> Result<Self> {
+        let (capability, health) = Self::probe(http, url, paths).await?;
+        let client = Self {
+            http: http.clone(),
+            endpoint: Arc::new(Endpoint {
+                url: url.into(),
+                root: paths.root.clone(),
+                token: token.map(str::to_owned),
+                capability,
+            }),
+        };
+        if health.status == "setup" {
+            client.setup_status().await?;
+        } else {
+            client.bootstrap().await?;
+        }
+        Ok(client)
     }
 
     async fn probe(
