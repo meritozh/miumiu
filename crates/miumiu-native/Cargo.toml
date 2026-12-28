@@ -13,20 +13,15 @@ miumiu-client = { path = "../miumiu-client" }
 miumiu-contracts = { path = "../miumiu-contracts" }
 nsh-core.workspace = true
 plugin-config = { path = "../plugin-config" }
-reqwest = { version = "0.13", features = ["json", "query", "stream"] }
 serde.workspace = true
 serde_json.workspace = true
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "process", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros"] }
 tracing.workspace = true
-uuid = { version = "1", features = ["v4"] }
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
+uuid = "1"
 
 [dev-dependencies]
 # tests/desktop_mvp.rs drives the compiled desktop/App.tsx headless against a fake daemon.
 axum = "0.8"
-miumiu-contracts = { path = "../miumiu-contracts" }
 nsh-base.workspace = true
 # tests/desktop_locales.rs reads locales/ with the build's own reader and checks.
 nsh-bundler = { workspace = true, features = ["bundle"] }

@@ -10,7 +10,7 @@ use std::future::Future;
 use uuid::Uuid;
 
 pub(super) async fn client() -> Result<Client> {
-    current_host().client_v2().await
+    current_host().client().await
 }
 
 pub(super) fn id(raw: &str) -> Result<Uuid> {

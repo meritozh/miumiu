@@ -1,75 +1,9 @@
-use std::future::Future;
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
-
-use anyhow::Context;
-use futures::future::BoxFuture;
 use miumiu_client::{Client, Error as ClientError};
-use miumiu_contracts::daemon::{
-    is_pid_alive, read_capability, read_pid_file, reap_spawned_children, spawn_daemon_process,
-    stop_daemon_pid, try_remove_pid_file_if_matches, verify_daemon_identity_proof,
-    SetupProviderOption, SpawnedDaemonChild, DAEMON_API_VERSION, DAEMON_HEALTH_NONCE_HEADER,
-    DAEMON_IDENTITY_PROOF_HEADER, DAEMON_MAX_HEALTH_BODY_BYTES, DAEMON_STOP_TIMEOUT,
-};
-use plugin_config::{load_daemon_config, read_configured_appearance, read_configured_language, DesktopLanguage, RuntimePaths};
-use serde::Deserialize;
-use serde_json::{json, Value};
+use plugin_config::RuntimePaths;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
-use crate::daemon::{build_http_client, decode_json_response, DaemonHttpClient};
-use crate::{DaemonConnection, DaemonHost, LaunchState};
-
-const DAEMON_STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
-const CONTROL_HTTP_TIMEOUT: Duration = Duration::from_secs(2);
-const DAEMON_LOG_TAIL_BYTES: usize = 1024;
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ControlStatusPayload {
-    api_version: u32,
-    data_root: String,
-    #[serde(default)]
-    needs_setup: Option<bool>,
-    #[serde(default)]
-    appearance: Option<String>,
-    #[serde(default)]
-    language: Option<DesktopLanguage>,
-    #[serde(default)]
-    setup_providers: Vec<SetupProviderOption>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SetupResponsePayload {
-    saved: bool,
-    #[serde(default)]
-    restart_required: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BootstrapIdentity {
-    api_version: u32,
-    data_root: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SetupInput {
-    provider: String,
-    #[serde(default)]
-    api_key: String,
-    #[serde(default)]
-    base_url: String,
-    #[serde(default)]
-    model: String,
-    #[serde(default)]
-    add_cua_mcp: bool,
-    #[serde(default)]
-    cua_path: Option<String>,
-}
-
-/// Default [`DaemonHost`] implementation for standalone NSH runs (`nsh run`,
+/// Connection owner for standalone NSH runs (`nsh run`,
 /// `nsh dev`, `nsh package`, and `miumiu-desktop`).
 pub struct LocalDaemonHost {
     paths: RuntimePaths,
@@ -100,7 +34,7 @@ impl LocalDaemonHost {
         }
     }
 
-    async fn connect_v2(&self) -> miumiu_client::Result<Client> {
+    async fn connect(&self) -> miumiu_client::Result<Client> {
         // Attaching to a verified, already running service needs no binary.
         let missing = match resolve_daemon_binary() {
             Ok(exe) => return Client::connect_or_start(&self.paths, &exe).await,
@@ -112,406 +46,15 @@ impl LocalDaemonHost {
         }
     }
 
-    fn ensure_control_connection(
-        &self,
-    ) -> anyhow::Result<(DaemonConnection, String, ControlStatusPayload)> {
-        self.ensure_control_connection_with(|| {
-            let exe = resolve_daemon_binary()?;
-            let child = spawn_daemon_process(&exe, &self.paths.root, &self.paths.daemon_log)?;
-            Ok((exe, child))
-        })
-    }
-
-    fn ensure_control_connection_with<S>(
-        &self,
-        spawn_daemon: S,
-    ) -> anyhow::Result<(DaemonConnection, String, ControlStatusPayload)>
-    where
-        S: FnOnce() -> anyhow::Result<(PathBuf, std::process::Child)>,
-    {
-        self.paths.bootstrap_directories()?;
-        let config = load_daemon_config(&self.paths).map_err(|e| anyhow::anyhow!("{e}"))?;
-        let auth_token = config.auth_token.or_else(|| {
-            std::env::var("MIUMIU_DAEMON_TOKEN")
-                .ok()
-                .filter(|t| !t.is_empty())
-        });
-        let http = build_http_client(Some(CONTROL_HTTP_TIMEOUT))?;
-
-        run_sync_future(async {
-            if let Some(found) =
-                wait_for_existing_daemon(&http, config.port, auth_token.as_deref(), &self.paths)
-                    .await?
-            {
-                return Ok(found);
-            }
-
-            let (exe, spawned_child) = spawn_daemon()?;
-            let mut child = SpawnedDaemonChild::new(spawned_child);
-            let child_pid = child.id();
-            let deadline = Instant::now() + DAEMON_STARTUP_TIMEOUT;
-            while Instant::now() < deadline {
-                let exited_status = child.try_wait()?;
-                match probe_existing_daemon(&http, config.port, auth_token.as_deref(), &self.paths)
-                    .await
-                {
-                    Ok(Some(found)) => return Ok(found),
-                    Ok(None) => {
-                        if let Some(status) = exited_status {
-                            anyhow::bail!(
-                                "miumiu daemon exited early ({status}){}",
-                                format_log_tail(&self.paths.daemon_log)
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        if exited_status.is_none() {
-                            let _ = tokio::task::spawn_blocking(move || {
-                                child.terminate_and_reap(Duration::from_secs(3));
-                            })
-                            .await;
-                        }
-                        if let Some(pid) = child_pid {
-                            try_remove_pid_file_if_matches(Path::new(&self.paths.pid_file), pid);
-                        }
-                        return Err(anyhow::anyhow!(
-                            "{err} (spawned binary `{}` may be outdated; rebuild `miumiu` or set MIUMIU_BIN)",
-                            exe.display()
-                        ));
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            anyhow::bail!(
-                "miumiu daemon did not become ready on port {} within {}s{}",
-                config.port,
-                DAEMON_STARTUP_TIMEOUT.as_secs(),
-                format_log_tail(&self.paths.daemon_log)
-            )
-        })
-    }
-
-    fn stop_running_daemon(&self) -> anyhow::Result<()> {
-        let pid_file = Path::new(&self.paths.pid_file);
-        let Some(pid) = read_pid_file(pid_file) else {
-            return Ok(());
-        };
-        stop_daemon_pid(pid_file, pid, DAEMON_STOP_TIMEOUT)
-    }
-
-    fn post_setup_action(
-        &self,
-        conn: &DaemonConnection,
-        path: &str,
-        request_body: &Value,
-    ) -> anyhow::Result<Value> {
-        let client = DaemonHttpClient::with_timeout(conn.clone(), Some(CONTROL_HTTP_TIMEOUT))?;
-        let resp_val = run_sync_future(client.request_json(
-            reqwest::Method::POST,
-            path,
-            Some(request_body),
-        ))?;
-        let parsed: SetupResponsePayload = serde_json::from_value(resp_val.clone())
-            .with_context(|| format!("invalid {path} response"))?;
-        if !parsed.saved {
-            return Ok(resp_val);
-        }
-        if parsed.restart_required {
-            self.stop_running_daemon()?;
-            let _ = self.ensure_daemon()?;
-        } else {
-            run_sync_future(wait_for_bootstrap(&client))?;
-        }
-        Ok(json!({ "saved": true, "restartRequired": false }))
-    }
-}
-
-impl DaemonHost for LocalDaemonHost {
-    fn client_v2(&self) -> BoxFuture<'_, miumiu_client::Result<Client>> {
-        Box::pin(async {
-            self.client
-                .get_or_try_init(|| self.connect_v2())
-                .await
-                .cloned()
-        })
-    }
-
-    fn launch_state(&self) -> anyhow::Result<LaunchState> {
-        let (_conn, health_status, status) = self.ensure_control_connection()?;
-        let needs_setup = status.needs_setup.is_none_or(|f| f || health_status == "setup");
-        let appearance = status
-            .appearance
-            .filter(|s| matches!(s.as_str(), "system" | "light" | "dark"))
-            .unwrap_or_else(|| read_configured_appearance(&self.paths).unwrap_or_else(|| "system".to_string()));
-        let language = status
-            .language
-            .or_else(|| read_configured_language(&self.paths))
-            .unwrap_or_default();
-        let setup_providers = if status.setup_providers.is_empty() {
-            fallback_setup_providers()
-        } else {
-            status.setup_providers
-        };
-        Ok(LaunchState {
-            needs_setup,
-            appearance,
-            language,
-            data_root: self.paths.root.clone(),
-            setup_providers,
-        })
-    }
-
-    fn ensure_daemon(&self) -> anyhow::Result<DaemonConnection> {
-        let (conn, health_status, status) = self.ensure_control_connection()?;
-        if health_status == "setup" || status.needs_setup == Some(true) {
-            anyhow::bail!("daemon requires configuration; complete onboarding first");
-        }
-        let client = DaemonHttpClient::with_timeout(conn.clone(), Some(CONTROL_HTTP_TIMEOUT))?;
-        run_sync_future(wait_for_bootstrap(&client))?;
-        Ok(conn)
-    }
-
-    fn submit_setup(&self, payload: Value) -> anyhow::Result<Value> {
-        let (conn, _, status) = self.ensure_control_connection()?;
-        let providers = if status.setup_providers.is_empty() {
-            fallback_setup_providers()
-        } else {
-            status.setup_providers
-        };
-        let input: SetupInput = serde_json::from_value(payload).context("invalid setup payload")?;
-        let provider_id = input.provider.trim();
-        anyhow::ensure!(!provider_id.is_empty(), "missing provider");
-        let default_model = providers
-            .iter()
-            .find(|p| p.id == provider_id)
-            .map(|p| p.default_model.as_str())
-            .unwrap_or("");
-        let model = match input.model.trim() {
-            "" => default_model,
-            m => m,
-        };
-        anyhow::ensure!(!model.is_empty(), "missing model");
-        let cua_path = input
-            .cua_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let request_body = json!({
-            "provider": provider_id,
-            "apiKey": input.api_key.trim(),
-            "baseUrl": input.base_url.trim(),
-            "model": model,
-            "addCuaMcp": input.add_cua_mcp,
-            "cuaPath": cua_path,
-        });
-        self.post_setup_action(&conn, "/v1/setup", &request_body)
-    }
-
-    fn skip_setup(&self) -> anyhow::Result<Value> {
-        let (conn, _, _) = self.ensure_control_connection()?;
-        self.post_setup_action(&conn, "/v1/setup/skip", &json!({}))
-    }
-}
-
-fn run_sync_future<F: Future>(fut: F) -> F::Output {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => handle.block_on(fut),
-        Err(_) => crate::tokio_rt().block_on(fut),
-    }
-}
-
-fn fallback_setup_providers() -> Vec<SetupProviderOption> {
-    [
-        ("codex", "Codex (ChatGPT)", true, "", "gpt-5.4"),
-        ("anthropic", "Anthropic", false, "https://api.anthropic.com", "claude-sonnet-4-5"),
-        ("openai", "OpenAI", false, "https://api.openai.com/v1", "gpt-4o"),
-    ]
-    .into_iter()
-    .map(|(id, label, uses_subscription, default_base_url, default_model)| SetupProviderOption {
-        id: id.into(), label: label.into(), uses_subscription,
-        default_base_url: default_base_url.into(), default_model: default_model.into(),
-    })
-    .collect()
-}
-
-type ProbeResult = Option<(DaemonConnection, String, ControlStatusPayload)>;
-
-async fn wait_for_existing_daemon(
-    http: &reqwest::Client,
-    port: u16,
-    auth_token: Option<&str>,
-    paths: &RuntimePaths,
-) -> anyhow::Result<ProbeResult> {
-    let mut deadline = None;
-    loop {
-        if let Some(found) = probe_existing_daemon(http, port, auth_token, paths).await? {
-            return Ok(Some(found));
-        }
-        reap_spawned_children();
-        let Some(pid) = read_pid_file(Path::new(&paths.pid_file)).filter(|&p| is_pid_alive(p))
-        else {
-            return Ok(None);
-        };
-        let end = *deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(3));
-        if Instant::now() >= end || !is_pid_alive(pid) {
-            return Ok(None);
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
-async fn read_bounded_bytes(mut resp: reqwest::Response, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
-        anyhow::ensure!(
-            bytes.len().saturating_add(chunk.len()) <= max_bytes,
-            "daemon response exceeded {max_bytes} byte limit"
-        );
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
-}
-
-async fn probe_existing_daemon(
-    http: &reqwest::Client,
-    port: u16,
-    auth_token: Option<&str>,
-    paths: &RuntimePaths,
-) -> anyhow::Result<ProbeResult> {
-    let base_url = format!("http://127.0.0.1:{port}");
-    let nonce = uuid::Uuid::new_v4().simple().to_string();
-    let Ok(health_resp) = http
-        .get(format!("{base_url}/health"))
-        .header(DAEMON_HEALTH_NONCE_HEADER, &nonce)
-        .send()
-        .await
-    else {
-        return Ok(None);
-    };
-    anyhow::ensure!(
-        health_resp.status() == reqwest::StatusCode::OK,
-        "refusing to connect to listener on 127.0.0.1:{port}: /health returned HTTP {}",
-        health_resp.status().as_u16()
-    );
-    let proof = health_resp
-        .headers()
-        .get(DAEMON_IDENTITY_PROOF_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let health_body = read_bounded_bytes(health_resp, DAEMON_MAX_HEALTH_BODY_BYTES)
-        .await
-        .context("failed to read daemon /health payload")?;
-    let capability = read_capability(&paths.memory_operator_capability()).ok();
-    let proof_valid = capability.as_deref().is_some_and(|cap| {
-        verify_daemon_identity_proof(cap, DAEMON_API_VERSION, &paths.root, &nonce, &proof)
-    });
-    anyhow::ensure!(
-        proof_valid,
-        "refusing to connect to unverified listener on 127.0.0.1:{port}: daemon identity proof missing or invalid"
-    );
-    let health_json: Value =
-        serde_json::from_slice(&health_body).context("invalid daemon /health payload")?;
-    let health_status = health_json
-        .get("status")
-        .and_then(Value::as_str)
-        .filter(|s| matches!(*s, "ok" | "setup"))
-        .map(str::to_owned)
-        .context("unexpected daemon /health status")?;
-
-    let conn = DaemonConnection {
-        base_url,
-        auth_token: auth_token.map(str::to_owned),
-        memory_operator_capability: capability.expect("proof_valid implies capability"),
-        data_root: paths.root.clone(),
-    };
-    let Ok(client) = DaemonHttpClient::with_timeout(conn.clone(), Some(CONTROL_HTTP_TIMEOUT))
-    else {
-        return Ok(None);
-    };
-    let Some(status) = client
-        .get_json("/v1/setup/status")
-        .await
-        .ok()
-        .and_then(|v| serde_json::from_value::<ControlStatusPayload>(v).ok())
-    else {
-        return Ok(None);
-    };
-    anyhow::ensure!(
-        status.api_version == DAEMON_API_VERSION,
-        "daemon on port {port} speaks API version {} (expected {})",
-        status.api_version,
-        DAEMON_API_VERSION
-    );
-    anyhow::ensure!(
-        status.data_root == paths.root,
-        "daemon on port {port} belongs to data root `{}` (expected `{}`)",
-        status.data_root,
-        paths.root
-    );
-    Ok(Some((conn, health_status, status)))
-}
-
-async fn wait_for_bootstrap(client: &DaemonHttpClient) -> anyhow::Result<()> {
-    let deadline = Instant::now() + DAEMON_STARTUP_TIMEOUT;
-    let base_url = client.conn().base_url.as_str();
-    loop {
-        match client
-            .authorize(client.raw().get(format!("{base_url}/v1/bootstrap")))
-            .send()
+    pub(crate) async fn client(&self) -> miumiu_client::Result<Client> {
+        self.client
+            .get_or_try_init(|| self.connect())
             .await
-        {
-            Ok(resp) if resp.status().is_success() => {
-                let boot: BootstrapIdentity =
-                    serde_json::from_value(decode_json_response(resp).await?)
-                        .context("invalid /v1/bootstrap response")?;
-                anyhow::ensure!(boot.api_version == DAEMON_API_VERSION, "daemon API version mismatch");
-                anyhow::ensure!(
-                    boot.data_root == client.conn().data_root,
-                    "daemon owns data root `{}`, expected `{}`",
-                    boot.data_root,
-                    client.conn().data_root
-                );
-                return Ok(());
-            }
-            Ok(resp) => {
-                let code = resp.status();
-                if let Ok(h) = client.raw().get(format!("{base_url}/health")).send().await {
-                    if let Ok(v) = h.json::<Value>().await {
-                        anyhow::ensure!(
-                            v.get("status").and_then(Value::as_str) != Some("setup"),
-                            "daemon requires configuration; complete setup first"
-                        );
-                    }
-                }
-                if Instant::now() >= deadline {
-                    anyhow::bail!("daemon /v1/bootstrap returned HTTP {}", code.as_u16());
-                }
-            }
-            Err(err) => {
-                if Instant::now() >= deadline {
-                    return Err(err).context("daemon runtime did not become ready");
-                }
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+            .cloned()
     }
 }
 
-fn format_log_tail(path: &str) -> String {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return String::new();
-    };
-    let mut buf = Vec::new();
-    if file.read_to_end(&mut buf).is_err() || buf.is_empty() {
-        return String::new();
-    }
-    let start = buf.len().saturating_sub(DAEMON_LOG_TAIL_BYTES);
-    let tail = String::from_utf8_lossy(&buf[start..]).trim().to_string();
-    if tail.is_empty() { String::new() } else { format!(":\n{tail}") }
-}
-
-pub(crate) fn resolve_daemon_binary() -> anyhow::Result<PathBuf> {
+fn resolve_daemon_binary() -> anyhow::Result<PathBuf> {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
@@ -519,14 +62,16 @@ pub(crate) fn resolve_daemon_binary() -> anyhow::Result<PathBuf> {
     resolve_daemon_binary_with(
         std::env::var("MIUMIU_BIN").ok().as_deref(),
         std::env::current_exe().ok().as_deref(),
-        std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).as_deref(),
+        std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .as_deref(),
         repo_root.as_deref(),
         std::env::var_os("PATH").as_deref(),
         std::env::var_os("HOME").map(PathBuf::from).as_deref(),
     )
 }
 
-pub(crate) fn resolve_daemon_binary_with(
+fn resolve_daemon_binary_with(
     explicit_bin: Option<&str>,
     current_exe: Option<&Path>,
     cargo_target_dir: Option<&Path>,
@@ -585,8 +130,11 @@ pub(crate) fn resolve_daemon_binary_with(
         .into_iter()
         .map(|rel| root.join(rel))
         .filter(|p| is_executable_file(p))
-        .max_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH))
-        {
+        .max_by_key(|p| {
+            std::fs::metadata(p)
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH)
+        }) {
             candidates.push(built);
         }
     }
@@ -596,7 +144,10 @@ pub(crate) fn resolve_daemon_binary_with(
     if let Some(home) = home_dir {
         candidates.push(home.join(".cargo/bin/miumiu"));
     }
-    candidates.extend([PathBuf::from("/opt/homebrew/bin/miumiu"), PathBuf::from("/usr/local/bin/miumiu")]);
+    candidates.extend([
+        PathBuf::from("/opt/homebrew/bin/miumiu"),
+        PathBuf::from("/usr/local/bin/miumiu"),
+    ]);
 
     candidates
         .into_iter()
@@ -626,72 +177,146 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{json_http_response, read_http_request, setup_host_paths, spawn_sleep_child};
-    use miumiu_contracts::daemon::MEMORY_OPERATOR_CAPABILITY_HEADER;
-    use std::sync::{atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering}, Arc, Mutex};
-    use tokio::io::AsyncWriteExt;
-
     #[test]
-    fn stop_running_daemon_reaps_spawned_child_instead_of_timing_out_on_zombie() {
-        let (dir, paths, _) = setup_host_paths("miumiu-host-reap-test");
-        let child = spawn_sleep_child(Some(&paths.pid_file));
-        let pid = child.id();
-        drop(SpawnedDaemonChild::new(child));
-        let started = Instant::now();
-        LocalDaemonHost::with_paths(paths.clone()).stop_running_daemon().unwrap();
-        assert!(started.elapsed() < Duration::from_secs(3) && !is_pid_alive(pid) && !Path::new(&paths.pid_file).exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    fn resolve_daemon_binary_handles_explicit_and_target_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
+        let write_exec = |p: &Path| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+        let (dbg, dbg_desktop) = (
+            dir.join("target/debug/miumiu"),
+            dir.join("target/debug/miumiu-desktop"),
+        );
+        write_exec(&dbg);
+        let missing = dir.join("missing");
+        assert!(resolve_daemon_binary_with(
+            Some(missing.to_str().unwrap()),
+            None,
+            None,
+            None,
+            None,
+            None
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("MIUMIU_BIN"));
+        assert_eq!(
+            resolve_daemon_binary_with(
+                None,
+                Some(Path::new("/tmp/nsh-app-host")),
+                None,
+                Some(&dir),
+                None,
+                None
+            )
+            .unwrap(),
+            dbg
+        );
 
-    #[test]
-    fn spawned_unverified_daemon_is_terminated_without_looping() {
-        let (dir, paths, _) = setup_host_paths("miumiu-host-spawn-unverified");
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        std::fs::write(&paths.config, json!({ "daemon": { "port": port, "authToken": "bearer-secret-token" } }).to_string()).unwrap();
+        write_exec(&dbg_desktop);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&dbg_desktop)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(
+            resolve_daemon_binary_with(
+                None,
+                Some(Path::new("/tmp/nsh-app-host")),
+                None,
+                Some(&dir),
+                None,
+                None
+            )
+            .unwrap(),
+            dbg_desktop
+        );
+        std::fs::remove_file(&dbg).unwrap();
+        assert_eq!(
+            resolve_daemon_binary_with(
+                None,
+                Some(Path::new("/tmp/nsh-app-host")),
+                None,
+                Some(&dir),
+                None,
+                None
+            )
+            .unwrap(),
+            dbg_desktop
+        );
 
-        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-        let (leaked, spawns, spawned_pid) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicU32::new(0)));
-        let (leaked_s, spawns_cb, pid_cb) = (Arc::clone(&leaked), Arc::clone(&spawns), Arc::clone(&spawned_pid));
-        let task_slot: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> = Default::default();
-        let (task_cb, pid_file, rx_cell) = (Arc::clone(&task_slot), paths.pid_file.clone(), Mutex::new(Some(shutdown_rx)));
-
-        let err = LocalDaemonHost::with_paths(paths.clone())
-            .ensure_control_connection_with(move || {
-                spawns_cb.fetch_add(1, Ordering::SeqCst);
-                let child = spawn_sleep_child(Some(&pid_file));
-                let cpid = child.id();
-                pid_cb.store(cpid, Ordering::SeqCst);
-                let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-                let (leaked_srv, mut rx) = (Arc::clone(&leaked_s), rx_cell.lock().unwrap().take().unwrap());
-                *task_cb.lock().unwrap() = Some(crate::tokio_rt().spawn(async move {
-                    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
-                    ready_tx.send(()).unwrap();
-                    loop {
-                        let mut sock = tokio::select! { _ = &mut rx => break, acc = listener.accept() => acc.unwrap().0 };
-                        let req = read_http_request(&mut sock).await;
-                        if req.header(MEMORY_OPERATOR_CAPABILITY_HEADER).is_some() || req.header("authorization").is_some() || req.path != "/health" {
-                            leaked_srv.store(true, Ordering::SeqCst);
-                        }
-                        let resp = json_http_response(&json!({ "status": "setup", "version": "0.1.0", "pid": cpid }), "");
-                        sock.write_all(resp.as_bytes()).await.unwrap();
-                    }
-                }));
-                ready_rx.recv().unwrap();
-                Ok((PathBuf::from("/tmp/outdated-miumiu-bin"), child))
-            })
-            .unwrap_err();
-
-        let msg = err.to_string();
-        assert!(msg.contains("identity proof") && msg.contains("/tmp/outdated-miumiu-bin"));
-        assert_eq!(spawns.load(Ordering::SeqCst), 1);
-        assert!(!is_pid_alive(spawned_pid.load(Ordering::SeqCst)) && !Path::new(&paths.pid_file).exists() && !leaked.load(Ordering::SeqCst));
-        let _ = shutdown_tx.send(());
-        if let Some(h) = task_slot.lock().unwrap().take() {
-            crate::tokio_rt().block_on(h).unwrap();
+        let (self_desktop, sibling_miumiu, path_miumiu, explicit_miumiu) = (
+            dir.join("app-bin/miumiu-desktop"),
+            dir.join("app-bin/miumiu"),
+            dir.join("path-bin/miumiu"),
+            dir.join("explicit-miumiu"),
+        );
+        for p in [
+            &self_desktop,
+            &sibling_miumiu,
+            &path_miumiu,
+            &explicit_miumiu,
+        ] {
+            write_exec(p);
         }
-        let _ = std::fs::remove_dir_all(&dir);
+        let path_bin = dir.join("path-bin");
+        assert_eq!(
+            resolve_daemon_binary_with(
+                None,
+                Some(&self_desktop),
+                None,
+                Some(&dir),
+                Some(path_bin.as_os_str()),
+                None
+            )
+            .unwrap(),
+            self_desktop
+        );
+        assert_eq!(
+            resolve_daemon_binary_with(
+                None,
+                Some(&sibling_miumiu),
+                None,
+                Some(&dir),
+                Some(path_bin.as_os_str()),
+                None
+            )
+            .unwrap(),
+            sibling_miumiu
+        );
+        assert_eq!(
+            resolve_daemon_binary_with(
+                Some(explicit_miumiu.to_str().unwrap()),
+                Some(&self_desktop),
+                None,
+                Some(&dir),
+                Some(path_bin.as_os_str()),
+                None
+            )
+            .unwrap(),
+            explicit_miumiu
+        );
+        assert!(resolve_daemon_binary_with(
+            None,
+            Some(Path::new("/tmp/nsh-app-host")),
+            None,
+            None,
+            None,
+            None
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("MIUMIU_BIN"));
     }
 }
