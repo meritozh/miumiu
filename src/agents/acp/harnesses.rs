@@ -48,13 +48,19 @@ pub fn external_drivers(
     env: &Env,
     sandbox: &Arc<Sandbox>,
 ) -> BTreeMap<String, Arc<dyn ExternalAgent>> {
-    entries
-        .iter()
-        .map(|(id, entry)| {
-            let driver: Arc<dyn ExternalAgent> = driver_for(id, entry, env, sandbox);
-            (id.clone(), driver)
-        })
+    configured_drivers(entries, env, sandbox)
+        .map(|(id, driver)| (id, driver as Arc<dyn ExternalAgent>))
         .collect()
+}
+
+/// Keep the concrete driver until composition has read its mode table
+/// and checked process requirements, before erasing it to ExternalAgent.
+pub(crate) fn configured_drivers<'a>(
+    entries: &'a BTreeMap<String, HarnessEntry>,
+    env: &'a Env,
+    sandbox: &'a Arc<Sandbox>,
+) -> impl Iterator<Item = (String, Arc<AcpDriver>)> + 'a {
+    entries.iter().map(|(id, entry)| (id.clone(), driver_for(id, entry, env, sandbox)))
 }
 
 pub fn driver_for(id: &str, entry: &HarnessEntry, env: &Env, sandbox: &Arc<Sandbox>) -> Arc<AcpDriver> {
