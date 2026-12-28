@@ -1,7 +1,7 @@
-//! One ACP v2 attempt protocol for every configured external harness.
+//! One ACP v2 attempt protocol for every configured external agent.
 mod calls;
 mod client;
-mod harnesses;
+mod profiles;
 mod launch;
 #[cfg(test)]
 pub(crate) mod peer;
@@ -15,8 +15,8 @@ use crate::kernel::ports::{
 };
 use crate::tools::sandbox::Sandbox;
 use anyhow::{ensure, Context, Result};
-pub use harnesses::{driver_for, external_drivers};
-pub(crate) use harnesses::configured_drivers;
+pub use profiles::{driver_for, external_drivers};
+pub(crate) use profiles::configured_drivers;
 use launch::Connect;
 pub use launch::Env;
 use miumiu_contracts::harness::{DriverTraits, NativeBinding};
@@ -76,7 +76,7 @@ impl AcpDriver {
         connect: Box<dyn Connect>,
         sandbox: Arc<Sandbox>,
     ) -> Self {
-        Self::from_spec(harnesses::custom_spec(&id, &config), connect, sandbox)
+        Self::from_spec(profiles::custom_spec(&id, &config), connect, sandbox)
     }
 
     /// Whether an attempt at `mode` can run in `workspace`, and what it runs
