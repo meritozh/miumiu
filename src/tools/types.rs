@@ -9,7 +9,6 @@ use std::sync::Arc;
 use miumiu_core::EffectClass;
 
 use crate::features::{FeatureScopeId, FeatureSnapshot};
-use crate::runtime::run::RunContext;
 
 pub use miumiu_core::tool::*;
 
@@ -20,25 +19,9 @@ pub struct ToolInvocationContext {
     #[serde(skip)]
     pub(crate) attempt_abort: Option<Arc<std::sync::atomic::AtomicBool>>,
     #[serde(skip)]
-    pub(crate) user_turn: Option<crate::runtime::context::UserTurnHandle>,
-    /// The harness attempt that dispatched the call, if one did.
-    #[serde(skip)]
-    pub(crate) attempt: Option<crate::harness::native::DispatchAttempt>,
-    /// The call's own record in its turn's history, when the turn keeps
-    /// one: what an agent call the tool makes depends on.
-    #[serde(skip)]
-    pub(crate) call_record: Option<mmdb::context::RecordPin>,
-    /// The run control of the turn that made the call, when a turn did: an
-    /// agent call the tool makes may spend what it has left, and is charged
-    /// back to it.
-    #[serde(skip)]
-    pub(crate) run_control: Option<Arc<crate::llm::providers::agent_loop::AgentRunControl>>,
-    #[serde(skip)]
     pub feature_scope: FeatureScopeId,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feature_digest: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub run: Option<RunContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invocation_id: Option<String>,
     /// Only a successful scoped dispatch attaches this immutable topology.
@@ -60,12 +43,7 @@ impl ToolInvocationContext {
         Self {
             feature_scope: scope,
             attempt_abort: None,
-            attempt: None,
-            call_record: None,
-            run_control: None,
-            user_turn: None,
             feature_digest: Some(feature_digest.to_string()),
-            run: None,
             invocation_id: None,
             dispatch_snapshot: None,
         }
@@ -86,11 +64,6 @@ impl ToolInvocationContext {
         self
     }
 
-    pub fn with_run(mut self, run: RunContext) -> Self {
-        self.run = Some(run);
-        self
-    }
-
     pub fn with_invocation_id(mut self, id: impl Into<String>) -> Self {
         self.invocation_id = Some(id.into());
         self
@@ -100,10 +73,6 @@ impl ToolInvocationContext {
         self.attempt_abort
             .as_ref()
             .is_some_and(|v| v.load(std::sync::atomic::Ordering::SeqCst))
-    }
-
-    pub fn run_id(&self) -> Option<&str> {
-        self.run.as_ref().map(|run| run.run_id.as_str())
     }
 }
 
@@ -128,35 +97,10 @@ pub trait ToolHandler: Send + Sync {
     ) -> anyhow::Result<Option<miumiu_contracts::tool::PreparedEffect<Arc<dyn ToolHandler>>>> {
         Ok(None)
     }
-    /// Frontend tools are visible only to a live admitted human root turn.
-    fn requires_user_turn(&self) -> bool {
-        false
-    }
-
-    /// Whether a call of this tool makes one agent call keyed by the call's
-    /// id under its run (`ChildCall::of`). The attempt that dispatches the
-    /// call records that child with the call's intent, before the tool runs.
-    fn calls_child(&self) -> bool {
-        false
-    }
-
     /// Arguments that identify an external effect. Implementations normalize
     /// the same defaults as execution and omit execution-only controls.
     fn effect_input(&self, input: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
         Ok(input.clone())
-    }
-
-    /// Trusted provenance for copied context content. Ordinary external
-    /// observations have no dependency on previously stored context records.
-    async fn execute_with_sources(
-        &self,
-        input: &serde_json::Value,
-        context: &ToolInvocationContext,
-    ) -> anyhow::Result<DerivedToolOutput> {
-        Ok(DerivedToolOutput {
-            value: self.execute(input, context).await?,
-            sources: Vec::new(),
-        })
     }
 
     async fn execute(
@@ -172,7 +116,6 @@ pub type Tool = miumiu_contracts::tool::Tool<Arc<dyn ToolHandler>>;
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolResult {
-    pub context_sources: Vec<mmdb::context::RecordPin>,
     pub success: bool,
     pub output: serde_json::Value,
     pub outcome: ToolOutcome,
@@ -182,35 +125,12 @@ pub struct ToolResult {
 impl ToolResult {
     pub(crate) fn rejected(error: impl Into<String>) -> Self {
         Self {
-            context_sources: Vec::new(),
             success: false,
             output: serde_json::Value::Null,
             outcome: ToolOutcome::RejectedBeforeDispatch,
             error: Some(error.into()),
         }
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct DerivedToolOutput {
-    pub value: serde_json::Value,
-    pub sources: Vec<mmdb::context::RecordPin>,
-}
-
-pub(crate) fn merge_context_sources(
-    target: &mut Vec<mmdb::context::RecordPin>,
-    sources: impl IntoIterator<Item = mmdb::context::RecordPin>,
-) -> anyhow::Result<()> {
-    for pin in sources {
-        if !target.contains(&pin) {
-            anyhow::ensure!(
-                target.len() < mmdb::context::MAX_CONTEXT_SOURCES - 1,
-                "derived content exceeds the source dependency budget"
-            );
-            target.push(pin);
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -221,10 +141,22 @@ mod tests {
     fn effect_contracts_enforce_invariants() {
         let effect = ToolEffectContract::default();
         assert_eq!(effect.effect_class, EffectClass::NonIdempotentWrite);
-        assert_eq!(ToolOutcome::dispatched_failure(effect), ToolOutcome::EffectUnknown);
+        assert_eq!(
+            ToolOutcome::dispatched_failure(effect),
+            ToolOutcome::EffectUnknown
+        );
         let idemp = ToolEffectContract::idempotent_write();
-        assert_eq!(serde_json::to_value(idemp).unwrap()["effectClass"], "idempotentWrite");
-        assert_eq!(ToolOutcome::dispatched_failure(ToolEffectContract::read_only()), ToolOutcome::FailedNoEffect);
-        assert_eq!(ToolOutcome::dispatched_failure(ToolEffectContract::idempotent_write()), ToolOutcome::EffectUnknown);
+        assert_eq!(
+            serde_json::to_value(idemp).unwrap()["effectClass"],
+            "idempotentWrite"
+        );
+        assert_eq!(
+            ToolOutcome::dispatched_failure(ToolEffectContract::read_only()),
+            ToolOutcome::FailedNoEffect
+        );
+        assert_eq!(
+            ToolOutcome::dispatched_failure(ToolEffectContract::idempotent_write()),
+            ToolOutcome::EffectUnknown
+        );
     }
 }

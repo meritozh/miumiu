@@ -9,7 +9,6 @@ use miumiu_core::{
     permission::{EffectiveMode, Reach},
     session::{EffectKey, SessionSpec, ToolDefinition},
     tool::ToolEffectContract,
-    RunContext,
 };
 use mmdb::{CommitCursor, ReadView, StoreError};
 use std::{
@@ -125,7 +124,6 @@ pub struct ToolOffer {
 /// An already committed physical attempt, including its opaque effect key.
 pub struct Invocation<'a> {
     pub session: &'a SessionSpec,
-    pub run: RunContext,
     pub intent: &'a Intent,
     pub arguments: &'a serde_json::Value,
 }
@@ -187,13 +185,6 @@ pub struct ToolActivity {
     pub title: String,
     pub status: String,
     pub locations: Vec<PathBuf>,
-}
-
-impl ToolActivity {
-    /// Only these protocol kinds exclude mutation.
-    pub(crate) fn may_change(&self) -> bool {
-        !matches!(self.kind.as_str(), "read" | "search" | "think")
-    }
 }
 
 /// The digest identifies the exact request. A session grant matches the subject.

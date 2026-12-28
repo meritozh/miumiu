@@ -1,6 +1,5 @@
-//! A kernel generation is one request to the model frozen at open. Never
-//! enter the legacy agent loop or replay a generation on a fallback route.
-use super::{extract_api_key, LlmRouter, ProviderId, Registry, RoutedModel, TaskType};
+//! A generation uses the exact model frozen when the session opened.
+use super::{LlmRouter, ProviderId, Registry, RoutedModel, TaskType};
 use crate::llm::{types::ReasoningEffort, window::WindowBudget};
 use anyhow::{ensure, Context};
 use futures::StreamExt;
@@ -31,7 +30,7 @@ impl Route {
         let (routed, trusted) = registry.resolve_with_trust(TaskType::Chat, pinned)?;
         let info = &routed.model.info;
         let limit = &info.limit;
-        let budget = WindowBudget::resolve(limit.context, limit.input, limit.output, None)?;
+        let budget = WindowBudget::resolve(limit.context, limit.input, limit.output)?;
         ensure!(
             info.capabilities.reasoning || routed.route.reasoning_effort.is_none(),
             "model does not support the requested reasoning effort"
@@ -112,28 +111,6 @@ impl LlmRouter {
         Ok((route.model, route.trusted))
     }
 
-    /// A maintenance request is sent once, to the same destination whose
-    /// complete provider chain passed the registry trust check. The worker
-    /// owns backoff and will resolve fresh settings on its next tick.
-    pub(crate) async fn trusted_completion(
-        &self,
-        request: super::ChatRequest,
-    ) -> anyhow::Result<Option<super::AssistantMessage>> {
-        let task = request.task_type;
-        let (route, trusted) = self.registry.resolve_with_trust(task, None)?;
-        if !trusted {
-            return Ok(None);
-        }
-        let key = extract_api_key(&route, task)?;
-        let connect = self
-            .providers
-            .get(&route.provider.id)
-            .context("model adapter unavailable")?;
-        super::complete_chat(connect, &route, &key, request)
-            .await
-            .map(Some)
-    }
-
     /// Supply this lookup to Drivers.input_tokens before reserving a call.
     pub fn input_tokens(&self, model: &Model) -> anyhow::Result<usize> {
         Ok(Route::current(&self.registry, model)?.budget.input_tokens)
@@ -145,12 +122,7 @@ impl LlmRouter {
             reasoning_effort: request.reasoning_effort.map(effort),
         };
         let Route { routed, budget, .. } = Route::current(&self.registry, &frozen)?;
-        let connect = self
-            .providers
-            .get(&routed.provider.id)
-            .context("model adapter unavailable")?;
-        let key = extract_api_key(&routed, TaskType::Chat)?;
-        let client = connect(&routed, &key)?;
+        let client = self.connect(&routed, TaskType::Chat)?;
         let output = routed.model.info.limit.output;
         let cap = budget.output_tokens as u64;
         request.model = routed.route.model;

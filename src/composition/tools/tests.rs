@@ -20,7 +20,7 @@ use miumiu_core::{
     permission::InteractionMode,
     profiles::{standard_snapshot, EXTENSION_MCP, EXTENSION_SKILLS, WORKSPACE_READ},
     session::{AgentRef, CallId, Model, ReceiptId, SessionId, SessionKind, SessionSpec},
-    FeatureScopeId, RunContext,
+    FeatureScopeId,
 };
 use serde_json::{json, Value};
 use std::{fs, path::Path, time::Duration};
@@ -84,7 +84,6 @@ async fn call(
     host.invoke(
         Invocation {
             session: spec,
-            run: RunContext::chat(spec.id.0.to_string(), &spec.features),
             intent: &intent,
             arguments: &args,
         },

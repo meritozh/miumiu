@@ -1,14 +1,12 @@
 //! The memory distiller (M3 §4): one model call turns a window of a chat
 //! session into a few memory changes. The model proposes; [`validate`]
 //! decides which proposals become changes, against the window it was shown.
-use std::sync::Arc;
-
 use async_trait::async_trait;
 use crate::kernel::memory::{MAX_MEMORY_SOURCES, MAX_MEMORY_TEXT_BYTES};
 use serde::{Deserialize, Serialize};
 
 use crate::llm::registry::Registry;
-use crate::llm::router::{LlmRouter, LlmRouterTrait};
+use crate::llm::router::LlmRouter;
 use crate::llm::types::{ChatMessage, ChatRequest, TaskType};
 
 /// The most changes one round writes.
@@ -198,27 +196,6 @@ pub(crate) fn parse_reply(raw: &str) -> anyhow::Result<Vec<ProposedChange>> {
     Ok(changes)
 }
 
-/// The distiller that asks a model.
-pub(crate) struct LlmDistiller {
-    router: Arc<LlmRouter>,
-}
-
-impl LlmDistiller {
-    pub(crate) fn new(router: Arc<LlmRouter>) -> Self {
-        Self { router }
-    }
-}
-
-#[async_trait]
-impl MemoryDistiller for LlmDistiller {
-    async fn propose(&self, input: &DistillInput) -> Result<Vec<ProposedChange>, DistillError> {
-        let task_type = distill_task(self.router.registry()).ok_or(DistillError::Untrusted)?;
-        let request = request(input, task_type);
-        let reply = self.router.chat(request).await.map_err(DistillError::Failed)?;
-        parse_reply(&reply.content.unwrap_or_default()).map_err(DistillError::Failed)
-    }
-}
-
 fn request(input: &DistillInput, task_type: TaskType) -> ChatRequest {
     ChatRequest {
         messages: vec![ChatMessage::User(render(input))],
@@ -400,6 +377,7 @@ mod tests {
     /// trusted route; without one nothing is sent.
     #[tokio::test]
     async fn the_llm_distiller_asks_once_on_a_trusted_route() {
+        use std::sync::Arc;
         use crate::llm::providers::mock::{MockModel, MockStreamEvent};
         let reply = r#"{"changes": [{"op": "add", "class": "personal", "text": "lives in Lyon", "sources": [1]}]}"#;
         let model = MockModel::from_stream_turns([vec![MockStreamEvent::text(reply), MockStreamEvent::final_response_with_default_usage()]]);
@@ -427,9 +405,9 @@ mod tests {
             records: vec![record(DistillSource::User, "I moved to Lyon"), record(DistillSource::Assistant, "Welcome to Lyon")],
             memories: Vec::new(),
         };
-        assert!(matches!(LlmDistiller::new(router("anthropic")).propose(&input).await, Err(DistillError::Untrusted)));
+        assert!(matches!(router("anthropic").propose(&input).await, Err(DistillError::Untrusted)));
         assert_eq!(model.request_count(), 0);
-        let proposed = LlmDistiller::new(router("openai")).propose(&input).await.unwrap();
+        let proposed = router("openai").propose(&input).await.unwrap();
         assert_eq!(proposed, [ProposedChange::Add { class: Class::Personal, text: "lives in Lyon".into(), sources: vec![1] }]);
         let request = &model.requests()[0];
         assert!(serde_json::to_string(request).unwrap().contains("long-term memory of one person"));

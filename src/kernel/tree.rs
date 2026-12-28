@@ -669,7 +669,6 @@ impl Session {
         {
             return Err(Rejection::Exhausted.into());
         }
-        let step = active.step;
         let items = self
             .view
             .window
@@ -698,7 +697,6 @@ impl Session {
             effect: offer.effect,
             intent: builtin::authorize(&spec, root_profile, offer, call, tool, args)?,
             arguments: args.clone(),
-            step,
             deadline: active.budget.deadline_ms,
         })
     }

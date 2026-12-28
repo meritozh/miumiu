@@ -1,16 +1,13 @@
-pub mod agent;
 pub mod agents;
 pub mod composition;
 pub mod daemon;
 pub mod features;
-pub mod harness;
 pub mod kernel;
 pub mod llm;
 pub mod mcp;
 pub mod memory;
 pub mod prompt;
 mod rooted_file;
-pub mod runtime;
 pub mod skills;
 pub mod tools;
 pub mod transport;

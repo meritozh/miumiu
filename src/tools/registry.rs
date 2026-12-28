@@ -49,7 +49,6 @@ struct RegisteredTool {
 #[derive(Default)]
 struct RegistryState {
     next_generation: u64,
-    next_scope: u64,
     tools: HashMap<(FeatureScopeId, String), RegisteredTool>,
 }
 
@@ -107,13 +106,9 @@ pub struct ToolSetSnapshot {
     generation: u64,
     features: Arc<FeatureSnapshot>,
     tools: Arc<BTreeMap<String, RegisteredTool>>,
-    user_turn: Option<crate::runtime::context::UserTurnHandle>,
 }
 
 impl ToolSetSnapshot {
-    pub(crate) fn retain_names(&mut self, names: &std::collections::BTreeSet<String>) {
-        Arc::make_mut(&mut self.tools).retain(|name, _| names.contains(name));
-    }
     /// Keeps only the tools `keep` accepts.
     pub(crate) fn retain(&mut self, keep: impl Fn(&Tool) -> bool) {
         Arc::make_mut(&mut self.tools).retain(|_, entry| keep(&entry.tool));
@@ -169,16 +164,6 @@ impl ToolSetSnapshot {
         input: &serde_json::Value,
         context: &ToolInvocationContext,
     ) -> ToolResult {
-        self.execute_prepared(tool_name, input, context, None).await
-    }
-
-    pub(crate) async fn execute_prepared(
-        &self,
-        tool_name: &str,
-        input: &serde_json::Value,
-        context: &ToolInvocationContext,
-        prepared: Option<&Arc<dyn crate::tools::types::ToolHandler>>,
-    ) -> ToolResult {
         if context.feature_scope != self.scope
             || context.feature_digest.as_deref() != Some(self.feature_digest())
         {
@@ -189,49 +174,17 @@ impl ToolSetSnapshot {
                 "tool is not available in this feature scope: {tool_name}"
             ));
         };
-        if tool.tool.handler.requires_user_turn() {
-            let authorization = match (&self.user_turn, &context.user_turn) {
-                (Some(expected), Some(actual))
-                    if expected.message_id() == actual.message_id()
-                        && expected.run().run_id == actual.run().run_id
-                        && context.tool_snapshot().is_none() =>
-                {
-                    actual.validate(self.scope, context.run.as_ref()).await
-                }
-                _ => Err(anyhow::anyhow!(
-                    "tool requires an admitted root human turn; nested dispatch is forbidden"
-                )),
-            };
-            if let Err(error) = authorization {
-                return ToolResult::rejected(error.to_string());
-            }
-        }
         if context.stopped() {
             return ToolResult::rejected("attempt cancelled before dispatch");
         }
         let context = context.clone().with_tool_snapshot(self.clone());
-        if let Some(handler) = prepared {
-            let mut bound = tool.tool.clone();
-            bound.handler = handler.clone();
-            execute_tool(&bound, input, &context).await
-        } else {
-            execute_tool(&tool.tool, input, &context).await
-        }
+        execute_tool(&tool.tool, input, &context).await
     }
 }
 
 impl ToolRegistry {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    pub(crate) fn allocate_scope(&self) -> FeatureScopeId {
-        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
-        state.next_scope = state
-            .next_scope
-            .checked_add(1)
-            .expect("feature scope space exhausted");
-        FeatureScopeId::new(state.next_scope)
     }
 
     pub fn register_scoped(
@@ -258,7 +211,6 @@ impl ToolRegistry {
             .state
             .write()
             .unwrap_or_else(|error| error.into_inner());
-        state.next_scope = state.next_scope.max(scope.get());
         let key = (scope, tool.name.clone());
         if !replace {
             anyhow::ensure!(
@@ -363,16 +315,6 @@ impl ToolRegistry {
     }
 
     pub fn snapshot(&self, scope: FeatureScopeId, features: &FeatureSnapshot) -> ToolSetSnapshot {
-        self.snapshot_for_user(scope, features, None)
-    }
-
-    pub(crate) fn snapshot_for_user(
-        &self,
-        scope: FeatureScopeId,
-        features: &FeatureSnapshot,
-        user_turn: Option<&crate::runtime::context::UserTurnHandle>,
-    ) -> ToolSetSnapshot {
-        let user_turn = user_turn.filter(|h| h.is_live());
         let state = self.state.read().unwrap_or_else(|error| error.into_inner());
         let mut tools = BTreeMap::new();
         for target_scope in [
@@ -384,7 +326,6 @@ impl ToolRegistry {
         {
             for ((entry_scope, name), entry) in &state.tools {
                 if *entry_scope == target_scope
-                    && (!entry.tool.handler.requires_user_turn() || user_turn.is_some())
                     && features.contains_feature_id(entry.tool.feature.as_str())
                 {
                     tools.insert(name.clone(), entry.clone());
@@ -396,7 +337,6 @@ impl ToolRegistry {
             generation: state.next_generation,
             features: Arc::new(features.clone()),
             tools: Arc::new(tools),
-            user_turn: user_turn.cloned(),
         }
     }
 
@@ -414,17 +354,15 @@ async fn execute_tool(
     context: &ToolInvocationContext,
 ) -> ToolResult {
     let tool_name = tool.name.as_str();
-    let handler_future = AssertUnwindSafe(tool.handler.execute_with_sources(input, context));
+    let handler_future = AssertUnwindSafe(tool.handler.execute(input, context));
     match handler_future.catch_unwind().await {
         Ok(Ok(output)) => ToolResult {
-            context_sources: output.sources,
             success: true,
-            output: output.value,
+            output,
             outcome: ToolOutcome::Succeeded,
             error: None,
         },
         Ok(Err(error)) => ToolResult {
-            context_sources: Vec::new(),
             success: false,
             output: serde_json::Value::Null,
             outcome: if error.is::<crate::tools::types::NoToolEffect>() {
@@ -446,7 +384,6 @@ async fn execute_tool(
                 .unwrap_or_else(|| "unknown panic".to_string());
             tracing::error!(tool = %tool_name, "tool handler panicked: {message}");
             ToolResult {
-                context_sources: Vec::new(),
                 success: false,
                 output: serde_json::Value::Null,
                 outcome: ToolOutcome::dispatched_failure(tool.effect),
@@ -524,73 +461,6 @@ mod tests {
         let after = registry.snapshot(local, &features);
         assert!(after.get("local").is_none());
         assert!(before.get("local").is_some());
-    }
-
-    #[tokio::test]
-    async fn snapshot_preserves_derived_sources_after_registration_is_disposed() {
-        struct SourcedEcho(mmdb::context::RecordPin);
-
-        #[async_trait::async_trait]
-        impl ToolHandler for SourcedEcho {
-            async fn execute(
-                &self,
-                _input: &serde_json::Value,
-                _context: &ToolInvocationContext,
-            ) -> anyhow::Result<serde_json::Value> {
-                anyhow::bail!("dispatch must retain the derived-output contract")
-            }
-
-            async fn execute_with_sources(
-                &self,
-                input: &serde_json::Value,
-                _context: &ToolInvocationContext,
-            ) -> anyhow::Result<crate::tools::types::DerivedToolOutput> {
-                Ok(crate::tools::types::DerivedToolOutput {
-                    value: input.clone(),
-                    sources: vec![self.0.clone()],
-                })
-            }
-        }
-
-        let temp = tempfile::tempdir().unwrap();
-        let database = Arc::new(
-            mmdb::Database::create(temp.path().join("context"))
-                .unwrap(),
-        );
-        let runtime = Arc::new(
-            crate::runtime::store::RuntimeStore::open(temp.path().join("runtime")).unwrap(),
-        );
-        let context = crate::runtime::context::ContextCoordinator::new(database, runtime).unwrap();
-        let features = crate::features::standard_snapshot();
-        let run = crate::runtime::run::RunContext::chat("snapshot-source", &features);
-        let source = context
-            .append_once(
-                &run,
-                "source".into(),
-                mmdb::context::HistoryKind::Notice,
-                json!({"text": "original evidence"}),
-            )
-            .await
-            .unwrap();
-        let registry = ToolRegistry::new();
-        let scope = FeatureScopeId::new(7);
-        let mut definition = tool("sourced");
-        definition.handler = Arc::new(SourcedEcho(source.pin.clone()));
-        let registration = registry.register_scoped(scope, definition).unwrap();
-        let snapshot = registry.snapshot(scope, &features);
-        registration.dispose();
-        assert!(registry.snapshot(scope, &features).get("sourced").is_none());
-
-        let result = snapshot
-            .execute(
-                "sourced",
-                &json!({"copied": "original evidence"}),
-                &ToolInvocationContext::new(scope, &features).with_run(run),
-            )
-            .await;
-        assert_eq!(result.outcome, ToolOutcome::Succeeded);
-        assert_eq!(result.output, json!({"copied": "original evidence"}));
-        assert_eq!(result.context_sources, vec![source.pin]);
     }
 
     #[tokio::test]

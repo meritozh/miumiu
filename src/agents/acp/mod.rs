@@ -160,10 +160,6 @@ impl AcpDriver {
 }
 
 impl AcpDriver {
-    pub(crate) fn id(&self) -> &str {
-        &self.spec.id
-    }
-
     pub(crate) fn traits(&self) -> &DriverTraits {
         &self.spec.traits
     }

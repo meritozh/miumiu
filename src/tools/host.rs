@@ -3,7 +3,6 @@ mod session;
 pub use session::SessionToolHost;
 
 use super::{
-    dispatch::validate_tool_arguments,
     registry::ToolSetSnapshot,
     types::{Tool, ToolInvocationContext, ToolOutcome},
 };
@@ -58,17 +57,12 @@ impl SnapshotHost {
             };
         tools.retain(|t| {
             session.features.contains_feature_id(t.feature.as_str())
-                && !t.handler.requires_user_turn()
                 && exposes(&t.effect, &session.mode_ceiling)
         });
         Ok(tools)
     }
 
     fn offer(&self, tool: Tool) -> ToolOffer {
-        let mut effect = tool.effect;
-        if tool.handler.calls_child() {
-            effect.approval = ApprovalClass::Child;
-        }
         let execution = match tool.feature.as_str() {
             PROCESS_SHELL => Execution::Shell,
             EXTENSION_MCP => Execution::Mcp,
@@ -80,7 +74,7 @@ impl SnapshotHost {
                 description: tool.description,
                 parameters: tool.input_schema,
             },
-            effect,
+            effect: tool.effect,
             execution,
             revision: self.revision.clone(),
         }
@@ -90,7 +84,7 @@ impl SnapshotHost {
         let mut tools = self.scoped(call.session)?;
         // Child calls can only be opened by the tree actor. Don't make a
         // back door through the validated snapshot available to wrappers.
-        tools.retain(|t| !t.handler.calls_child() && t.effect.approval != ApprovalClass::Child);
+        tools.retain(|t| t.effect.approval != ApprovalClass::Child);
         let policy = &call.intent.policy;
         let tool = tools
             .get(&policy.tool)
@@ -102,14 +96,31 @@ impl SnapshotHost {
                 && policy.revision == offer.revision
                 && policy.execution == offer.execution
                 && call.intent.effect == offer.effect.effect_class
-                && policy.args_digest == args_digest(call.arguments)
-                && call.run.feature_digest == call.session.features.digest,
+                && policy.args_digest == args_digest(call.arguments),
             "tool dispatch differs from the authorized attempt"
         );
         validate_tool_arguments(&policy.tool, &offer.definition.parameters, call.arguments)
             .map_err(anyhow::Error::msg)?;
         Ok(tools)
     }
+}
+
+fn validate_tool_arguments(
+    tool_name: &str,
+    schema: &serde_json::Value,
+    args: &serde_json::Value,
+) -> Result<(), String> {
+    let has_structure = schema.get("properties").is_some()
+        || schema.get("type").is_some()
+        || schema.get("required").is_some();
+    if !has_structure {
+        return Ok(());
+    }
+    let compiled = jsonschema::Validator::new(schema)
+        .map_err(|e| format!("tool '{tool_name}' has invalid input schema: {e}"))?;
+    compiled
+        .validate(args)
+        .map_err(|e| format!("tool '{tool_name}' arguments failed schema validation: {e}"))
 }
 
 #[async_trait::async_trait]
@@ -130,7 +141,6 @@ impl ToolHost for SnapshotHost {
         };
         let abort = Arc::new(AtomicBool::new(stop.is_cancelled()));
         let mut context = ToolInvocationContext::new(tools.scope(), &call.session.features)
-            .with_run(call.run)
             .with_invocation_id(call.intent.call.0.to_string());
         context.attempt_abort = Some(abort.clone());
         let execute = tools.execute(&call.intent.policy.tool, call.arguments, &context);
@@ -166,10 +176,24 @@ mod tests {
         permission::{EffectiveMode, InteractionMode},
         profiles::standard_snapshot,
         session::{AgentRef, CallId, Model, SessionId, SessionKind},
-        FeatureScopeId, RunContext,
+        FeatureScopeId,
     };
     use serde_json::json;
     use uuid::Uuid;
+
+    #[test]
+    fn external_schema_refs_are_rejected_without_fetching() {
+        // An MCP server controls its tools' schemas; compiling one must not reach the network.
+        let started = std::time::Instant::now();
+        let error = validate_tool_arguments(
+            "mcp__remote__lookup",
+            &serde_json::json!({"type": "object", "properties": {"q": {"$ref": "http://192.0.2.1:9/x.json"}}}),
+            &serde_json::json!({"q": "x"}),
+        )
+        .unwrap_err();
+        assert!(error.contains("invalid input schema"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
 
     #[tokio::test]
     async fn scoped_read_uses_the_frozen_handler_and_rejects_a_changed_call() {
@@ -236,7 +260,6 @@ mod tests {
         };
         let invoke = |arguments| Invocation {
             session: &session,
-            run: RunContext::chat(id.0.to_string(), &session.features),
             intent: &intent,
             arguments,
         };

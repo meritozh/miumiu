@@ -25,7 +25,7 @@ use miumiu_core::{
     render::{Message, RequestPlan},
     session::{CallId, EffectKey, Model, ReasoningEffort, SessionHead, SessionSpec, Turn},
     tool::ApprovalClass,
-    EffectClass, RunContext, RunKind,
+    EffectClass,
 };
 use serde_json::Value;
 use std::{collections::BTreeMap, ops::ControlFlow, panic::AssertUnwindSafe, sync::Arc};
@@ -236,19 +236,8 @@ impl Worker {
                 return Completion::Err("tool binding changed before dispatch".into())
             }
         }
-        let mut run = RunContext::external(
-            spec.id.0.to_string(),
-            format!("{}/{}", spec.id.0, self.turn),
-            &spec.features,
-        );
-        run.kind = match spec.kind {
-            miumiu_core::session::SessionKind::Child { .. } => RunKind::Subagent,
-            _ => RunKind::Chat,
-        };
-        run.step_id = dispatch.step.into();
         let call = Invocation {
             session: spec,
-            run,
             intent,
             arguments: &dispatch.arguments,
         };
@@ -265,7 +254,6 @@ pub(super) struct Dispatch {
     pub intent: Intent,
     pub arguments: Value,
     pub effect: miumiu_core::tool::ToolEffectContract,
-    pub step: u32,
     pub deadline: Option<u64>,
 }
 

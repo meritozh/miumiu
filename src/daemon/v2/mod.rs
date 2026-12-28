@@ -104,7 +104,6 @@ fn invalid(error: impl std::fmt::Display) -> ApiError {
 
 fn protect(paths: &RuntimePaths, routes: Router, status: &'static str) -> anyhow::Result<Router> {
     let auth = AuthState {
-        version: wire::API_VERSION,
         general_token: plugin_config::load_daemon_config(paths)?.effective_auth_token(),
         memory_operator_capability: load_or_create_capability(&paths.memory_operator_capability())?,
         data_root: paths.root.clone(),

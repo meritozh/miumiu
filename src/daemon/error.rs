@@ -24,9 +24,6 @@ impl ApiError {
     pub(super) fn not_found(msg: impl Into<String>) -> Self {
         Self::status(StatusCode::NOT_FOUND, msg)
     }
-    pub(super) fn conflict(msg: impl Into<String>) -> Self {
-        Self::status(StatusCode::CONFLICT, msg)
-    }
     pub(super) fn internal(operation: &str, error: &anyhow::Error) -> Self {
         tracing::error!(operation, "daemon operation failed: {error}");
         Self(
@@ -39,7 +36,7 @@ pub(super) fn sanitize_error(err: &impl std::fmt::Display) -> String {
     sanitize_error_str(&err.to_string())
 }
 
-pub(super) fn sanitize_error_str(err: &str) -> String {
+fn sanitize_error_str(err: &str) -> String {
     let mut out = String::with_capacity(err.len());
     let mut chars = err.chars().peekable();
     while let Some(c) = chars.next() {
@@ -95,4 +92,13 @@ fn redact_secret_tokens(value: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn daemon_errors_redact_bearer_tokens_and_paths() {
+        let redacted = super::sanitize_error(&"Bearer top-secret-token /private/path");
+        assert_eq!(redacted, "Bearer <redacted> <path>");
+    }
 }

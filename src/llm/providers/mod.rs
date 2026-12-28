@@ -1,4 +1,3 @@
-pub mod agent_loop;
 pub mod anthropic;
 #[cfg(test)]
 pub mod mock;

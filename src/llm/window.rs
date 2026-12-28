@@ -1,28 +1,14 @@
-//! Catalog limits shared by model routing and context planning.
+//! Catalog limits for a frozen model binding.
 
 /// A conservative byte-based estimate, with extra framing and safety space.
-/// Catalog limits constrain the explicit cap; unknown catalog data requires it.
 pub struct WindowBudget {
     pub input_tokens: usize,
     pub output_tokens: usize,
-    pub checkpoint_tokens: usize,
 }
 
 impl WindowBudget {
-    pub fn resolve(
-        context: u32,
-        input: Option<u32>,
-        output: u32,
-        explicit: Option<usize>,
-    ) -> anyhow::Result<Self> {
-        let context = match (context, explicit) {
-            (0, None) => anyhow::bail!(
-                "model context limit is unknown; configure an explicit context budget"
-            ),
-            (0, Some(cap)) => cap,
-            (known, Some(cap)) => (known as usize).min(cap),
-            (known, None) => known as usize,
-        };
+    pub fn resolve(context: u32, input: Option<u32>, output: u32) -> anyhow::Result<Self> {
+        let context = context as usize;
         anyhow::ensure!(
             context >= 2048,
             "context budget must be at least 2048 tokens"
@@ -37,7 +23,6 @@ impl WindowBudget {
         Ok(Self {
             input_tokens,
             output_tokens,
-            checkpoint_tokens: (context / 8).clamp(256, 1536),
         })
     }
 }

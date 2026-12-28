@@ -10,27 +10,18 @@ use axum::{
     middleware::Next,
     response::Response,
 };
-use miumiu_contracts::daemon::read_capability;
+use miumiu_client::{API_VERSION, API_VERSION_HEADER};
 use miumiu_contracts::daemon::{
-    capability_matches, daemon_identity_proof, is_valid_health_nonce, DAEMON_API_VERSION_HEADER,
+    capability_matches, daemon_identity_proof, is_valid_health_nonce, read_capability,
     DAEMON_HEALTH_NONCE_HEADER, DAEMON_IDENTITY_PROOF_HEADER, MEMORY_OPERATOR_CAPABILITY_HEADER,
 };
 use std::net::SocketAddr;
 
 #[derive(Clone)]
 pub(super) struct AuthState {
-    pub(super) version: u32,
     pub(super) general_token: Option<String>,
     pub(super) memory_operator_capability: String,
     pub(super) data_root: String,
-}
-
-fn requires_daemon_api_version(path: &str) -> bool {
-    path.starts_with("/v2/")
-        || path.starts_with("/v1/")
-        || path.starts_with("/context/")
-        || path.starts_with("/memory/")
-        || path.starts_with("/chat")
 }
 
 /// Require the per-install capability for private control and memory routes,
@@ -52,7 +43,7 @@ pub(super) async fn auth_middleware(
         if let Some(nonce) = nonce {
             let proof = daemon_identity_proof(
                 &auth.memory_operator_capability,
-                auth.version,
+                API_VERSION,
                 &auth.data_root,
                 &nonce,
             );
@@ -73,13 +64,12 @@ pub(super) async fn auth_middleware(
         tracing::warn!(%path, "local daemon capability rejected");
         return Err(StatusCode::UNAUTHORIZED);
     }
-    if requires_daemon_api_version(&path)
-        && req
-            .headers()
-            .get(DAEMON_API_VERSION_HEADER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u32>().ok())
-            != Some(auth.version)
+    if req
+        .headers()
+        .get(API_VERSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u32>().ok())
+        != Some(API_VERSION)
     {
         return Err(StatusCode::UPGRADE_REQUIRED);
     }

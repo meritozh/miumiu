@@ -26,9 +26,6 @@ struct Delegate;
 
 #[async_trait::async_trait]
 impl ToolHandler for Delegate {
-    fn calls_child(&self) -> bool {
-        true
-    }
     async fn execute(&self, _: &Value, _: &ToolInvocationContext) -> anyhow::Result<Value> {
         panic!("only the tree may dispatch a child")
     }
