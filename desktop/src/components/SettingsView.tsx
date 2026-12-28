@@ -64,7 +64,14 @@ export function SettingsView() {
           ? { workspaceRoot: nextWs }
           : {}),
         ...(chosenModel && chosenModel !== snap?.chatRoute?.model
-          ? { chatRoute: { model: chosenModel } }
+          ? {
+              chatRoute: {
+                model: chosenModel,
+                ...(snap?.chatRoute?.reasoningEffort
+                  ? { reasoningEffort: snap.chatRoute.reasoningEffort }
+                  : {}),
+              },
+            }
           : {}),
       };
 

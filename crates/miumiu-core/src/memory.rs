@@ -10,8 +10,8 @@ pub enum DistillationState {
     /// `memory.distill.enabled` is false.
     Disabled,
     /// No route is trusted with conversation content: neither `llm.routing.memory`
-    /// nor `general` goes to the chat provider or a provider listed in
-    /// `llm.memoryInference.trustedProviders`.
+    /// nor `general` goes to the chat model's owner or an owner listed in
+    /// `llm.memoryInference.trustedOwners`.
     Unrouted,
 }
 

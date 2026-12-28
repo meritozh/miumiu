@@ -45,8 +45,8 @@ fn read_existing(paths: &RuntimePaths) -> anyhow::Result<Value> {
     }
 }
 
-/// Setup can repair an invalid URL, but probing without an override must
-/// never silently switch to another destination.
+/// Setup can repair an invalid URL or unknown fields, while probing without
+/// an override preserves any valid saved destination.
 fn setup_magpie(saved: Option<&Value>, patch: &MagpieOverride) -> anyhow::Result<MagpieConfig> {
     let mut saved = saved.cloned().unwrap_or_else(|| json!({}));
     if let Some(fields) = saved.as_object_mut() {
@@ -54,7 +54,12 @@ fn setup_magpie(saved: Option<&Value>, patch: &MagpieOverride) -> anyhow::Result
             fields.remove("baseUrl");
         }
     }
-    super::settings::override_config(serde_json::from_value(saved)?, patch)
+    let base = match serde_json::from_value(saved) {
+        Ok(cfg) => cfg,
+        Err(_) if patch.base_url.is_some() => MagpieConfig::default(),
+        Err(error) => return Err(error.into()),
+    };
+    super::settings::override_config(base, patch)
 }
 
 pub(super) fn probe_config(
@@ -110,6 +115,12 @@ pub(crate) fn persist_valid_choices(
 pub(crate) fn persist_skip_setup(paths: &RuntimePaths) -> anyhow::Result<()> {
     update_config_json(paths, |root| {
         root.insert("llm".into(), json!({"routing":{}}));
+        if root
+            .get("magpie")
+            .is_some_and(|value| serde_json::from_value::<MagpieConfig>(value.clone()).is_err())
+        {
+            root.remove("magpie");
+        }
         Ok(())
     })
 }
@@ -283,6 +294,34 @@ mod tests {
         let repaired = setup_magpie(Some(&bad), &patch).unwrap();
         assert_eq!(repaired.api_key.unwrap().expose(), "saved");
         assert_eq!(repaired.base_url.unwrap().to_string(), "http://127.0.0.1:7");
+
+        let unknown = json!({"unknownField": true});
+        let reset = setup_magpie(
+            Some(&unknown),
+            &MagpieOverride {
+                base_url: Some(String::new()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(reset.base_url.is_none());
+    }
+
+    #[test]
+    fn skip_setup_drops_an_invalid_magpie_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(dir.path().to_str().unwrap());
+        std::fs::write(
+            &paths.config,
+            json!({"llm":{"routing":{}},"magpie":{"baseUrl":"bad:port"}}).to_string(),
+        )
+        .unwrap();
+        assert!(validate_runtime_configuration(&paths).is_err());
+        persist_skip_setup(&paths).unwrap();
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&paths.config).unwrap()).unwrap();
+        assert!(saved.get("magpie").is_none());
+        validate_runtime_configuration(&paths).unwrap();
     }
 
     #[test]

@@ -640,7 +640,16 @@ async function start(open: () => Promise<CoreStatus>, progress: "loading" | "res
       void bridge.probeMagpie({}).then(report => {
         if (current === lifecycle) magpie.set(report);
       }).catch(error => {
-        if (current === lifecycle) showError(error);
+        if (current === lifecycle) {
+          magpie.set({
+            baseUrl: null,
+            source: null,
+            connection: "unreachable",
+            detail: error instanceof Error ? error.message : String(error),
+            models: [],
+          });
+          showError(error);
+        }
       });
       return;
     }

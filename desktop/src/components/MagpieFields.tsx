@@ -87,6 +87,9 @@ export function MagpieFields(props: { draft: ReturnType<typeof magpieDraft>; pre
           <If when={d.report()?.baseUrl}>
             {(url) => <Text class="text-[11px] text-muted-foreground">{url()}</Text>}
           </If>
+          <If when={d.report()?.detail}>
+            {(detail) => <Text class="text-[11px] text-muted-foreground">{detail()}</Text>}
+          </If>
         </View>
         <Button
           testID={`${props.prefix}-refresh`}

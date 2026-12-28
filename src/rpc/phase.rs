@@ -83,7 +83,7 @@ impl Core {
             (Self::Setup(_, upstream), Request::ProbeMagpie(patch)) => {
                 let config = setup::probe_config(paths, &patch).map_err(invalid)?;
                 let report = tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
+                    std::time::Duration::from_secs(7),
                     upstream.probe(&config),
                 )
                 .await

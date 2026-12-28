@@ -1,5 +1,5 @@
 //! Routes, inventory and memory trust are read together under one lock.
-use super::magpie::{Connection, Gateway, GatewayReport};
+use super::magpie::{Connection, Gateway, GatewayError, GatewayReport};
 use anyhow::{Context, Result};
 use miumiu_core::llm::{LlmConfig, ModelInfo, ReasoningEffort, RouteConfig, TaskType};
 use plugin_config::MagpieConfig;
@@ -114,8 +114,10 @@ impl Registry {
         if state.epoch != epoch {
             return false;
         }
-        if matches!(report.connection, Connection::Error(_))
-            && report.url.is_some()
+        if matches!(
+            report.connection,
+            Connection::Error(GatewayError::Unreachable(_) | GatewayError::Failed(_))
+        ) && report.url.is_some()
             && report.url == state.report.url
         {
             report.models.clone_from(&state.report.models);
@@ -226,6 +228,12 @@ mod tests {
         offline.models.clear();
         assert!(update(offline.clone()));
         assert_eq!(reg.status().models, first.models);
+        let mut rejected = first.clone();
+        rejected.connection = Connection::Error(GatewayError::Rejected("HTTP 401".into()));
+        rejected.models.clear();
+        assert!(update(rejected));
+        assert!(reg.status().models.is_empty());
+        assert!(update(first.clone()));
         offline.url = online("localhost:3").url;
         assert!(update(offline));
         assert!(reg.status().models.is_empty());
