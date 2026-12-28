@@ -1,6 +1,6 @@
 //! Explicit public projections. Provider reasoning, signatures, policy keys
 //! and private system/card references are never fields of a client view.
-use crate::kernel::SessionSummary;
+use crate::kernel::{self, SessionSummary};
 use miumiu_client as wire;
 use miumiu_core::{
     decide::TurnState,
@@ -312,5 +312,52 @@ pub(super) fn entry(row: log::Record) -> wire::Entry {
         turn: row.turn,
         at_ms: row.at_ms,
         content,
+    }
+}
+pub(super) fn watch((page, draft): (kernel::Page, Option<kernel::Draft>)) -> wire::SessionFrame {
+    wire::Frame {
+        era: page.era.to_string(),
+        cursor: page.through,
+        previous: page.previous,
+        data: wire::SessionUpdate {
+            head: page.head.map(head),
+            entries: page.records.into_iter().map(entry).collect(),
+            draft: draft.map(|d| wire::Draft {
+                turn: d.turn,
+                text: d.text,
+            }),
+        },
+    }
+}
+
+pub(super) fn inbox(page: kernel::InboxPage, settings: u64) -> wire::InboxFrame {
+    let h = page.hints;
+    let gates = page
+        .gates
+        .into_iter()
+        .map(|(id, row)| wire::Gate {
+            id: id.0,
+            root: row.root.0,
+            session: row.session.0,
+            turn: row.gate.turn,
+            revision: row.gate.revision,
+            ask: ask(row.gate.ask),
+            closed: row.gate.answer.is_some(),
+        })
+        .collect();
+    wire::Frame {
+        era: page.era.to_string(),
+        cursor: page.cursor.0,
+        previous: page.previous.map(|c| c.0),
+        data: wire::InboxUpdate {
+            gates,
+            hints: wire::Hints {
+                sessions: h.sessions.0,
+                projects: h.projects.0,
+                memory: h.memory.0,
+                ui: h.ui.0,
+                settings,
+            },
+        },
     }
 }

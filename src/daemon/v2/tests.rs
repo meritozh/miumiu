@@ -1,3 +1,4 @@
+mod interop;
 use super::*;
 use axum::http::StatusCode;
 use miumiu_client::Client;
@@ -264,7 +265,7 @@ fn input(text: &str) -> wire::Input {
 #[tokio::test]
 async fn frozen_media_and_history_survive_a_fork_and_digest_confirmed_purge() {
     use base64::{engine::general_purpose::STANDARD, Engine};
-    use miumiu_core::{permission::InteractionMode, session::SessionId};
+    use miumiu_core::permission::InteractionMode;
     let server = Server::start([vec![Mock::reasoning("private"), Mock::text("seen")]]).await;
     let (a, b) = (&server.a, &server.b);
     let id = a.open(&wire::Open::default()).await.unwrap();
@@ -286,21 +287,8 @@ async fn frozen_media_and_history_survive_a_fork_and_digest_confirmed_purge() {
     let receipt = a.input(id, &msg).await.unwrap();
     assert_eq!(receipt, wire::Receipt::Accepted { seq: 1 });
     assert_eq!(b.input(id, &msg).await.unwrap(), receipt);
-    let mut watch = server.app.kernel().watch(SessionId(id), None);
-    let end = timeout(Duration::from_secs(8), async {
-        loop {
-            let page = watch.next().await.unwrap();
-            if page
-                .records
-                .iter()
-                .any(|r| matches!(r.entry, miumiu_core::entry::Entry::TurnEnd { .. }))
-            {
-                break page.through;
-            }
-        }
-    })
-    .await
-    .unwrap();
+    let entries = interop::through_end(&mut b.watch(id, None)).await;
+    let end = entries.last().unwrap().seq;
     let latest = b
         .history(
             id,

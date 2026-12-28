@@ -1,0 +1,247 @@
+use super::*;
+use futures::{stream::BoxStream, StreamExt};
+use miumiu_core::permission::RuntimeMode;
+use wire::{Answer, Ask, Content, GateCommand, Outcome};
+
+type Feed<T> = BoxStream<'static, wire::Result<T>>;
+
+async fn next<T>(stream: &mut Feed<T>) -> T {
+    timeout(Duration::from_secs(8), stream.next())
+        .await
+        .expect("frame timed out")
+        .expect("stream closed")
+        .expect("stream error")
+}
+
+pub(super) async fn through_end(stream: &mut Feed<wire::SessionFrame>) -> Vec<wire::Entry> {
+    let mut log = Vec::new();
+    loop {
+        let frame = next(stream).await;
+        if frame.is_snapshot() {
+            log.clear();
+        }
+        let done = frame
+            .data
+            .entries
+            .iter()
+            .any(|entry| matches!(entry.content, Content::TurnEnd { .. }));
+        log.extend(frame.data.entries);
+        if done {
+            return log;
+        }
+    }
+}
+
+async fn gate(stream: &mut Feed<wire::InboxFrame>) -> wire::Gate {
+    loop {
+        let frame = next(stream).await;
+        if let Some(gate) = frame.data.gates.into_iter().find(|g| !g.closed) {
+            return gate;
+        }
+    }
+}
+
+async fn requiring_approval(a: &Client) -> Uuid {
+    a.open(&wire::Open {
+        fork: None,
+        options: Some(wire::Options {
+            mode: wire::Mode {
+                runtime: Some(RuntimeMode::ApprovalRequired),
+                interaction: None,
+            },
+            ..Default::default()
+        }),
+    })
+    .await
+    .unwrap()
+}
+
+fn write() -> Mock {
+    Mock::tool_call(
+        "one",
+        "write",
+        json!({"path":"note.txt","content":"approved"}),
+    )
+}
+
+#[tokio::test]
+async fn two_clients_share_ordered_entries_and_the_inbox_winner_alone_releases_the_write() {
+    let server = Server::start([vec![write()], vec![Mock::text("complete")]]).await;
+    let (a, b) = (&server.a, &server.b);
+    let id = requiring_approval(a).await;
+    let (mut left, mut right, mut inbox) = (a.watch(id, None), b.watch(id, None), b.inbox(None));
+    let initial = next(&mut left).await;
+    assert_eq!(initial, next(&mut right).await);
+    assert_eq!((initial.previous, initial.cursor), (None, 0));
+    assert!(next(&mut inbox).await.data.gates.is_empty());
+    let msg = input("Write a note");
+    a.input(id, &msg).await.unwrap();
+    let offered = gate(&mut inbox).await;
+    assert!(matches!(offered.ask, Ask::Approval { .. }));
+    assert_eq!((offered.root, offered.session), (id, id));
+    let file = server.app.workspace().join("note.txt");
+    assert!(!file.exists());
+    let accept = GateCommand::Answer {
+        revision: offered.revision,
+        answer: Answer::Accept,
+    };
+    b.gate(offered.id, &accept).await.unwrap();
+    conflict(a.gate(offered.id, &accept).await, None);
+    assert!(next(&mut a.inbox(None)).await.data.gates.is_empty());
+    let closed = next(&mut inbox).await;
+    assert!(closed
+        .data
+        .gates
+        .iter()
+        .any(|g| g.id == offered.id && g.closed));
+    let (l, r) = tokio::join!(through_end(&mut left), through_end(&mut right));
+    assert_eq!(l, r);
+    for (i, entry) in l.iter().enumerate() {
+        assert_eq!(entry.seq, i as u64 + 1);
+    }
+    assert!(
+        matches!(l.first().unwrap().content,Content::Input{receipt_id,..} if receipt_id==msg.receipt_id)
+    );
+    assert_eq!(
+        l.iter()
+            .filter(|e| matches!(e.content, Content::Verdict { .. }))
+            .count(),
+        1
+    );
+    assert!(matches!(
+        l.last().unwrap().content,
+        Content::TurnEnd {
+            outcome: Outcome::Completed,
+            ..
+        }
+    ));
+    assert_eq!(fs::read_to_string(file).unwrap(), "approved");
+    let from = wire::Cursor {
+        era: initial.era,
+        cursor: 1,
+    };
+    let replay = through_end(&mut b.watch(id, Some(from))).await;
+    assert_eq!(replay, l[1..]);
+    // Keep both sockets alive while cancelling the server. The tracked
+    // writers must release their subscriptions before shutdown can finish.
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn dropping_watch_does_not_stop_a_turn_and_withdraw_is_bound_to_the_receipt() {
+    let server = Server::start([vec![write()]]).await;
+    let (a, b) = (&server.a, &server.b);
+    let id = requiring_approval(a).await;
+    let mut stream = a.watch(id, None);
+    next(&mut stream).await;
+    a.input(id, &input("write")).await.unwrap();
+    let offered = gate(&mut b.inbox(None)).await;
+    drop(stream);
+    let queued = input("later");
+    assert_eq!(b.input(id, &queued).await.unwrap(), wire::Receipt::Pending);
+    assert_eq!(a.session(id).await.unwrap().queued, 1);
+    b.withdraw(id, queued.receipt_id).await.unwrap();
+    assert_eq!(
+        a.input(id, &queued).await.unwrap(),
+        wire::Receipt::Withdrawn
+    );
+    b.stop(id).await.unwrap();
+    let log = through_end(&mut a.watch(id, None)).await;
+    assert!(matches!(
+        log.last().unwrap().content,
+        Content::TurnEnd {
+            outcome: Outcome::Cancelled,
+            ..
+        }
+    ));
+    assert!(!log.iter().any(
+        |e| matches!(e.content,Content::Input{receipt_id,..} if receipt_id==queued.receipt_id)
+    ));
+    assert!(!server.app.workspace().join("note.txt").exists());
+    conflict(
+        b.gate(
+            offered.id,
+            &GateCommand::Answer {
+                revision: offered.revision,
+                answer: Answer::Accept,
+            },
+        )
+        .await,
+        None,
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn dispatched_edit_failure_requires_owner_evidence_before_resolution() {
+    let edit = Mock::tool_call(
+        "missing",
+        "edit",
+        json!({"path":"missing.txt","oldText":"a","newText":"b"}),
+    );
+    let server = Server::start([vec![edit]]).await;
+    let (a, b) = (&server.a, &server.b);
+    let id = a.open(&wire::Open::default()).await.unwrap();
+    let mut inbox = b.inbox(None);
+    a.input(id, &input("edit")).await.unwrap();
+    let review = gate(&mut inbox).await;
+    assert!(matches!(review.ask, Ask::ConfirmEffect { .. }));
+    let resolve = |evidence: &str| GateCommand::Resolve {
+        evidence: evidence.into(),
+        resolution: wire::Resolution::Absent,
+    };
+    assert!(matches!(
+        b.gate(review.id, &resolve(" ")).await,
+        Err(wire::Error::Http { status: 400, .. })
+    ));
+    b.gate(review.id, &resolve("target still absent"))
+        .await
+        .unwrap();
+    conflict(a.gate(review.id, &resolve("already checked")).await, None);
+    assert!(next(&mut a.inbox(None)).await.data.gates.is_empty());
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn era_mismatch_and_invalid_cursors_reset_both_streams_and_settings_invalidate_at_rest() {
+    let server = Server::start([]).await;
+    let (a, b) = (&server.a, &server.b);
+    let id = a.open(&wire::Open::default()).await.unwrap();
+    let session = next(&mut b.watch(id, None)).await;
+    let mut inbox = b.inbox(None);
+    let initial = next(&mut inbox).await;
+    assert!(initial.is_snapshot());
+    for invalid in [
+        wire::Cursor {
+            era: "old".into(),
+            cursor: 0,
+        },
+        wire::Cursor {
+            era: initial.era.clone(),
+            cursor: u64::MAX,
+        },
+    ] {
+        assert_eq!(next(&mut a.watch(id, Some(invalid.clone()))).await, session);
+        assert_eq!(next(&mut a.inbox(Some(invalid))).await, initial);
+    }
+    a.update_settings(&wire::UpdateSettingsRequest {
+        appearance: Some("dark".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let hint = next(&mut inbox).await;
+    assert_eq!(hint.previous, Some(initial.cursor));
+    assert_eq!(hint.cursor, initial.cursor);
+    assert!(hint.data.hints.settings > initial.data.hints.settings);
+    a.set_title(id, Some("updated".into())).await.unwrap();
+    let change = next(&mut inbox).await;
+    assert!(change.data.hints.sessions > hint.cursor);
+    assert_eq!(next(&mut b.inbox(Some(hint.position()))).await, change);
+    let digest = a.preview_purge(id).await.unwrap().digest;
+    a.purge(id, digest).await.unwrap();
+    assert!(next(&mut b.inbox(Some(change.position())))
+        .await
+        .is_snapshot());
+    server.shutdown().await;
+}

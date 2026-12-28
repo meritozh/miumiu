@@ -4,6 +4,7 @@ mod control;
 mod input;
 mod projects;
 mod sessions;
+mod streams;
 mod view;
 
 use super::{
@@ -72,6 +73,7 @@ pub fn router(app: App) -> anyhow::Result<Router> {
         .merge(projects::routes())
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .merge(sessions::routes())
+        .merge(streams::routes())
         .with_state(app.clone());
     protect(app.paths(), routes, "ok")
 }
