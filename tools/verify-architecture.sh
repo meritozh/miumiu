@@ -5,6 +5,44 @@ export RUSTUP_AUTO_INSTALL=0
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
+echo "=== foundation layers ==="
+# A scan error must fail the check just as a match does.
+reject_matches() {
+  local reason="$1"
+  shift
+  if rg -n "$@"; then
+    echo "$reason" >&2
+    exit 1
+  else
+    local status=$?
+    if (( status != 1 )); then exit "$status"; fi
+  fi
+}
+
+if [[ -e crates/miumiu-contracts ]]; then
+  echo "Domain types belong in miumiu-core and wire types in miumiu-client" >&2
+  exit 1
+fi
+reject_matches "Retired execution or projection dependency" \
+  'crate::harness|crate::runtime|mmdb::context|StateStore|AttemptLedger|AttemptCoordinator|projection_retry|RunEngine|retryProjection|abandonProjection|ProjectionCard|miumiu[-_]contracts' \
+  Cargo.toml Cargo.lock src crates desktop locales
+# Provider URLs under src/llm are upstream APIs.
+reject_matches "Local daemon routes must use /v2" '/v1/' \
+  src/daemon src/transport src/main.rs src/memory crates/miumiu-client crates/miumiu-native desktop
+reject_matches "Store access must go through the kernel" \
+  'mmdb::Store\b|commit_setting' src --glob '!src/kernel/**' --glob '!src/composition/**'
+
+# Match exact package names, including transitive dependencies.
+core_tree=$(cargo tree --locked --offline --color never --prefix none -p miumiu-core)
+reject_matches "Core must be independent of async runtime, storage and HTTP" \
+  '^(tokio|fjall|reqwest|axum) v' <<< "$core_tree"
+native_tree=$(cargo tree --locked --offline --color never --prefix none -p miumiu-native)
+reject_matches "The native bridge cannot depend on the application" '^miumiu v' <<< "$native_tree"
+if ! grep -q '^miumiu-client v' <<< "$native_tree"; then
+  echo "The native bridge must use miumiu-client" >&2
+  exit 1
+fi
+
 # Panel adapters get actions and projections from the host, including for
 # multiline imports, dynamic imports and re-exports.
 if grep -rEn "['\"]([^'\"]*/)?(bridge|store)(\.tsx?)?['\"]" desktop/src/panels; then
