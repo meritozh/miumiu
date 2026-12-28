@@ -51,6 +51,8 @@ struct Fact {
     item: Memory,
     cursor: CommitCursor,
     lineage: BTreeSet<SessionId>,
+    /// Retained through expiry, when the evidence itself is unavailable.
+    tool_evidence: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -237,6 +239,15 @@ impl ReadView {
             get::<Fact>(&self.snapshot, &self.storage.spaces.facts, id.as_bytes())?
                 .map(|fact| fact.item),
         )
+    }
+
+    /// Model reads share a single scope and provenance check, including
+    /// direct lookups by an ID the caller did not obtain through recall.
+    pub fn model_memory(&self, id: Uuid, project: Option<&str>) -> Result<Option<Memory>> {
+        let fact: Option<Fact> = get(&self.snapshot, &self.storage.spaces.facts, id.as_bytes())?;
+        Ok(fact
+            .filter(|f| f.recallable() && f.item.scope.visible_in(project))
+            .map(|f| f.item))
     }
 
     pub fn memories_from_session(
@@ -612,6 +623,12 @@ impl Writer<'_> {
                 fact
             }
         };
+        fact.tool_evidence = matches!(
+            provenance,
+            Provenance::Distilled {
+                includes_tool: true
+            }
+        );
         fact.item.text = text;
         for source in &sources {
             if fact.lineage.insert(source.session) {
@@ -702,6 +719,10 @@ impl Target {
 }
 
 impl Fact {
+    fn recallable(&self) -> bool {
+        !self.item.forgotten && (!self.tool_evidence || self.item.tier.owner().is_some())
+    }
+
     fn new(class: FactClass, scope: Scope, tier: Tier) -> Self {
         Self {
             item: Memory {
@@ -717,6 +738,7 @@ impl Fact {
             },
             cursor: CommitCursor::default(),
             lineage: BTreeSet::new(),
+            tool_evidence: false,
         }
     }
 }

@@ -1,4 +1,4 @@
-//! Personal facts never enter the lexical streams. Apply the posting
+//! Separate global knowledge for distillation from scoped model reads. Apply the posting
 //! budget before loading documents and the byte budget after ranking.
 use super::*;
 use crate::lexical::tokenize;
@@ -19,12 +19,16 @@ fn order(class: FactClass, cursor: CommitCursor, id: Uuid) -> Vec<u8> {
     [ORDER, &[tag], &(!cursor.0).to_be_bytes(), id.as_bytes()].concat()
 }
 
+fn partition(class: FactClass, scope: &Scope) -> Vec<u8> {
+    serde_json::to_vec(&(class, scope)).expect("typed memory partition")
+}
+
 impl Storage {
     // Keys are scope digest || term digest || fact UUID. Tag phrase and
     // token streams separately even when the query is one word.
-    fn terms(&self, text: &str) -> Vec<[u8; 64]> {
+    fn terms(&self, text: &str, partition: &[u8]) -> Vec<[u8; 64]> {
         let digest = |bytes: &[u8]| blake3::keyed_hash(&self.identity.digest_key, bytes);
-        let scope = digest(b"knowledge");
+        let scope = digest(partition);
         let term = |kind, token: &str| {
             let mut prefix = [0; 64];
             prefix[..32].copy_from_slice(scope.as_bytes());
@@ -41,13 +45,19 @@ impl Storage {
     fn keys(&self, fact: &Fact, mut visit: impl FnMut(&Space, Vec<u8>)) {
         let item = &fact.item;
         visit(&self.spaces.meta, order(item.class, fact.cursor, item.id));
-        if item.class == FactClass::Knowledge && item.scope == Scope::Global {
-            for prefix in self.terms(&item.text) {
+        let mut post = |partition: &[u8]| {
+            for prefix in self.terms(&item.text, partition) {
                 visit(
                     &self.spaces.postings,
                     [prefix.as_slice(), item.id.as_bytes()].concat(),
                 );
             }
+        };
+        if item.class == FactClass::Knowledge && item.scope == Scope::Global {
+            post(b"knowledge");
+        }
+        if fact.recallable() {
+            post(&partition(item.class, &item.scope));
         }
     }
 
@@ -127,17 +137,103 @@ impl ReadView {
         {
             return Err(StoreError::Invalid("invalid bounded knowledge match"));
         }
+        let terms = self.storage.terms(query, b"knowledge");
+        let hits = self.hits(
+            terms
+                .into_iter()
+                .enumerate()
+                .map(|(i, term)| (i != 0, term))
+                .collect(),
+        )?;
+        let mut ranked = Vec::new();
+        for (id, score) in hits {
+            let fact = self.indexed_fact(id)?;
+            if fact.item.class != FactClass::Knowledge || fact.item.scope != Scope::Global {
+                return Err(StoreError::Corrupt("personal fact in knowledge index"));
+            }
+            ranked.push(((score, fact.cursor, id), fact.item.text.len()));
+        }
+        ranked.sort_unstable_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+        let mut left = max_bytes;
+        let mut results = vec![];
+        for ((_, _, id), size) in ranked {
+            if size <= left {
+                left -= size;
+                results.push(self.indexed_fact(id)?.item);
+            }
+        }
+        Ok(results)
+    }
+
+    /// Only allowed class and project partitions consume the posting budget.
+    /// Rank within each trust level before the caller formats the excerpts.
+    pub fn recall(
+        &self,
+        query: &str,
+        only: Option<FactClass>,
+        project: Option<&str>,
+    ) -> Result<Vec<Memory>> {
+        use FactClass::*;
+        if query.trim().is_empty() || query.len() > MAX_QUERY_BYTES {
+            return Err(StoreError::Invalid("invalid recall query"));
+        }
+        let mut terms = vec![];
+        let mut scopes = vec![Scope::Global];
+        if let Some(project) = project {
+            scopes.push(Scope::Project(project.to_owned()));
+        }
+        for class in [Personal, Feedback, Project, Knowledge] {
+            if only.is_some_and(|wanted| wanted != class) {
+                continue;
+            }
+            for scope in scopes.iter().filter(|scope| scope.valid_for(class)) {
+                let stream = self.storage.terms(query, &partition(class, scope));
+                terms.extend(
+                    stream
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, term)| (i != 0, term)),
+                );
+            }
+        }
+        let mut ranked = vec![];
+        for (id, score) in self.hits(terms)? {
+            let fact = self.indexed_fact(id)?;
+            let item = &fact.item;
+            if !fact.recallable()
+                || !item.scope.visible_in(project)
+                || only.is_some_and(|c| c != item.class)
+            {
+                return Err(StoreError::Corrupt("invalid model memory posting"));
+            }
+            ranked.push((
+                item.tier,
+                matches!(item.scope, Scope::Project(_)),
+                score,
+                fact.cursor,
+                id,
+            ));
+        }
+        ranked.sort_unstable_by(|a, b| b.cmp(a));
+        // Even a line containing only the full UUID consumes 36 bytes.
+        ranked
+            .into_iter()
+            .take(miumiu_core::alignment::MAX_RECALL_BYTES / 36)
+            .map(|(_, _, _, _, id)| Ok(self.indexed_fact(id)?.item))
+            .collect()
+    }
+
+    fn hits(&self, terms: Vec<(bool, [u8; 64])>) -> Result<BTreeMap<Uuid, (bool, usize)>> {
         let postings = &self.storage.spaces.postings;
-        let terms = self.storage.terms(query);
-        let sample = (MATCH_POSTINGS / terms.len()).min(32);
+        let sample = (MATCH_POSTINGS / terms.len().max(1)).min(32);
         let mut streams = Vec::with_capacity(terms.len());
-        for (i, term) in terms.into_iter().enumerate() {
+        for (token, term) in terms {
             let mut count = 0;
             for row in self.snapshot.prefix(postings, term).take(sample) {
                 row.key()?;
                 count += 1;
             }
-            streams.push((i != 0, count, term));
+            streams.push((token, count, term));
         }
         // The exact phrase first, then rare tokens before common ones.
         streams.sort_unstable();
@@ -159,23 +255,6 @@ impl ReadView {
                 budget -= 1;
             }
         }
-        let mut ranked = Vec::new();
-        for (id, score) in hits {
-            let fact = self.indexed_fact(id)?;
-            if fact.item.class != FactClass::Knowledge {
-                return Err(StoreError::Corrupt("personal fact in knowledge index"));
-            }
-            ranked.push(((score, fact.cursor, id), fact.item.text.len()));
-        }
-        ranked.sort_unstable_by_key(|(rank, _)| std::cmp::Reverse(*rank));
-        let mut left = max_bytes;
-        let mut results = vec![];
-        for ((_, _, id), size) in ranked {
-            if size <= left {
-                left -= size;
-                results.push(self.indexed_fact(id)?.item);
-            }
-        }
-        Ok(results)
+        Ok(hits)
     }
 }
