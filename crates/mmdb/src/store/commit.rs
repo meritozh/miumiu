@@ -64,7 +64,11 @@ impl Spaces {
 
     pub(super) fn session(&self, tx: &Tx<'_>, id: SessionId) -> Result<Option<Session>> {
         match get::<Option<Session>>(tx, &self.sessions, id.0.as_bytes())? {
-            Some(None) => Err(StoreError::Gone),
+            Some(None)
+            | Some(Some(Session {
+                expired_at_ms: Some(_),
+                ..
+            })) => Err(StoreError::Gone),
             live => Ok(live.flatten()),
         }
     }
@@ -108,6 +112,7 @@ impl Spaces {
             }
         };
         Ok(Session {
+            expired_at_ms: None,
             head: head.clone(),
             state: change.state.clone(),
             root,

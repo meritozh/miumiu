@@ -45,7 +45,19 @@ impl ReadView {
             .map(|row| row.map(|s| s.head))
     }
 
-    fn row(&self, id: SessionId) -> Result<Option<Session>> {
+    pub fn expired_at(&self, id: SessionId) -> Result<Option<u64>> {
+        Ok(self.row(id)?.and_then(|row| row.expired_at_ms))
+    }
+
+    pub fn head_record(&self, id: SessionId) -> Result<Option<HeadRecord>> {
+        Ok(self.row(id)?.map(|row| row.head))
+    }
+
+    fn live(&self, id: SessionId) -> Result<Option<Session>> {
+        Ok(self.row(id)?.filter(|row| row.expired_at_ms.is_none()))
+    }
+
+    pub(super) fn row(&self, id: SessionId) -> Result<Option<Session>> {
         get::<Option<Session>>(
             &self.snapshot,
             &self.storage.spaces.sessions,
@@ -85,12 +97,12 @@ impl ReadView {
     /// The visibility boundary and last sequence in this snapshot. A watch
     /// can seek directly to a bounded tail without restoring the actor.
     pub fn session_tip(&self, id: SessionId) -> Result<Option<(HeadRecord, Seq)>> {
-        Ok(self.row(id)?.map(|row| (row.head, row.state.seq)))
+        Ok(self.live(id)?.map(|row| (row.head, row.state.seq)))
     }
 
     /// Resolve and verify the frozen content, including canonical tool bytes.
     pub fn head(&self, id: SessionId) -> Result<Option<SessionHead>> {
-        let Some(session) = self.row(id)? else {
+        let Some(session) = self.live(id)? else {
             return Ok(None);
         };
         let head = session.head;
@@ -112,7 +124,7 @@ impl ReadView {
     /// Rehydrate the actor's persisted view. Streaming consumers can use
     /// records() directly without materializing an entire session.
     pub fn session(&self, id: SessionId) -> Result<Option<SessionView>> {
-        let Some(Session { head, state, .. }) = self.row(id)? else {
+        let Some(Session { head, state, .. }) = self.live(id)? else {
             return Ok(None);
         };
         let mut view = SessionView::new(head);

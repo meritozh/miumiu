@@ -293,3 +293,57 @@ fn purging_any_source_withdraws_revised_and_owner_edited_facts_and_postings() {
         Err(StoreError::Gone)
     ));
 }
+
+#[test]
+fn expiration_retires_originals_but_preserves_source_identity_until_purge() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Store::create(&path).unwrap();
+    let id = sid(1);
+    let mut view = start(&db, id);
+    assert!(db.expire(&[(id, view.state.version)], 1).is_err());
+    apply(
+        &db,
+        &mut view,
+        event(Event::Finish(Outcome::Completed, Usage::default())),
+    );
+    db.commit_title(id, Some("label")).unwrap();
+    let change = round(&view, vec![source(Knowledge, "survives", vec![1])]);
+    db.commit_memory(&change, 1).unwrap();
+    let before = db.snapshot();
+    let at = db.expire(&[(id, view.state.version)], 123).unwrap();
+    assert_eq!(before.records(id, 0).count(), 2);
+    assert!(before.head(id).unwrap().is_some());
+    drop(before);
+    drop(db);
+    let db = Store::open(&path).unwrap();
+    let now = db.snapshot();
+    assert_eq!(now.expired_at(id).unwrap(), Some(123));
+    assert_eq!(now.title(id).unwrap().as_deref(), Some("label"));
+    assert_eq!(now.records(id, 0).count(), 0);
+    assert!(now.turn(id, 1).unwrap().is_none());
+    assert!(now.head(id).unwrap().is_none());
+    assert!(now.session(id).unwrap().is_none());
+    assert_eq!(now.blob_refcount(view.head.system).unwrap(), 0);
+    assert_eq!(now.change_hints().unwrap().memory, at);
+    let item = now.match_knowledge("survives", 100).unwrap().remove(0);
+    assert_eq!(item.sources[0].session, id);
+    assert!(matches!(
+        db.commit_memory(&change, 2),
+        Err(StoreError::Gone)
+    ));
+    assert!(matches!(
+        db.commit(&ChangeSet::open(&head(id))),
+        Err(StoreError::Gone)
+    ));
+    let version = now.state(id).unwrap().unwrap().version;
+    assert!(matches!(
+        db.purge(&[(id, view.state.version)]),
+        Err(StoreError::Stale)
+    ));
+    db.purge(&[(id, version)]).unwrap();
+    assert!(db.snapshot().memory(item.id).unwrap().is_none());
+    assert!(db.snapshot().head_record(id).unwrap().is_none());
+    assert!(db.snapshot().title(id).unwrap().is_none());
+    assert_eq!(db.snapshot().distilled_through(id).unwrap(), 0);
+}

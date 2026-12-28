@@ -101,6 +101,10 @@ struct Identity {
 
 #[derive(Serialize, Deserialize)]
 struct Session {
+    // An expired session remains a purgeable catalog entry. Its prompt
+    // bytes, turns and log have been retired and cannot be rehydrated.
+    #[serde(default)]
+    expired_at_ms: Option<u64>,
     head: HeadRecord,
     state: SessionState,
     // A fork has its own actor tree but shares its parent's cache lineage.
