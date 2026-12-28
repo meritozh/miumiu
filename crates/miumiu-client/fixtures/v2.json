@@ -5,6 +5,7 @@
     "dataRoot": "/data",
     "workspaceRoot": "/workspace",
     "processId": 123,
+    "runtimeModes": ["approval-required", "auto-accept-edits", "auto", "full-access"],
     "sessions": [],
     "projects": [],
     "providers": [],

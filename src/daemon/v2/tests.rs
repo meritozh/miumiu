@@ -399,9 +399,9 @@ async fn frozen_media_and_history_survive_a_fork_and_digest_confirmed_purge() {
     ));
     let stale = b.preview_purge(id).await.unwrap();
     let fork = wire::Open {
-        fork: Some(wire::Fork {
+        fork: Some(wire::ForkRequest {
             session: id,
-            at: end,
+            at: Some(end),
         }),
         options: None,
     };
@@ -440,7 +440,10 @@ async fn frozen_media_and_history_survive_a_fork_and_digest_confirmed_purge() {
         b.session(id).await.unwrap().mode.interaction,
         InteractionMode::Plan
     );
-    assert_eq!(b.session(branch).await.unwrap().head.forked_from, fork.fork);
+    assert_eq!(
+        b.session(branch).await.unwrap().head.forked_from,
+        Some(wire::Fork { session: id, at: end })
+    );
     conflict(a.purge(id, stale.digest).await, None);
     let current = b.preview_purge(id).await.unwrap();
     assert!(current.forks.contains(&branch));

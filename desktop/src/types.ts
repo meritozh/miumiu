@@ -74,6 +74,7 @@ export interface RouteConfig {
 }
 
 export interface DaemonBootstrap {
+  runtimeModes: import("./watch").RuntimeMode[];
   features?: string[];
   dataRoot: string;
   workspaceRoot: string;

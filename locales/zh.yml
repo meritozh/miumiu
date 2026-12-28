@@ -30,7 +30,6 @@ effort:
   max: "最高"
 
 errors:
-  branchHistory: "请先加载最近完成的轮次，再创建分支。"
   noChatModel: "还没有选择聊天模型。请在下方选择模型，或在设置中设定默认模型。"
   noProvider: "还没有配置模型供应商。请打开设置配置一个供应商。"
   memoryNotEnabled: "这个 daemon 没有启用记忆（knowledge/memory）。"

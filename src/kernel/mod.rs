@@ -281,8 +281,9 @@ impl Kernel {
         self.mailbox(session).await?.withdraw(receipt).await
     }
 
-    pub async fn fork(&self, session: SessionId, at: Seq) -> Result<SessionId> {
-        self.mailbox(session).await?.fork(at, None).await
+    /// An omitted sequence selects the last closed turn on the actor's snapshot.
+    pub async fn fork(&self, session: SessionId, at: impl Into<Option<Seq>>) -> Result<SessionId> {
+        self.mailbox(session).await?.fork(at.into(), None).await
     }
 
     /// Change agent, model, workspace or ceiling only by explicitly
@@ -290,10 +291,10 @@ impl Kernel {
     pub async fn fork_with(
         &self,
         session: SessionId,
-        at: Seq,
+        at: impl Into<Option<Seq>>,
         open: OpenSession,
     ) -> Result<SessionId> {
-        self.mailbox(session).await?.fork(at, Some(open)).await
+        self.mailbox(session).await?.fork(at.into(), Some(open)).await
     }
 
     /// Expire the idle tree only if no session activity raced the upkeep

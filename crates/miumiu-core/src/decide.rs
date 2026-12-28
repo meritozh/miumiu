@@ -250,6 +250,8 @@ pub enum Rejection {
     CallMismatch,
     #[error("dispatch was not authorized")]
     Denied,
+    #[error("changing this mode requires a new session")]
+    NeedsBranch(EffectiveMode),
     #[error("budget exhausted or unmetered")]
     Exhausted,
     #[error("stale or nonshrinking compaction")]
@@ -456,11 +458,13 @@ impl<'a> Decision<'a> {
 
     fn change_mode(&mut self, mode: EffectiveMode) -> Result<(), Rejection> {
         let spec = &self.view.head.spec;
-        if !matches!(spec.kind, SessionKind::Chat)
-            || mode.runtime > spec.mode_ceiling.runtime
+        if !matches!(spec.kind, SessionKind::Chat) {
+            return Err(Rejection::Denied);
+        }
+        if mode.runtime > spec.mode_ceiling.runtime
             || mode.interaction > spec.mode_ceiling.interaction
         {
-            return Err(Rejection::Denied);
+            return Err(Rejection::NeedsBranch(mode));
         }
         if self.view.active().is_some() || !self.view.state.queue.is_empty() {
             return Err(Rejection::Busy);

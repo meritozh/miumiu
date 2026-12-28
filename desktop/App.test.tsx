@@ -21,6 +21,7 @@ interface StubOptions {
   changedPurge?: boolean;
   gateConflict?: boolean;
   queueInput?: boolean;
+  branchMode?: { runtime: string; interaction: string };
   pending?: string[];
 }
 
@@ -256,8 +257,9 @@ function createNativeStubs(opts: StubOptions) {
         "MiuMiuNative.changeMode": (_id: string, raw: string) => {
           const patch = JSON.parse(raw);
           modes.push(patch);
+          if (opts.branchMode) return JSON.stringify({ kind: "needsBranch", mode: opts.branchMode });
           Object.assign(first.mode, patch);
-          return "null";
+          return JSON.stringify({ kind: "applied" });
         },
         "MiuMiuNative.sendInput": (sessionId: string, raw: string) => {
           const { receiptId, parts, whenBusy } = JSON.parse(raw);
@@ -784,7 +786,7 @@ test("a mode edit stays in the chat and an agent selection starts a branch", asy
   await app.press("id:harness-option-reviewer");
   await app.waitFor("id:session-row-fork-1");
   expect(stubs.opened[0]).toEqual({
-    fork: { session: "sess-1", at: 0 },
+    fork: { session: "sess-1", at: null },
     options: {
       projectId: null, agent: { kind: "external", profile: "reviewer" },
       mode: { runtime: "approval-required", interaction: "plan" },
@@ -792,23 +794,27 @@ test("a mode edit stays in the chat and an agent selection starts a branch", asy
   });
 });
 
-test("widening the ceiling starts a branch at the last finished entry", async () => {
-  const { app, stubs } = await openApp({ needsSetup: false });
+test("the mode reply supplies the branch permissions even if the displayed interaction is stale", async () => {
+  const { app, stubs } = await openApp({
+    needsSetup: false, branchMode: { runtime: "full-access", interaction: "plan" },
+  });
   await app.host.send("watch-sess-1", fixture.snapshot);
   await app.host.send("watch-sess-1", fixture.delta);
   await app.waitFor("id:fork-turn-1");
   await app.press("id:mode-picker-btn");
   await app.press("id:mode-option-full-access");
   await app.waitFor("id:session-row-fork-1");
-  expect(stubs.modes).toEqual([]);
+  expect(stubs.modes).toEqual([{ runtime: "full-access" }]);
   expect(stubs.opened).toEqual([{
-    fork: { session: "sess-1", at: 8 },
-    options: { projectId: null, agent: { kind: "builtin" }, mode: { runtime: "full-access", interaction: "default" } },
+    fork: { session: "sess-1", at: null },
+    options: { projectId: null, agent: { kind: "builtin" }, mode: { runtime: "full-access", interaction: "plan" } },
   }]);
 });
 
-test("a missing branch point never silently forks an empty transcript", async () => {
-  const { app, stubs } = await openApp({ needsSetup: false });
+test("the server selects the cut when the last closed turn is outside the page", async () => {
+  const { app, stubs } = await openApp({
+    needsSetup: false, branchMode: { runtime: "full-access", interaction: "default" },
+  });
   await app.host.send("watch-sess-1", {
     ...fixture.snapshot,
     data: {
@@ -819,8 +825,11 @@ test("a missing branch point never silently forks an empty transcript", async ()
   await app.waitFor("id:load-older");
   await app.press("id:mode-picker-btn");
   await app.press("id:mode-option-full-access");
-  await app.waitFor("Load the last finished turn before starting a branch.");
-  expect(stubs.opened).toEqual([]);
+  await app.waitFor("id:session-row-fork-1");
+  expect(stubs.opened).toEqual([{
+    fork: { session: "sess-1", at: null },
+    options: { projectId: null, agent: { kind: "builtin" }, mode: { runtime: "full-access", interaction: "default" } },
+  }]);
 });
 
 test("switching models preserves the effective permissions of the selected chat", async () => {
@@ -833,7 +842,7 @@ test("switching models preserves the effective permissions of the selected chat"
   await app.press("id:model-option-gpt-4.1");
   await app.waitFor("id:session-row-fork-1");
   expect(stubs.opened).toEqual([{
-    fork: { session: "sess-1", at: 0 },
+    fork: { session: "sess-1", at: null },
     options: { projectId: null, agent: { kind: "builtin" }, mode: { runtime: "approval-required", interaction: "plan" } },
   }]);
 });

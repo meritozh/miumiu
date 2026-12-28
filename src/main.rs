@@ -11,7 +11,7 @@ use miumiu::transport::cli::{
     SkillsCommands,
 };
 use miumiu_client::{
-    Answer, Client, Evidence, Forget, Fork, GateCommand, HistoryQuery, Memory, MemoryClass,
+    Answer, Client, Evidence, Forget, ForkRequest, GateCommand, HistoryQuery, Memory, MemoryClass,
     MemoryQuery, Mode, Open, Origin, Remember, Resolution, Revise,
 };
 use miumiu_core::permission::InteractionMode;
@@ -429,7 +429,7 @@ async fn run_session(client: &Client, subcommand: SessionCommands) -> Result<()>
         SessionCommands::Fork { session, at } => {
             let fork = client
                 .open(&Open {
-                    fork: Some(Fork { session, at }),
+                    fork: Some(ForkRequest { session, at: Some(at) }),
                     options: None,
                 })
                 .await?;
@@ -451,7 +451,11 @@ async fn run_session(client: &Client, subcommand: SessionCommands) -> Result<()>
                     ceiling.interaction
                 }),
             };
-            client.change_mode(session, &mode).await?;
+            let result = client.change_mode(session, &mode).await?;
+            anyhow::ensure!(
+                result == miumiu_client::ModeChange::Applied,
+                "changing this mode requires a new session"
+            );
             print_json(&client.session(session).await?.mode)
         }
     }

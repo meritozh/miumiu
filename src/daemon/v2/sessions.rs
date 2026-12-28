@@ -170,8 +170,15 @@ async fn change_mode(
     State(app): State<App>,
     Path(id): Path<Uuid>,
     Json(mode): Json<wire::Mode>,
-) -> Reply<()> {
-    Ok(Json(app.kernel().change_mode(SessionId(id), asked(mode)).await?))
+) -> Reply<wire::ModeChange> {
+    use miumiu_core::decide::Rejection;
+    match app.kernel().change_mode(SessionId(id), asked(mode)).await {
+        Ok(()) => Ok(Json(wire::ModeChange::Applied)),
+        Err(crate::kernel::Error::Rejected(Rejection::NeedsBranch(mode))) => {
+            Ok(Json(wire::ModeChange::NeedsBranch { mode }))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 async fn preview(State(app): State<App>, Path(id): Path<Uuid>) -> Reply<wire::Purge> {

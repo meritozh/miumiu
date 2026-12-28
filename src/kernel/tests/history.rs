@@ -264,7 +264,7 @@ async fn cold_fork_rebinds_the_head_without_reviving_a_previous_epochs_mode() {
     assert_eq!(kernel.head(warm).await.unwrap().mode, ceiling);
     assert!(matches!(
         kernel.change_mode(warm, ask_mode(EffectiveMode::default())).await,
-        Err(Error::Rejected(Rejection::Denied))
+        Err(Error::Rejected(Rejection::NeedsBranch(_)))
     ));
     let external = kernel
         .fork_with(id, 1, external::expert(dir.path()))

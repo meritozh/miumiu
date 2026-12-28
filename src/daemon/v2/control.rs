@@ -44,6 +44,7 @@ async fn bootstrap(State(app): State<App>) -> Reply<wire::Bootstrap> {
         })
         .collect();
     Ok(Json(wire::Bootstrap {
+        runtime_modes: miumiu_core::permission::RuntimeMode::ALL.to_vec(),
         api_version: wire::API_VERSION,
         process_id: std::process::id(),
         data_root: app.paths().root.clone(),

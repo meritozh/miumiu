@@ -197,6 +197,9 @@ async fn open(State(peer): State<Shared>, Json(body): Json<Value>) -> Json<Value
     let mut fork = p.bootstrap["sessions"][0].clone();
     fork["head"]["id"] = json!(FORK);
     fork["head"]["forkedFrom"] = body["fork"].clone();
+    if body["fork"].is_object() && body["fork"]["at"].is_null() {
+        fork["head"]["forkedFrom"]["at"] = json!(0);
+    }
     if !body["options"].is_null() {
         fork["head"]["projectId"] = body["options"]["projectId"].clone();
     }
@@ -328,7 +331,7 @@ fn turn_routes() -> Router<Shared> {
                     peer.bootstrap["sessions"][0]["mode"]["interaction"] =
                         body["interaction"].clone();
                     peer.record("mode", body);
-                    Json(Value::Null)
+                    Json(json!({"kind":"applied"}))
                 },
             ),
         )

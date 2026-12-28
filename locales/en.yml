@@ -30,7 +30,6 @@ effort:
   max: "Max"
 
 errors:
-  branchHistory: "Load the last finished turn before starting a branch."
   noChatModel: "No chat model selected yet. Choose a model below or set a default in Settings."
   noProvider: "No model provider configured yet. Open Settings to configure a provider."
   memoryNotEnabled: "This daemon doesn't have memory (knowledge/memory) enabled."

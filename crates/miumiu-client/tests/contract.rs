@@ -13,7 +13,12 @@ fn desktop_and_cli_share_versioned_commands_and_frames() {
     let wire: Value = serde_json::from_str(include_str!("../fixtures/v2.json")).unwrap();
     assert_eq!(wire["apiVersion"], API_VERSION);
     assert_eq!(API_VERSION, 3);
-    round_trip::<Bootstrap>(&wire["bootstrap"]);
+    let bootstrap = round_trip::<Bootstrap>(&wire["bootstrap"]);
+    assert_eq!(bootstrap.runtime_modes, miumiu_core::permission::RuntimeMode::ALL);
+    round_trip::<ForkRequest>(&json!({"session":wire["snapshot"]["data"]["head"]["id"],"at":null}));
+    round_trip::<ModeChange>(&json!({
+        "kind":"needsBranch","mode":wire["snapshot"]["data"]["head"]["ceiling"]
+    }));
     round_trip::<Open>(&wire["open"]);
     round_trip::<Input>(&wire["input"]);
     round_trip::<GateCommand>(&wire["answer"]);

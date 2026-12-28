@@ -42,7 +42,7 @@ pub(super) enum Next {
 }
 
 enum Action {
-    Fork(Seq, Option<Box<super::OpenSession>>, Reply<SessionId>),
+    Fork(Option<Seq>, Option<Box<super::OpenSession>>, Reply<SessionId>),
     Purge(Option<PreviewDigest>, Reply<PurgeReport>),
     ExpireSession(u64, Reply<()>),
     ChangeMode(Asked, Reply<()>),
@@ -81,7 +81,11 @@ impl Mailbox {
         rx.await.map_err(|_| Error::Stopped)?
     }
 
-    pub async fn fork(&self, at: Seq, open: Option<super::OpenSession>) -> Result<SessionId> {
+    pub async fn fork(
+        &self,
+        at: Option<Seq>,
+        open: Option<super::OpenSession>,
+    ) -> Result<SessionId> {
         self.request(|reply| Action::Fork(at, open.map(Box::new), reply))
             .await
     }

@@ -9,7 +9,8 @@ import type {
 
 type Revision = { revision: number };
 type ProjectEdit = { name?: string; workspaceRoot?: string | null; instructions?: string | null };
-type Fork = { session: string; at: number };
+type Fork = { session: string; at: number | null };
+type ModeChange = { kind: "applied" } | { kind: "needsBranch"; mode: Mode };
 type Options = {
   projectId: string | null;
   mode?: Partial<Mode>;
@@ -79,7 +80,7 @@ export const bridge = {
   stop: (session: string) => api.stopTurn(session),
   withdraw: (session: string, receipt: string) => api.withdrawInput(session, receipt),
   submitGate: (id: string, command: GateCommand) => api.submitGate(id, JSON.stringify(command)),
-  changeMode: (id: string, mode: Partial<Mode>) => api.changeMode(id, JSON.stringify(mode)),
+  changeMode: (id: string, mode: Partial<Mode>) => decode<ModeChange>(api.changeMode(id, JSON.stringify(mode))),
   candidates: () => decode<{ id: string }[]>(api.listCandidates()),
   purgePreview: (id: string) => decode<SessionPurgePreview>(api.previewPurge(id)),
   purgeSession: (id: string, digest: string) => api.purgeSession(id, digest),

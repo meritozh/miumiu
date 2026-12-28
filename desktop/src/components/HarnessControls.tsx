@@ -1,13 +1,10 @@
 import { Overlay, signal, Text, View, type ViewRef } from "nsh";
 import { t } from "nsh/i18n";
 import { modeChipLabel, modeHint, modeLabel, modeNotice } from "../harnessLabels";
-import { activeSession, activeSessionExpired, candidates, changeAgent, changeMode, refreshCandidates } from "../store";
-import { RUNTIME_MODES, type RuntimeMode } from "../watch";
+import { activeSession, activeSessionExpired, candidates, changeAgent, changeMode, refreshCandidates, runtimeModes } from "../store";
+import type { RuntimeMode } from "../watch";
 import { CheckIcon } from "./Icons";
 import { accentBlue } from "./ui";
-
-/** Each harness's own default first (`null`), then the modes from the most asking. */
-const MODE_CHOICES: readonly (RuntimeMode | null)[] = [null, ...RUNTIME_MODES];
 
 const CHIP_CLASS =
   "flex-row items-center rounded-full border border-border bg-background px-3 py-1.5 hover:bg-secondary active:bg-secondary disabled:opacity-50";
@@ -88,7 +85,7 @@ export function ModePicker() {
               {t("harness.runtimeModes")}
             </Text>
             <Text class="text-[11px] text-muted-foreground px-1">{t("harness.modeForkHint")}</Text>
-            <Each of={MODE_CHOICES} key={(mode) => mode ?? "default"}>
+            <Each of={[null, ...runtimeModes()]} key={(mode) => mode ?? "default"}>
               {(mode) => (
                 <OptionRow
                   testID={`mode-option-${mode() ?? "default"}`}

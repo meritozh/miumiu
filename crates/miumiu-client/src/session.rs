@@ -20,9 +20,17 @@ pub struct AttachmentRef {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Open {
-    pub fork: Option<Fork>,
+    pub fork: Option<ForkRequest>,
     /// Absent on an exact fork. Supplying options freezes a complete new head.
     pub options: Option<Options>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForkRequest {
+    pub session: Uuid,
+    /// Null selects the most recent TurnEnd, or the empty prefix before turn one.
+    pub at: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +68,15 @@ pub enum Agent {
 pub struct Mode {
     pub runtime: Option<RuntimeMode>,
     pub interaction: Option<InteractionMode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ModeChange {
+    Applied,
+    /// The original session is unchanged. These are the resolved options
+    /// for an explicit cold fork, including any omitted dimension.
+    NeedsBranch { mode: EffectiveMode },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -152,17 +152,34 @@ fn active(db: &ReadView, id: SessionId, state: &SessionState) -> Result<bool> {
     Ok(!matches!(turn.state, TurnState::Ended(_)))
 }
 
+fn last_closed(db: &ReadView, id: SessionId) -> Result<Seq> {
+    for row in db.records(id, 0).rev() {
+        let record = row?;
+        if matches!(record.entry, Entry::TurnEnd { .. }) {
+            return Ok(record.seq);
+        }
+    }
+    Ok(0)
+}
+
 /// Fork only at a closed turn boundary. In particular, never copy a dangling
 /// tool proposal into a new request or revive a withdrawn prefix.
 pub(super) fn fork(
     db: &ReadView,
     id: SessionId,
-    at: Seq,
+    at: Option<Seq>,
     drivers: &super::Drivers,
     open: Option<super::OpenSession>,
 ) -> Result<(SessionId, Vec<ChangeSet>)> {
     let head = db.head(id)?.ok_or(Error::NotFound)?;
-    if head.spec().visible_from != 1 || at > db.session_tip(id)?.ok_or(Error::NotFound)?.1 {
+    if head.spec().visible_from != 1 {
+        return Err(Rejection::InvalidInput.into());
+    }
+    let at = match at {
+        Some(seq) => seq,
+        None => last_closed(db, id)?,
+    };
+    if at > db.session_tip(id)?.ok_or(Error::NotFound)?.1 {
         return Err(Rejection::InvalidInput.into());
     }
     let fork = SessionId(Uuid::now_v7());

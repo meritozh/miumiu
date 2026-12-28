@@ -176,7 +176,11 @@ impl ReadView {
     }
 
     /// Strictly after the supplied sequence and confined to this session.
-    pub fn records(&self, id: SessionId, after: Seq) -> impl Iterator<Item = Result<Record>> + '_ {
+    pub fn records(
+        &self,
+        id: SessionId,
+        after: Seq,
+    ) -> impl DoubleEndedIterator<Item = Result<Record>> + '_ {
         let bounds = (
             Excluded(numbered(id, after)),
             Included(numbered(id, Seq::MAX)),

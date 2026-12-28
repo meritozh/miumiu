@@ -442,3 +442,43 @@ async fn concurrent_mode_patches_preserve_both_clients_changes() {
     assert_eq!(session.through, 2);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn mode_reply_and_latest_fork_use_committed_state_even_during_a_gate() {
+    use miumiu_core::permission::InteractionMode;
+    let server = Server::start([vec![Mock::text("first")], vec![write()]]).await;
+    let (a, b) = (&server.a, &server.b);
+    let id = requiring_approval(a).await;
+    let latest = wire::ForkRequest { session: id, at: None };
+    let empty = b.open(&wire::Open {
+        fork: Some(latest.clone()),
+        options: None,
+    }).await.unwrap();
+    assert_eq!(b.session(empty).await.unwrap().head.forked_from.unwrap().at, 0);
+
+    a.input(id, &input("first")).await.unwrap();
+    let prefix = through_end(&mut b.watch(id, None)).await;
+    let end = prefix.last().unwrap().seq;
+    a.input(id, &input("write")).await.unwrap();
+    let _pending = gate(&mut b.inbox(None)).await;
+    let wider = wire::Mode {
+        runtime: Some(RuntimeMode::FullAccess),
+        ..Default::default()
+    };
+    let wire::ModeChange::NeedsBranch { mode } = b.change_mode(id, &wider).await.unwrap() else {
+        panic!("wider mode changed the original session")
+    };
+    assert_eq!(mode.interaction, InteractionMode::Default);
+    assert_eq!(mode.runtime, RuntimeMode::FullAccess);
+    assert_eq!(a.session(id).await.unwrap().mode.runtime, RuntimeMode::ApprovalRequired);
+    let fork = b.open(&wire::Open {
+        fork: Some(latest),
+        options: Some(wire::Options { mode: wider, ..Default::default() }),
+    }).await.unwrap();
+    let branch = b.session(fork).await.unwrap();
+    assert_eq!(branch.head.forked_from, Some(wire::Fork { session: id, at: end }));
+    assert_eq!(branch.mode, mode);
+    assert_eq!(through_end(&mut b.watch(fork, None)).await, prefix);
+    a.stop(id).await.unwrap();
+    server.shutdown().await;
+}

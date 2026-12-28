@@ -135,7 +135,7 @@ impl Client {
     pub async fn stop(&self, id: Uuid) -> Result<()> {
         command(self.request(Method::POST, &format!("/v2/sessions/{id}/stop"))).await
     }
-    pub async fn change_mode(&self, id: Uuid, mode: &Mode) -> Result<()> {
+    pub async fn change_mode(&self, id: Uuid, mode: &Mode) -> Result<ModeChange> {
         command(
             self.request(Method::POST, &format!("/v2/sessions/{id}/mode"))
                 .json(mode),

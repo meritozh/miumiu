@@ -687,6 +687,6 @@ fn mode_changes_are_owner_only_idle_and_bounded_and_bind_receipts() {
             Command::ChangeMode(ceiling),
             &env()
         ),
-        Err(Rejection::Denied)
+        Err(Rejection::NeedsBranch(ceiling))
     );
 }

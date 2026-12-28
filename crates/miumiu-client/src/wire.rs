@@ -18,6 +18,7 @@ pub struct Health {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Bootstrap {
+    pub runtime_modes: Vec<miumiu_core::permission::RuntimeMode>,
     pub api_version: u32,
     pub process_id: u32,
     pub data_root: String,
