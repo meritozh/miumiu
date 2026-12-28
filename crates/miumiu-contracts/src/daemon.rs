@@ -215,14 +215,6 @@ pub struct SetupProviderOption {
     pub default_model: String,
 }
 
-pub(crate) fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    T: Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    Option::<T>::deserialize(deserializer).map(Some)
-}
-
 /// Reads and validates the per-install local capability token from `path`.
 pub fn read_capability(path: &Path) -> anyhow::Result<String> {
     let mut open_options = OpenOptions::new();

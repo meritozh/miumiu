@@ -1,6 +1,6 @@
 //! Session coverage and revision identity are independent of the transport.
 use super::{hash, Stamp};
-use miumiu_contracts::agents::{DriverInputKind, DriverModes, DriverTraits, WorkspaceNeed};
+use miumiu_contracts::agents::{DriverModes, DriverTraits};
 use miumiu_core::permission::ModeRow;
 use acp_core::{schema as v2, PermissionMode};
 use miumiu_contracts::permission::{RuntimeMode, RuntimeModes};
@@ -45,11 +45,6 @@ impl AgentSpec {
     pub fn new(id: &str, config: &HarnessEntry, hold: ModeHold) -> Self {
         let entry = hash(serde_json::to_vec(&("acp-v2", id, config)).expect("an ACP entry serializes"));
         let traits = DriverTraits {
-            in_process: false,
-            observable: false,
-            meters_model_calls: false,
-            input: DriverInputKind::DisclosedText,
-            workspace: WorkspaceNeed::Directory,
             resumes_native_thread: true,
             modes: hold
                 .table()

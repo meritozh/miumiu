@@ -1,14 +1,10 @@
 //! Shared Rust interfaces and durable data exchanged by MiuMiu plugins and the host.
 //! The composition root selects implementations.
-pub mod agent_event;
 pub mod agents;
-pub mod approval;
 pub mod daemon;
 pub mod desktop_layout;
-pub mod execution;
 pub mod extensions;
 pub mod llm;
-pub mod log;
 pub mod mcp;
 pub mod memory;
 pub mod model;
