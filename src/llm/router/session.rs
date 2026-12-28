@@ -112,6 +112,28 @@ impl LlmRouter {
         Ok((route.model, route.trusted))
     }
 
+    /// A maintenance request is sent once, to the same destination whose
+    /// complete provider chain passed the registry trust check. The worker
+    /// owns backoff and will resolve fresh settings on its next tick.
+    pub(crate) async fn trusted_completion(
+        &self,
+        request: super::ChatRequest,
+    ) -> anyhow::Result<Option<super::AssistantMessage>> {
+        let task = request.task_type;
+        let (route, trusted) = self.registry.resolve_with_trust(task, None)?;
+        if !trusted {
+            return Ok(None);
+        }
+        let key = extract_api_key(&route, task)?;
+        let connect = self
+            .providers
+            .get(&route.provider.id)
+            .context("model adapter unavailable")?;
+        super::complete_chat(connect, &route, &key, request)
+            .await
+            .map(Some)
+    }
+
     /// Supply this lookup to Drivers.input_tokens before reserving a call.
     pub fn input_tokens(&self, model: &Model) -> anyhow::Result<usize> {
         Ok(Route::current(&self.registry, model)?.budget.input_tokens)

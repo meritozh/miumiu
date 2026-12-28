@@ -213,16 +213,31 @@ impl LlmDistiller {
 impl MemoryDistiller for LlmDistiller {
     async fn propose(&self, input: &DistillInput) -> Result<Vec<ProposedChange>, DistillError> {
         let task_type = distill_task(self.router.registry()).ok_or(DistillError::Untrusted)?;
-        let request = ChatRequest {
-            messages: vec![ChatMessage::User(render(input))],
-            task_type,
-            system_prompt: Some(PROMPT.to_owned()),
-            max_tokens: Some(MAX_REPLY_TOKENS),
-            temperature: Some(0.0),
-            tools: Vec::new(),
-            reasoning_effort: None,
-        };
+        let request = request(input, task_type);
         let reply = self.router.chat(request).await.map_err(DistillError::Failed)?;
+        parse_reply(&reply.content.unwrap_or_default()).map_err(DistillError::Failed)
+    }
+}
+
+fn request(input: &DistillInput, task_type: TaskType) -> ChatRequest {
+    ChatRequest {
+        messages: vec![ChatMessage::User(render(input))],
+        task_type,
+        system_prompt: Some(PROMPT.to_owned()),
+        max_tokens: Some(MAX_REPLY_TOKENS),
+        temperature: Some(0.0),
+        tools: Vec::new(),
+        reasoning_effort: None,
+    }
+}
+
+#[async_trait]
+impl MemoryDistiller for LlmRouter {
+    async fn propose(&self, input: &DistillInput) -> Result<Vec<ProposedChange>, DistillError> {
+        let task = distill_task(self.registry()).ok_or(DistillError::Untrusted)?;
+        let reply = self.trusted_completion(request(input, task)).await
+            .map_err(DistillError::Failed)?
+            .ok_or(DistillError::Untrusted)?;
         parse_reply(&reply.content.unwrap_or_default()).map_err(DistillError::Failed)
     }
 }

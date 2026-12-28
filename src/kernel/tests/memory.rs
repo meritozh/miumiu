@@ -244,3 +244,5 @@ async fn expiry_checks_activity_and_leaves_sources_marked_until_owner_purge() {
     assert!(kernel.sessions().await.unwrap().is_empty());
     kernel.shutdown().await.unwrap();
 }
+
+mod upkeep;

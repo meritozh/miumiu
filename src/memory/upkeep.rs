@@ -1,0 +1,264 @@
+//! One worker serializes ticks. A plan is built outside MMDB, then the
+//! kernel commits all revisions and the watermark in one transaction.
+//! After interruption a fresh worker resumes at the committed sequence.
+use super::{
+    distill::{validate, Change, Class, DistillInput, DistillSource, KnownMemory, MemoryDistiller},
+    window::Window,
+};
+use crate::{
+    kernel::{
+        memory::{Distillation, DistilledChange, Memory, MemoryClass, Origin},
+        ports::{Clock, SystemClock},
+        Kernel, SessionSummary,
+    },
+    llm::router::LlmRouter,
+    tools::registry::ToolRegistry,
+};
+use miumiu_core::{
+    profiles::KNOWLEDGE_MEMORY,
+    session::{Seq, SessionId, SessionKind},
+};
+use plugin_config::MemoryConfig;
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
+
+const MINUTE: u64 = 60_000;
+const DAY: u64 = 24 * 60 * MINUTE;
+const ROUNDS_PER_TICK: usize = 4;
+const CLASS_BYTES: usize = 8 * 1024;
+const QUERY_BYTES: usize = 4096;
+
+#[derive(Clone, Copy)]
+struct Retry {
+    delay: u64,
+    at: u64,
+}
+
+pub struct MemoryUpkeep {
+    distiller: Arc<dyn MemoryDistiller>,
+    tools: Arc<ToolRegistry>,
+    config: MemoryConfig,
+    retries: HashMap<SessionId, Retry>,
+}
+
+impl MemoryUpkeep {
+    pub fn new(router: Arc<LlmRouter>, tools: Arc<ToolRegistry>, config: MemoryConfig) -> Self {
+        Self {
+            distiller: router,
+            tools,
+            config,
+            retries: HashMap::new(),
+        }
+    }
+
+    pub async fn run(mut self, kernel: Arc<Kernel>, stop: CancellationToken) {
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_millis(MINUTE)) => {}
+            }
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => return,
+                result = self.run_once(&kernel, SystemClock.now_ms()) => {
+                    if let Err(error) = result {
+                        tracing::warn!("cannot list sessions for memory upkeep: {error:#}");
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn run_once(&mut self, kernel: &Kernel, now: u64) -> anyhow::Result<()> {
+        let sessions = kernel.sessions().await?;
+        let mut retries = HashMap::new();
+        for session in sessions.iter().filter(|s| eligible(s)) {
+            let id = session.head.spec.id;
+            let retry = self.retries.remove(&id);
+            if let Some(pending) = retry.filter(|r| r.at > now) {
+                retries.insert(id, pending);
+                continue;
+            }
+            if let Err(error) = self.maintain(kernel, session, now).await {
+                let delay = retry.map_or(MINUTE, |r| (r.delay * 2).min(60 * MINUTE));
+                tracing::warn!(session = %id.0, delay_ms = delay, "memory upkeep deferred: {error:#}");
+                retries.insert(
+                    id,
+                    Retry {
+                        delay,
+                        at: now.saturating_add(delay),
+                    },
+                );
+            }
+        }
+        self.retries = retries;
+        Ok(())
+    }
+
+    async fn maintain(
+        &self,
+        kernel: &Kernel,
+        session: &SessionSummary,
+        now: u64,
+    ) -> anyhow::Result<()> {
+        let id = session.head.spec.id;
+        let idle = now.saturating_sub(session.last_activity_ms);
+        let days = self.config.decay_after_days;
+        let decayed = days > 0 && idle >= u64::from(days) * DAY;
+        let policy = &self.config.distill;
+        if policy.enabled {
+            let due = decayed || idle >= u64::from(policy.idle_minutes) * MINUTE;
+            let min_turns = if due { 0 } else { policy.turns };
+            let through = self.catch_up(kernel, session, min_turns).await?;
+            if through < session.through {
+                return Ok(());
+            }
+        }
+        if decayed {
+            // Revalidate activity and outstanding effects inside the tree.
+            kernel.expire_session(id, session.version).await?;
+        }
+        Ok(())
+    }
+
+    async fn catch_up(
+        &self,
+        kernel: &Kernel,
+        session: &SessionSummary,
+        mut min_turns: u32,
+    ) -> anyhow::Result<Seq> {
+        let id = session.head.spec.id;
+        let mut from = kernel.distilled_through(id).await?;
+        for _ in 0..ROUNDS_PER_TICK {
+            if from >= session.through {
+                break;
+            }
+            let window = Window::read(kernel, session, from, min_turns, |name| {
+                self.tools.distillable(name)
+            })
+            .await?;
+            let through = window.through;
+            if through <= from {
+                break;
+            }
+            let changes = self.propose(kernel, window).await?;
+            kernel
+                .distill(Distillation {
+                    session: id,
+                    from,
+                    through,
+                    changes,
+                })
+                .await?;
+            from = through;
+            min_turns = 0;
+        }
+        Ok(from)
+    }
+
+    async fn propose(
+        &self,
+        kernel: &Kernel,
+        window: Window,
+    ) -> anyhow::Result<Vec<DistilledChange>> {
+        if window.records.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (pins, records): (Vec<_>, Vec<_>) = window.records.into_iter().unzip();
+        let mut query = records
+            .iter()
+            .filter(|r| r.source != DistillSource::Assistant)
+            .map(|r| r.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        query.truncate(query.floor_char_boundary(QUERY_BYTES));
+        let mut targets = personal(kernel).await?;
+        if !query.trim().is_empty() {
+            targets.extend(kernel.match_knowledge(query, CLASS_BYTES).await?);
+        }
+        let memories = targets
+            .iter()
+            .map(|item| KnownMemory {
+                class: match item.class {
+                    MemoryClass::Personal => Class::Personal,
+                    MemoryClass::Knowledge => Class::Knowledge,
+                },
+                owner: item.origin == Origin::Owner,
+                text: item.text.clone(),
+            })
+            .collect();
+        let input = DistillInput { records, memories };
+        let proposals = self.distiller.propose(&input).await?;
+        let (changes, dropped) = validate(&input, proposals);
+        for (index, reason) in dropped {
+            tracing::info!(change = index, ?reason, "dropped a proposed memory change");
+        }
+        Ok(changes
+            .into_iter()
+            .map(|c| resolve(c, &pins, &targets))
+            .collect())
+    }
+}
+
+fn eligible(session: &SessionSummary) -> bool {
+    let spec = &session.head.spec;
+    spec.kind == SessionKind::Chat
+        && spec.features.contains_feature_id(KNOWLEDGE_MEMORY)
+        && session.expired_at_ms.is_none()
+        && !session.recovery_blocked
+}
+
+async fn personal(kernel: &Kernel) -> anyhow::Result<Vec<Memory>> {
+    let mut items = Vec::new();
+    let mut left = CLASS_BYTES;
+    let mut after = None;
+    loop {
+        let page = kernel
+            .memories(Some(MemoryClass::Personal), after, 100)
+            .await?;
+        for item in page.memories {
+            if item.text.len() > left {
+                return Ok(items);
+            }
+            left -= item.text.len();
+            items.push(item);
+        }
+        let Some(next) = page.next else {
+            return Ok(items);
+        };
+        after = Some(next);
+    }
+}
+
+fn resolve(change: Change, pins: &[Seq], targets: &[Memory]) -> DistilledChange {
+    let cite = |sources: Vec<usize>| sources.into_iter().map(|i| pins[i]).collect();
+    match change {
+        Change::Add {
+            class,
+            text,
+            sources,
+        } => DistilledChange::Add {
+            class: match class {
+                Class::Personal => MemoryClass::Personal,
+                Class::Knowledge => MemoryClass::Knowledge,
+            },
+            text,
+            sources: cite(sources),
+        },
+        Change::Update {
+            memory,
+            text,
+            sources,
+        } => DistilledChange::Revise {
+            id: targets[memory].id,
+            expected: targets[memory].revision,
+            text,
+            sources: cite(sources),
+        },
+        Change::Forget { memory } => DistilledChange::Forget {
+            id: targets[memory].id,
+            expected: targets[memory].revision,
+        },
+    }
+}
