@@ -2,7 +2,7 @@
 //! retires the directory with one rename, including the private capability.
 use anyhow::{ensure, Context, Result};
 pub use mmdb::store::STORE_FORMAT_ID;
-use mmdb::store_format::{require_managed_store, StoreLease};
+use mmdb::store_format::{require_managed_store, StoreFormatError, StoreLease};
 use plugin_config::RuntimePaths;
 use std::{
     fs,
@@ -32,10 +32,10 @@ pub fn check_store_formats(paths: &RuntimePaths) -> Result<()> {
             || entry.file_name() == "memory-operator.capability"
             || entry.file_name() == "memory-operator-v8.capability"
         {
-            anyhow::bail!(
+            return Err(StoreFormatError::Invalid("legacy state directory".into())).with_context(|| format!(
                 "legacy state at {}. Stop the daemon and run `miumiu reset` before starting {STORE_FORMAT_ID}",
                 entry.path().display()
-            );
+            ));
         }
     }
     Ok(())
@@ -43,36 +43,53 @@ pub fn check_store_formats(paths: &RuntimePaths) -> Result<()> {
 
 /// The lock lives beside state so it still excludes another start during
 /// a rename. The database lease alone cannot protect the setup listener.
-pub(crate) fn state_lease(paths: &RuntimePaths) -> Result<StoreLease> {
-    StoreLease::acquire(&paths.state_dir).context("state is in use. Stop the daemon first")
+pub(crate) struct StateLease<'a> {
+    paths: &'a RuntimePaths,
+    _guard: StoreLease,
+}
+
+pub(crate) fn state_lease(paths: &RuntimePaths) -> Result<StateLease<'_>> {
+    let guard =
+        StoreLease::acquire(&paths.state_dir).context("state is in use. Stop the daemon first")?;
+    Ok(StateLease {
+        paths,
+        _guard: guard,
+    })
 }
 
 pub fn retire_state(paths: &RuntimePaths) -> Result<PathBuf> {
-    let state = Path::new(&paths.state_dir);
-    ensure!(
-        state.try_exists()?,
-        "there is no state at {} to reset",
-        state.display()
-    );
-    let _state = state_lease(paths)?;
-    let mut leases = Vec::new();
-    for store in [PathBuf::from(&paths.store_dir), state.join("mmdb-v8")] {
-        if store.try_exists()? {
-            leases.push(
-                StoreLease::acquire(store)
-                    .context("kernel store is in use. Stop the daemon first")?,
-            );
+    state_lease(paths)?.retire_state()
+}
+
+impl StateLease<'_> {
+    /// Keep ownership through the rename and subsequent bootstrap.
+    pub(crate) fn retire_state(&self) -> Result<PathBuf> {
+        let paths = self.paths;
+        let state = Path::new(&paths.state_dir);
+        ensure!(
+            state.try_exists()?,
+            "there is no state at {} to reset",
+            state.display()
+        );
+        let mut leases = Vec::new();
+        for store in [PathBuf::from(&paths.store_dir), state.join("mmdb-v8")] {
+            if store.try_exists()? {
+                leases.push(
+                    StoreLease::acquire(store)
+                        .context("kernel store is in use. Stop the daemon first")?,
+                );
+            }
         }
+        fs::create_dir_all(&paths.retired_dir)?;
+        let name = state
+            .file_name()
+            .context("missing state directory name")?
+            .to_string_lossy();
+        let target = Path::new(&paths.retired_dir).join(format!("{name}-{}", uuid::Uuid::now_v7()));
+        fs::rename(state, &target)
+            .with_context(|| format!("moving {} to {}", state.display(), target.display()))?;
+        Ok(target)
     }
-    fs::create_dir_all(&paths.retired_dir)?;
-    let name = state
-        .file_name()
-        .context("missing state directory name")?
-        .to_string_lossy();
-    let target = Path::new(&paths.retired_dir).join(format!("{name}-{}", uuid::Uuid::now_v7()));
-    fs::rename(state, &target)
-        .with_context(|| format!("moving {} to {}", state.display(), target.display()))?;
-    Ok(target)
 }
 
 #[cfg(test)]
@@ -140,6 +157,23 @@ mod tests {
         assert!(old.join("memory-operator-v8.capability").is_file());
         assert!(!paths.memory_operator_capability().exists());
         assert_eq!(Path::new(&paths.store_dir), state.join(STORE_FORMAT_ID));
+    }
+
+    #[test]
+    fn owning_process_can_reset_without_releasing_the_state_lease() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        let lease = state_lease(&paths).unwrap();
+        lease.retire_state().unwrap();
+        paths.bootstrap_directories().unwrap();
+        let error = retire_state(&paths).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(StoreFormatError::Busy(_))
+        ));
+        drop(lease);
+        retire_state(&paths).unwrap();
     }
 
     #[test]
