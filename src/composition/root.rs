@@ -4,10 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::agent::factory::AgentFactory;
-use crate::prompt::{
-    format_standing_orders, system_prompt, PromptRuntime, PromptTarget, WEB_PROMPT_GUIDANCE,
-};
-use crate::features::{FeatureId, FeatureScopeId, NETWORK_WEB, ORCHESTRATION_DELEGATE};
+use crate::prompt::{format_standing_orders, PromptRuntime, PromptTarget};
+use crate::features::{FeatureId, FeatureScopeId, ORCHESTRATION_DELEGATE};
 use crate::llm::registry::Registry as LlmRegistry;
 use crate::llm::router::LlmRouter;
 use crate::mcp::bridge::McpToolBridge;
@@ -351,30 +349,13 @@ fn register_core_prompts(
     config: &AppConfig,
     sandbox: &crate::tools::sandbox::Sandbox,
 ) -> anyhow::Result<()> {
-    prompts.add("core/persona", 0, PromptTarget::System, None, |_| {
-        system_prompt("")
-    })?;
-    prompts.add(
-        "feature/web-guidance",
-        20,
-        PromptTarget::System,
-        Some(FeatureId::new(NETWORK_WEB).expect("static feature id is valid")),
-        |_| WEB_PROMPT_GUIDANCE.to_string(),
-    )?;
+    prompts.register_base(&config.standing_orders)?;
     prompts.add(
         "feature/context-guidance",
         25,
         PromptTarget::System,
         Some(FeatureId::new(crate::features::KNOWLEDGE_MEMORY).expect("static feature id")),
         |_| crate::prompt::CONTEXT_PROMPT_GUIDANCE.to_string(),
-    )?;
-    let standing_orders = format_standing_orders(&config.standing_orders);
-    prompts.add(
-        "core/standing-orders",
-        10,
-        PromptTarget::System,
-        None,
-        move |_| standing_orders.clone(),
     )?;
     let default_workspace = sandbox.root().to_string_lossy().to_string();
     prompts.add(
@@ -389,24 +370,7 @@ fn register_core_prompts(
             format!("Context:\n- Workspace: {effective}")
         },
     )?;
-    prompts.add(
-        "context/project",
-        15,
-        PromptTarget::Ephemeral,
-        None,
-        move |request| {
-            let Some(project) = &request.project else {
-                return String::new();
-            };
-            match project.instructions.as_deref().map(str::trim) {
-                Some(instructions) if !instructions.is_empty() => format!(
-                    "Project: {}\nInstructions:\n{instructions}",
-                    project.name
-                ),
-                _ => String::new(),
-            }
-        },
-    )?;
+    prompts.register_project(PromptTarget::Ephemeral)?;
     prompts.add("context/time", 20, PromptTarget::Ephemeral, None, |_| {
         format!(
             "Context:\n- Current time: {}",
@@ -523,14 +487,7 @@ async fn start_skills(
         return Ok(packages);
     }
     let reader = instructions.tool();
-    let guidance = crate::skills::guidance(&packages);
-    prompts.add(
-        "feature/skills",
-        25,
-        PromptTarget::System,
-        Some(reader.feature.clone()),
-        move |_| guidance.clone(),
-    )?;
+    prompts.register_skills(&packages)?;
     cleanup.tool_registrations.push(tools.register_scoped(FeatureScopeId::GLOBAL, reader)?);
     cleanup
         .tool_registrations

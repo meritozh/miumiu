@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use miumiu_core::profiles::{FeatureId, FeatureSnapshot};
+use miumiu_core::profiles::{FeatureId, FeatureSnapshot, EXTENSION_SKILLS, NETWORK_WEB};
 
 pub const DEFAULT_AGENT_SYSTEM_PROMPT: &str = "\
 You are miumiu, a local personal assistant. You have access to the tools supplied \
@@ -84,6 +84,59 @@ pub struct PromptRuntime {
 impl PromptRuntime {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn register_base(&self, orders: &[serde_json::Value]) -> anyhow::Result<()> {
+        self.add("core/persona", 0, PromptTarget::System, None, |_| {
+            system_prompt("")
+        })?;
+        self.add(
+            "feature/web-guidance",
+            20,
+            PromptTarget::System,
+            Some(FeatureId::new(NETWORK_WEB).expect("static feature id is valid")),
+            |_| WEB_PROMPT_GUIDANCE.to_string(),
+        )?;
+        let standing_orders = format_standing_orders(orders);
+        self.add(
+            "core/standing-orders",
+            10,
+            PromptTarget::System,
+            None,
+            move |_| standing_orders.clone(),
+        )
+    }
+
+    pub(crate) fn register_project(&self, target: PromptTarget) -> anyhow::Result<()> {
+        self.add(
+            "context/project",
+            15,
+            target,
+            None,
+            move |request| {
+                let Some(project) = &request.project else {
+                    return String::new();
+                };
+                match project.instructions.as_deref().map(str::trim) {
+                    Some(instructions) if !instructions.is_empty() => format!(
+                        "Project: {}\nInstructions:\n{instructions}",
+                        project.name
+                    ),
+                    _ => String::new(),
+                }
+            },
+        )
+    }
+
+    pub(crate) fn register_skills(&self, packages: &[crate::skills::SkillPackage]) -> anyhow::Result<()> {
+        let guidance = crate::skills::guidance(packages);
+        self.add(
+            "feature/skills",
+            25,
+            PromptTarget::System,
+            Some(FeatureId::new(EXTENSION_SKILLS)?),
+            move |_| guidance.clone(),
+        )
     }
 
     pub fn add(
