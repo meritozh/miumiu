@@ -5,7 +5,7 @@
 | 工具实现 | `src/composition/tools.rs`、`src/tools/registry.rs` | 用 `crates/miumiu-core/src/tool.rs` 描述效果，模式与审批沿用 `crates/miumiu-core/src/permission.rs`。 |
 | 外部执行 | `src/kernel/ports.rs` 的 `ExternalAgent`，参考 `src/agents/acp/mod.rs` | 由 `src/kernel/external.rs` 管理披露和派发。 |
 | 个人对齐 | `crates/miumiu-core/src/alignment.rs` 的 `AlignmentProvider`，默认 `src/memory/fact_card.rs` | 宿主决定候选、字节预算和撤回。提议生成另见[研究交接](../plans/2026-12-p3-alignment-port.md)。 |
-| 桌面命令 | `crates/miumiu-client/src/commands.rs`、`crates/miumiu-native/src/v2.rs`、`desktop/src/bridge.ts` | 共用客户端协议。文案同时维护 `locales/en.yml` 和 `locales/zh.yml`，检查见 `crates/miumiu-native/tests/desktop_locales.rs`。 |
+| 桌面命令 | `crates/miumiu-client/src/rpc/`、`src/rpc/dispatch.rs`、`crates/miumiu-native/src/lib.rs`、`crates/miumiu-native/src/rpc.rs`、`desktop/src/bridge.ts` | 共用客户端协议。文案同时维护 `locales/en.yml` 和 `locales/zh.yml`，检查见 `crates/miumiu-native/tests/desktop_locales.rs`。 |
 
 ## 本体绑定为何单独审查
 
