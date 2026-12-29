@@ -20,14 +20,18 @@ export function settledTurn(s: Session): number {
   return s.state === "running" || s.state === "stopping" ? Math.max(0, s.lastTurn - 1) : s.lastTurn;
 }
 
+export function endedNotice(state: Session["state"]): "completed" | "failed" | null {
+  if (!state || state === "running" || state === "stopping" || state.ended === "cancelled") return null;
+  return state.ended === "completed" ? "completed" : "failed";
+}
+
 export function attentionOf(s: Session, gates: number, seen: number | undefined): SessionAttention {
   if (gates > 0) return { kind: "needsOwner", gates };
   if (s.expiredAtMs) return { kind: "expired" };
   if (s.state === "running" || s.state === "stopping") return { kind: "working" };
-  if (!s.state || s.lastTurn <= (seen ?? settledTurn(s)) || s.state.ended === "cancelled") {
-    return { kind: "idle" };
-  }
-  return { kind: s.state.ended === "completed" ? "finishedUnseen" : "failedUnseen" };
+  const outcome = endedNotice(s.state);
+  if (!outcome || s.lastTurn <= (seen ?? settledTurn(s))) return { kind: "idle" };
+  return { kind: outcome === "completed" ? "finishedUnseen" : "failedUnseen" };
 }
 
 export function reconcileSeen(prev: SeenTurns, rows: Session[], reading: string | null): SeenTurns {
