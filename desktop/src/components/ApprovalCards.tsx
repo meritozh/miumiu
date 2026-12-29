@@ -1,7 +1,7 @@
-import { gateKey } from "../inboxTriage";
 import { signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
+import { gateKey } from "../inboxTriage";
 import { gateTarget } from "./attention";
 import { activeGates, answering, submitGate } from "../store";
 import type { ApprovalDecision, Gate } from "../watch";

@@ -3,6 +3,15 @@ import { cleanup, type ViewRef } from "nsh";
 const queue = new Set<ViewRef>();
 const gateNodes = new Map<string, ViewRef>();
 let pendingGateKey: string | null = null;
+let pendingTimer: ReturnType<typeof setTimeout> | null = null;
+let revealSeq = 0;
+
+function clearPendingTimer() {
+  if (pendingTimer !== null) {
+    clearTimeout(pendingTimer);
+    pendingTimer = null;
+  }
+}
 
 export function queueTarget() {
   return (node: ViewRef) => {
@@ -17,7 +26,9 @@ export function revealQueue() {
 }
 
 export function cancelGateReveal() {
+  revealSeq++;
   pendingGateKey = null;
+  clearPendingTimer();
 }
 
 export function gateTarget(key: string) {
@@ -28,14 +39,19 @@ export function gateTarget(key: string) {
     });
     if (pendingGateKey !== key) return;
     pendingGateKey = null;
+    clearPendingTimer();
+    const seq = ++revealSeq;
     // Wait for layout when navigation mounts the requested card.
-    setTimeout(() => {
-      if (gateNodes.get(key) === node) node.reveal({ animated: false });
+    pendingTimer = setTimeout(() => {
+      pendingTimer = null;
+      if (seq === revealSeq && gateNodes.get(key) === node) node.reveal({ animated: false });
     }, 0);
   };
 }
 
 export function revealGate(key: string) {
+  revealSeq++;
+  clearPendingTimer();
   const node = gateNodes.get(key);
   pendingGateKey = node ? null : key;
   node?.reveal({ animated: false });

@@ -1419,14 +1419,35 @@ test("Open Inbox in the palette shows live rows and replaces them on a new era",
   expect(app.texts()).toContain("Reused ID");
 });
 
+test("inbox popover stays closed after gate count drops from 2 to 1 and back to 2", async () => {
+  const a = commandRequest("a", "sess-1", "First");
+  const b = commandRequest("b", "sess-1", "Second");
+  const { app } = await openApp({ needsSetup: false, approvals: [a, b] });
+  await app.waitFor("id:attention-inbox");
+  await app.press("id:attention-inbox");
+  await app.waitFor("id:inbox-triage");
+  // Drop to 1 gate: popover hides and resets its open state.
+  await app.host.send("inbox", inbox([{ ...b, closed: true }], 1));
+  await app.waitFor("id:inbox-triage", { state: "gone" });
+  // Arrive at 2 gates again: popover must NOT pop open unprompted.
+  await app.host.send("inbox", inbox([commandRequest("c", "sess-1", "Third")], 2));
+  await app.waitFor("Inbox 2");
+  expect(app.shows("id:inbox-triage")).toBe(false);
+  // Toggling the inbox button opens and closes the popover cleanly.
+  await app.press("id:attention-inbox");
+  await app.waitFor("id:inbox-triage");
+  await app.press("id:attention-inbox");
+  await app.waitFor("id:inbox-triage", { state: "gone" });
+});
+
 test("stale inbox selections report the change without leaving the current chat", async () => {
   const other = commandRequest("b", "sess-2", "Remote");
-  const { app } = await openApp({
-    needsSetup: false, extraSessions: [otherChat], approvals: [commandRequest("a", "sess-1", "Local"), other],
-  });
-  await app.waitFor("id:approval-card-a");
   const loc = { era: fixture.inbox.era, root: other.root, session: other.session, gateId: other.id, revision: other.revision };
   for (const change of [{ era: "old" }, { revision: other.revision + 1 }]) {
+    const { app } = await openApp({
+      needsSetup: false, extraSessions: [otherChat], approvals: [commandRequest("a", "sess-1", "Local"), other],
+    });
+    await app.waitFor("id:approval-card-a");
     await app.host.send("open-gate", { ...loc, ...change });
     expect(app.texts()).toContain("This request has already changed.");
     expect(app.shows("id:approval-card-a")).toBe(true);

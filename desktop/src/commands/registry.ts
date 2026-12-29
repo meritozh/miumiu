@@ -1,4 +1,4 @@
-import { cleanup, type ViewRef, keymap, signal, untracked, type KeymapSection } from "nsh";
+import { cleanup, computed, type ViewRef, keymap, linkedSignal, signal, untracked, type KeymapSection } from "nsh";
 import { t } from "nsh/i18n";
 import { available } from "../panels/registry";
 import {
@@ -8,15 +8,19 @@ import {
 } from "../store";
 
 export const paletteOpen = signal(false);
-export const inboxOpen = signal(false);
+const canOpenInbox = computed(() => pendingGateCount() > 1);
+export const inboxOpen = linkedSignal(() => {
+  canOpenInbox();
+  return false;
+});
 
-export function openInbox(): void {
-  if (pendingGateCount() <= 1) {
-    inboxOpen.set(false);
-    openNextGate();
+export function openInbox(toggle = false): void {
+  if (canOpenInbox()) {
+    inboxOpen.update(open => (toggle ? !open : true));
     return;
   }
-  inboxOpen.set(true);
+  inboxOpen.set(false);
+  if (!openNextGate()) showChat();
 }
 
 let composer: ViewRef | undefined;
@@ -55,7 +59,7 @@ export const COMMANDS = [
   { id: "miumiu::CloseSettings", titleKey: "commands.closeSettings", run: closeSettings, enabled: settingsOpen },
   { id: "miumiu::NewSession", titleKey: "topBar.newChat", run: createNewChat },
   { id: "miumiu::Stop", titleKey: "composer.stop", run: cancelActiveRun, enabled: isStreamingActive },
-  { id: "miumiu::OpenInbox", titleKey: "commands.inbox", run: openInbox, enabled: () => pendingGateCount() > 0 },
+  { id: "miumiu::OpenInbox", titleKey: "commands.inbox", run: () => openInbox(), enabled: () => pendingGateCount() > 0 },
   { id: "miumiu::OpenPalette", titleKey: "commands.palette", run: () => paletteOpen.set(true) },
   { id: "miumiu::ResetLayout", titleKey: "attention.reset", run: () => {
     disableOverlay();

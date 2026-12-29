@@ -1,5 +1,5 @@
 import { CommandMenu } from "../commands/Palette";
-import { dispatch, inboxOpen } from "../commands/registry";
+import { dispatch, inboxOpen, openInbox } from "../commands/registry";
 import { batch, effect, Overlay, Scroll, signal, Text, View, type ViewRef } from "nsh";
 import { t } from "nsh/i18n";
 import {
@@ -7,7 +7,6 @@ import {
   inboxTriage,
   openGate,
   isStreamingActive,
-  openNextGate,
   showChat,
   pendingGateCount,
   sessionQueue,
@@ -34,7 +33,7 @@ function kindLabel(row: TriageRow) {
   switch (row.kind) {
     case "approval": return t("inbox.approval");
     case "question": return t("inbox.question");
-    case "confirmEffect": return t("reconcile.title", { claim: row.preview });
+    case "confirmEffect": return t("inbox.triage.verify");
   }
 }
 
@@ -80,11 +79,7 @@ function TriageSection(props: { id: string; heading: string; rows: TriageRow[] }
 export function AttentionStrip() {
   let inboxAnchor: ViewRef | undefined;
   const closeInbox = () => inboxOpen.set(false);
-  const toggleInbox = () => {
-    if (pendingGateCount() > 1) return inboxOpen.update(open => !open);
-    closeInbox();
-    if (!openNextGate()) showChat();
-  };
+  const toggleInbox = () => openInbox(true);
 
   effect(() => {
     const req = gateReveal();
