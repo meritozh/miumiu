@@ -147,8 +147,22 @@ export interface MemoryView {
   sources: { session: string; seq: number }[];
 }
 
+export type DistillationErrorKind = "service" | "rejected" | "reply" | "route" | "storage";
+
+export interface DistillationFailure {
+  sinceMs: number;
+  kind: DistillationErrorKind;
+  sessions: number;
+  nextRetryMs: number;
+}
+
+export interface DistillationHealth {
+  lastSuccessMs: number | null;
+  failure: DistillationFailure | null;
+}
+
 /** Whether the daemon distills new memories from conversations right now. */
-export type DistillationState = "active" | "disabled" | "unrouted";
+export type DistillationState = "disabled" | "unrouted" | { active: DistillationHealth };
 
 export interface MemoryPage {
   memories: MemoryView[];

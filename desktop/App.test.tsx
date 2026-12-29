@@ -20,7 +20,7 @@ interface StubOptions {
   projects?: import("./src/types").ProjectRecord[];
   extraSessions?: ReturnType<typeof session>[];
   purgeBlockers?: string[];
-  distillation?: "active" | "disabled" | "unrouted";
+  distillation?: import("./src/types").DistillationState;
   language?: "system" | "zh" | "en";
   locale?: string;
   approvals?: ReturnType<typeof commandRequest>[];
@@ -225,7 +225,7 @@ function createNativeStubs(opts: StubOptions) {
           return JSON.stringify({
             memories: second ? listed.slice(2) : listed.slice(0, 2),
             next: !second && listed.length > 2 ? "page-2" : null,
-            distillation: opts.distillation ?? "active",
+            distillation: opts.distillation ?? fixture.memoryPage.distillation,
           });
         },
         "MiuMiuNative.remember": (raw: string) => writeMemory("POST", "", raw),
@@ -787,15 +787,77 @@ test("the memories view says when distillation is not running", async () => {
   await active.app.waitFor("id:memory-m3");
   expect(active.app.shows("id:memories-distillation-notice")).toBe(false);
 
+  expect(active.app.shows("id:memories-distillation-failure")).toBe(false);
+
   const unrouted = await openApp({ needsSetup: false, distillation: "unrouted" });
   await unrouted.app.press("id:memories-btn");
   await unrouted.app.waitFor("id:memories-distillation-notice");
+  expect(unrouted.app.shows("id:memories-distillation-failure")).toBe(false);
   expect(unrouted.app.texts().some((text) => text.includes("llm.memoryInference.trustedOwners"))).toBe(true);
 
   const disabled = await openApp({ needsSetup: false, distillation: "disabled", locale: "zh-CN" });
   await disabled.app.press("id:memories-btn");
   await disabled.app.waitFor("id:memories-distillation-notice");
   expect(disabled.app.texts().some((text) => text.startsWith("记忆提炼已关闭"))).toBe(true);
+});
+
+test("dismissing a distillation failure lasts through navigation until a new streak", async () => {
+  const lastSuccessMs = new Date(2026, 11, 3, 9, 5).getTime();
+  const failure = { sinceMs: lastSuccessMs + 60_000, kind: "service" as const, sessions: 2, nextRetryMs: lastSuccessMs + 120_000 };
+  const opts: StubOptions = { needsSetup: false, distillation: { active: { lastSuccessMs, failure } } };
+  const { app, stubs } = await openApp(opts);
+  const banner = "id:memories-distillation-failure";
+  expect(app.shows(banner)).toBe(false);
+  await app.press("id:memories-btn");
+  await app.waitFor(banner);
+  expect(app.texts()).toContain("Memory distillation is failing");
+  expect(app.texts()).toContain("The memory model service is temporarily unavailable.");
+  expect(app.texts()).toContain("Conversations waiting: 2");
+  expect(app.texts()).toContain("Next try: Dec 3, 2026, 9:07 AM");
+  expect(app.texts()).toContain("Last distilled: Dec 3, 2026, 9:05 AM");
+  await app.press("id:memories-distillation-dismiss");
+  await app.waitFor(banner, { state: "gone" });
+
+  await app.press("id:memories-back-btn");
+  await app.waitFor("id:memories-view", { state: "gone" });
+  stubs.reviseMemoryElsewhere("m1", "Still deferred");
+  await app.press("id:memories-btn");
+  await app.waitFor("Still deferred");
+  expect(app.shows(banner)).toBe(false);
+
+  opts.distillation = { active: { lastSuccessMs: failure.nextRetryMs, failure: null } };
+  stubs.reviseMemoryElsewhere("m1", "Recovered");
+  const recovery = inbox([], 1);
+  recovery.data.hints.memory++;
+  await app.host.send("inbox", recovery);
+  await app.waitFor("Recovered");
+  expect(app.shows(banner)).toBe(false);
+
+  opts.distillation = { active: {
+    lastSuccessMs: failure.nextRetryMs,
+    failure: { ...failure, sinceMs: failure.nextRetryMs + 1, nextRetryMs: failure.nextRetryMs + 60_000 },
+  } };
+  const retry = inbox([], 2);
+  retry.data.hints.memory += 2;
+  await app.host.send("inbox", retry);
+  await app.waitFor(banner);
+  expect(app.texts()).toContain("Last distilled: Dec 3, 2026, 9:07 AM");
+});
+
+test("a session listing failure in Chinese omits unknown counts and success times", async () => {
+  const { app } = await openApp({
+    needsSetup: false,
+    locale: "zh-CN",
+    distillation: { active: {
+      lastSuccessMs: null,
+      failure: { sinceMs: 100, kind: "storage", sessions: 0, nextRetryMs: 60_100 },
+    } },
+  });
+  await app.press("id:memories-btn");
+  await app.waitFor("id:memories-distillation-failure");
+  expect(app.texts()).toContain("记忆提炼暂时失败");
+  expect(app.texts()).toContain("无法读取或保存用于提炼的会话状态。");
+  expect(app.texts().some(text => text.startsWith("等待提炼的会话") || text.startsWith("上次成功提炼"))).toBe(false);
 });
 
 test("clearing the distilled memories asks first and keeps the hand-written ones", async () => {

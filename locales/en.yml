@@ -314,6 +314,17 @@ memories:
   title: "Memories"
   subtitle: "Check suggested memories before confirming them. Project memories apply only to their project."
   distillation:
+    failing:
+      title: "Memory distillation is failing"
+      kind:
+        service: "The memory model service is temporarily unavailable."
+        rejected: "The memory model rejected the distillation request."
+        reply: "The memory model returned an unusable distillation reply."
+        route: "The memory model route is unavailable or untrusted."
+        storage: "Could not read or save conversation state for distillation."
+      sessions: "Conversations waiting: %{count}"
+      retry: "Next try: %{time}"
+      lastSuccess: "Last distilled: %{time}"
     disabled: "Distillation is off (memory.distill.enabled is false), so no new memories are added from chats."
     unrouted: "Memory distillation needs a trusted model. Use the chat model’s owner for memory or general, or add the owner to llm.memoryInference.trustedOwners."
   forgotten: "Suggestions cleared: %{count}."

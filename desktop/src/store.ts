@@ -14,7 +14,8 @@ import {
   type Mode, type Session, type SessionFrame,
 } from "./watch";
 import type {
-  AppearanceMode, ArtifactRef, AttachmentRef, DaemonBootstrap, DistillationState, EnrichedTurn,
+  AppearanceMode, ArtifactRef, AttachmentRef, DaemonBootstrap, DistillationFailure, DistillationHealth,
+  DistillationState, EnrichedTurn,
   LanguageSetting, MemoryClass, MemoryDetail, MemoryView, ModelInfo, ProjectRecord,
   Gateway, ReasoningEffort, RouteConfig, SessionPurgePreview, SettingsSnapshot,
   SubmitSetupRequest, UpdateSettingsRequest,
@@ -165,6 +166,17 @@ export const purgeConfirmation = signal<PurgeConfirmation | null>(null);
 export const memoryList = signal<MemoryView[]>([]);
 /** What the last memory list said about distillation; `null` until it loads. */
 export const memoryDistillation = signal<DistillationState | null>(null);
+export const distillationHealth = computed<DistillationHealth | null>(() => {
+  const state = memoryDistillation();
+  return state && typeof state === "object" ? state.active : null;
+});
+export const distillationFailure = computed<DistillationFailure | null>(() => distillationHealth()?.failure ?? null);
+export const dismissedDistillationStreak = signal<number | null>(null);
+
+export function dismissDistillationFailure(sinceMs: number): void {
+  dismissedDistillationStreak.set(sinceMs);
+}
+
 export const memoryListError = signal<MemoryListError | null>(null);
 export const memoryListLoading = signal(false);
 export const expandedProjects = signal<Record<string, boolean>>({});

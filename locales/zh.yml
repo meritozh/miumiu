@@ -314,6 +314,17 @@ memories:
   title: "记忆"
   subtitle: "请先复核建议的记忆，再决定是否确认。项目记忆仅适用于对应项目。"
   distillation:
+    failing:
+      title: "记忆提炼暂时失败"
+      kind:
+        service: "记忆模型服务暂时不可用。"
+        rejected: "记忆模型拒绝了此次提炼请求。"
+        reply: "记忆模型返回了无法解析的提炼结果。"
+        route: "记忆模型路由不可用或不受信任。"
+        storage: "无法读取或保存用于提炼的会话状态。"
+      sessions: "等待提炼的会话：%{count}"
+      retry: "下次重试：%{time}"
+      lastSuccess: "上次成功提炼：%{time}"
     disabled: "记忆提炼已关闭（memory.distill.enabled 为 false），聊天不会再产生新记忆。"
     unrouted: "记忆提炼需要可信模型。请让 memory 或 general 使用与聊天模型相同的上游，或将该上游加入 llm.memoryInference.trustedOwners。"
   forgotten: "已清除 %{count} 条待复核记忆。"

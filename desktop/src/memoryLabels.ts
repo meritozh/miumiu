@@ -2,7 +2,17 @@
 // language the app shows (call these where the text is shown).
 import { locale } from "nsh";
 import { t } from "nsh/i18n";
-import type { MemoryClass, MemoryTier, MemorySourceView } from "./types";
+import type { DistillationErrorKind, MemoryClass, MemoryTier, MemorySourceView } from "./types";
+
+export function distillationErrorLabel(kind: DistillationErrorKind): string {
+  switch (kind) {
+    case "service": return t("memories.distillation.failing.kind.service");
+    case "rejected": return t("memories.distillation.failing.kind.rejected");
+    case "reply": return t("memories.distillation.failing.kind.reply");
+    case "route": return t("memories.distillation.failing.kind.route");
+    case "storage": return t("memories.distillation.failing.kind.storage");
+  }
+}
 
 export const memoryClassLabel = (memoryClass: MemoryClass): string =>
   t(`memories.class.${memoryClass}`);

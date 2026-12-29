@@ -1,12 +1,16 @@
 import { Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
-import { formatMemoryTime, memoryClassLabel, memoryTierLabel, memorySourceText } from "../memoryLabels";
+import { distillationErrorLabel, formatMemoryTime, memoryClassLabel, memoryTierLabel, memorySourceText } from "../memoryLabels";
 import {
   activeProject,
   addMemory,
   confirmMemory,
   clearDistilledMemories,
+  dismissDistillationFailure,
+  dismissedDistillationStreak,
+  distillationFailure,
+  distillationHealth,
   editMemory,
   forgetMemory,
   memoryDetail,
@@ -205,6 +209,14 @@ export function MemoriesView(props: { showChat: () => void }) {
   const newClass = signal<MemoryClass>("personal");
   const newText = signal("");
   const confirmingClear = signal(false);
+  const visibleFailure = () => {
+    const failure = distillationFailure();
+    return failure && failure.sinceMs !== dismissedDistillationStreak() ? failure : null;
+  };
+  const lastSuccessTime = () => {
+    const ms = distillationHealth()?.lastSuccessMs;
+    return ms == null ? null : formatMemoryTime(ms);
+  };
   /** How many distilled memories the last clear forgot. */
   const forgottenCount = signal<number | null>(null);
 
@@ -245,6 +257,39 @@ export function MemoriesView(props: { showChat: () => void }) {
               {memoryDistillation() === "disabled" ? t("memories.distillation.disabled") : t("memories.distillation.unrouted")}
             </Text>
           </View>
+        </If>
+
+        <If when={visibleFailure()}>
+          {(failure) => (
+            <View testID="memories-distillation-failure" class="rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 gap-1.5">
+              <View class="flex-row items-center justify-between">
+                <Text class="flex-1 text-[13px] font-semibold text-foreground">{t("memories.distillation.failing.title")}</Text>
+                <Button
+                  testID="memories-distillation-dismiss"
+                  label={t("common.dismiss")}
+                  class={ROW_ACTION}
+                  textClass={ROW_ACTION_TEXT}
+                  onPress={() => dismissDistillationFailure(failure().sinceMs)}
+                />
+              </View>
+              <Text class="text-[13px] text-foreground">{distillationErrorLabel(failure().kind)}</Text>
+              <If when={failure().sessions > 0}>
+                <Text class="text-[12px] text-muted-foreground">
+                  {t("memories.distillation.failing.sessions", { count: failure().sessions })}
+                </Text>
+              </If>
+              <Text class="text-[12px] text-muted-foreground">
+                {t("memories.distillation.failing.retry", { time: formatMemoryTime(failure().nextRetryMs) })}
+              </Text>
+              <If when={lastSuccessTime()}>
+                {(time) => (
+                  <Text class="text-[12px] text-muted-foreground">
+                    {t("memories.distillation.failing.lastSuccess", { time: time() })}
+                  </Text>
+                )}
+              </If>
+            </View>
+          )}
         </If>
 
         <If when={forgottenCount() !== null}>

@@ -1,6 +1,7 @@
 import { setLocale } from "nsh/i18n";
 import { expect, test } from "nsh/test";
 import {
+  distillationErrorLabel,
   formatMemoryTime,
   memoryClassLabel,
   memoryTierLabel,
@@ -18,6 +19,14 @@ test("a memory's source shows its excerpt, or what became of it", () => {
 test("a memory's revision time is shown to the minute", () => {
   const ms = new Date(2026, 11, 3, 9, 5, 42).getTime();
   expect(formatMemoryTime(ms)).toBe("Dec 3, 2026, 9:05 AM");
+});
+
+test("each distillation failure has a content-free explanation", () => {
+  expect(distillationErrorLabel("service")).toBe("The memory model service is temporarily unavailable.");
+  expect(distillationErrorLabel("rejected")).toBe("The memory model rejected the distillation request.");
+  expect(distillationErrorLabel("reply")).toBe("The memory model returned an unusable distillation reply.");
+  expect(distillationErrorLabel("route")).toBe("The memory model route is unavailable or untrusted.");
+  expect(distillationErrorLabel("storage")).toBe("Could not read or save conversation state for distillation.");
 });
 
 // Last: the language stays Chinese until `setLocale(null)` takes effect.
