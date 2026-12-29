@@ -1,5 +1,5 @@
-[hooks]
+[app.hooks]
 pre_build_macos = ["cargo build --locked --release --bin miumiu"]
 
-[assets]
+[app.assets]
 macos = [{ src = "target/release/miumiu", dest = "miumiu", location = "helpers" }]
