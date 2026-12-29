@@ -325,25 +325,40 @@ function createNativeStubs(opts: StubOptions) {
 
 async function openApp(opts: StubOptions) {
   const stubs = createNativeStubs(opts);
+  const shows: unknown[] = [];
+  const closes: { id: string }[] = [];
+  const badges: { count: number }[] = [];
+  let permReqs = 0;
   const app = await open("./WatchApp.tsx", {
     clock: opts.layoutRequest ? {} : undefined,
     width: 1280, height: 800, platform: "macos", locale: opts.locale,
-    modules: stubs.modules,
-    host: { handlers: {
-      "notify.permission": opts.notificationPermission ?? "granted",
-      "notify.requestPermission": opts.permissionResult ?? "granted",
-      "notify.show": null,
-      "notify.close": null,
-      "notify.setBadge": null,
-    } },
+    modules: {
+      ...stubs.modules,
+      nsh: {
+        "Notifications.permission": () => opts.notificationPermission ?? "granted",
+        "Notifications.requestPermission": () => {
+          permReqs++;
+          return opts.permissionResult ?? "granted";
+        },
+        "Notifications.show": (options: unknown) => {
+          shows.push(options);
+          return true;
+        },
+        "Notifications.close": (id: string) => {
+          closes.push({ id });
+        },
+        "Notifications.setBadge": (count: number) => {
+          badges.push({ count });
+        },
+      },
+    },
   });
-  const posts = (name: string) => app.host.posts().filter(p => p.name === name).map(p => p.data);
   return {
     stubs, app,
-    notifyShows: () => posts("notify.show"),
-    notifyCloses: () => posts("notify.close"),
-    notifyBadges: () => posts("notify.setBadge"),
-    permissionRequests: () => app.host.calls().filter(c => c.name === "notify.requestPermission").length,
+    notifyShows: () => [...shows],
+    notifyCloses: () => [...closes],
+    notifyBadges: () => [...badges],
+    permissionRequests: () => permReqs,
   };
 }
 

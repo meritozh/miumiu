@@ -194,7 +194,10 @@ export function App() {
     } catch (error) {
       console.warn(error);
     } finally {
-      await bridge.notifications.setBadge(0);
+      await Promise.race([
+        bridge.notifications.setBadge(0),
+        new Promise<void>(resolve => setTimeout(resolve, 200)),
+      ]);
       Application.quit();
     }
   });

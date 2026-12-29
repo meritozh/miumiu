@@ -44,6 +44,10 @@ export function startNotifications(): () => void {
   });
   return () => {
     stopPress();
+    if (ledger) {
+      for (const root of Object.keys(ledger.shown)) void bridge.notifications.close(noticeId(root));
+      ledger = null;
+    }
     void bridge.notifications.setBadge(0);
   };
 }

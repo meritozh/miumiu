@@ -40,9 +40,16 @@ function draftOf<T>(fromSaved: (snap: SettingsSnapshot | null) => T) {
 
 export function SettingsView() {
   const notifPerm = resource(() => bridge.notifications.permission());
+  const requestingPerm = signal(false);
   const enableNotifications = async () => {
-    const next = await bridge.notifications.requestPermission();
-    notifPerm.mutate(next);
+    if (requestingPerm()) return;
+    requestingPerm.set(true);
+    try {
+      const next = await bridge.notifications.requestPermission();
+      notifPerm.mutate(next);
+    } finally {
+      requestingPerm.set(false);
+    }
   };
   const wsDraft = draftOf((snap) => snap?.workspaceRoot ?? workspaceRoot());
   const draft = magpieDraft(settingsSnapshot);
@@ -118,7 +125,8 @@ export function SettingsView() {
           <Text class="text-[14px] font-semibold text-foreground">{t("settings.notifications.title")}</Text>
           <If when={notifPerm() === "default"}>
             <Button testID="notifications-enable" label={t("settings.notifications.enable")}
-              class="self-start rounded-lg bg-primary px-3 py-2" textClass="text-[13px] font-medium text-white"
+              disabled={requestingPerm()}
+              class="self-start rounded-lg bg-primary px-3 py-2 disabled:opacity-50" textClass="text-[13px] font-medium text-white"
               onPress={enableNotifications} />
           </If>
           <If when={notifPerm() && notifPerm() !== "default"}>

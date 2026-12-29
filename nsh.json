@@ -10,14 +10,7 @@
   "capabilities": {
     "application": true,
     "clipboard": true,
-    "notifications": true,
-    "host": [
-      "notify.permission",
-      "notify.requestPermission",
-      "notify.show",
-      "notify.close",
-      "notify.setBadge"
-    ]
+    "notifications": true
   },
   "application": {
     "quitMode": "platform"

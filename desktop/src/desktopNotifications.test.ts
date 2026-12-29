@@ -71,3 +71,38 @@ test("presses fall back to the root on cold start and ignore invalid IDs", () =>
     for (const id of ["", "session:", "foreign:x"]) expect(pressTarget(ledger, id)).toBe(null);
   }
 });
+
+test("a later turn result never overwrites a still-open gate notice on the same root", () => {
+  const verify: Gate = { ...gate, id: "v", ask: { kind: "confirmEffect", claim: "Rename", call: "mv" } };
+  const step1 = stepNotifications(initial, { ...base, gates: [verify] });
+  expect(step1.actions).toEqual([{ kind: "show", root, notice: "confirmEffect", silent: false }]);
+  const step2 = stepNotifications(step1.ledger, { ...base, gates: [verify], sessions: [done("completed")] });
+  expect(step2.actions).toEqual([]);
+  expect(pressTarget(step2.ledger, noticeId(root))).toEqual({
+    kind: "gate",
+    locator: { era: "a", root, session: "child", gateId: "v", revision: 1 },
+  });
+});
+
+test("resolving one gate while another remains open on the same root retargets silently instead of closing", () => {
+  const second: Gate = { ...gate, id: "g2", ask: { kind: "question", text: "Continue?" } };
+  const step1 = stepNotifications(initial, { ...base, gates: [gate, second] });
+  expect(step1.actions).toEqual([{ kind: "show", root, notice: "approval", silent: false }]);
+  const step2 = stepNotifications(step1.ledger, { ...base, gates: [second] });
+  expect(step2.actions).toEqual([{ kind: "show", root, notice: "question", silent: true }]);
+  expect(pressTarget(step2.ledger, noticeId(root))).toEqual({
+    kind: "gate",
+    locator: { era: "a", root, session: "child", gateId: "g2", revision: 1 },
+  });
+  const step3 = stepNotifications(step2.ledger, { ...base, gates: [] });
+  expect(step3.actions).toEqual([{ kind: "close", root }]);
+});
+
+test("era changes and null eras close previously shown notices", () => {
+  const shown = stepNotifications(initial, { ...base, gates: [gate] });
+  expect(stepNotifications(shown.ledger, { ...base, era: "b" }).actions).toEqual([{ kind: "close", root }]);
+  expect(stepNotifications(shown.ledger, { ...base, era: null })).toEqual({
+    ledger: null,
+    actions: [{ kind: "close", root }],
+  });
+});

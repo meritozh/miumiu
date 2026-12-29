@@ -22,14 +22,7 @@ function subscription<T>(name: string, listener: Listener<T>, session?: string) 
 }
 
 bridge.notifications = {
-  permission: () => host.call("notify.permission"),
-  requestPermission: () => host.call("notify.requestPermission"),
-  show: async options => {
-    host.post("notify.show", options);
-    return true;
-  },
-  close: async id => host.post("notify.close", { id }),
-  setBadge: async count => host.post("notify.setBadge", { count }),
+  ...bridge.notifications,
   onPress: listener => host.on("notification-press", listener),
 };
 

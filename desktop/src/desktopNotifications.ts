@@ -27,20 +27,27 @@ export type NotifyAction =
 const prefix = "session:";
 export const noticeId = (root: string): string => prefix + root;
 const has = (map: object, key: string) => Object.prototype.hasOwnProperty.call(map, key);
+const closeAll = (shown: Record<string, PressTarget>): NotifyAction[] =>
+  Object.keys(shown).map(root => ({ kind: "close", root }));
 
 export function stepNotifications(prev: NotifyLedger | null, s: NotifySnapshot):
   { ledger: NotifyLedger | null; actions: NotifyAction[] } {
   const { era } = s;
-  if (era === null) return { ledger: null, actions: [] };
+  if (era === null) return { ledger: null, actions: prev ? closeAll(prev.shown) : [] };
   const gates = Object.fromEntries(s.gates.map(g => [g.id, g.revision]));
   const turns = Object.fromEntries(s.sessions.map(row => [row.head.id, settledTurn(row)]));
+  const eraChanged = prev !== null && prev.era !== era;
   const shown = prev?.era === era ? { ...prev.shown } : {};
   const ledger = { era, gates, turns, shown };
-  const actions: NotifyAction[] = [];
-  if (s.quiet || prev?.era !== era) return { ledger, actions };
+  if (eraChanged) return { ledger, actions: closeAll(prev.shown) };
+  if (s.quiet || prev === null) return { ledger, actions: [] };
 
+  const actions: NotifyAction[] = [];
+  const openGateByRoot = new Map<string, Gate>();
   const candidates = new Map<string, { notice: Notice; target: PressTarget }>();
-  for (const { id, revision, root, session, ask } of s.gates) {
+  for (const gate of s.gates) {
+    const { id, revision, root, session, ask } = gate;
+    if (!openGateByRoot.has(root)) openGateByRoot.set(root, gate);
     const locator = { era, root, session, gateId: id, revision };
     if (!has(prev.gates, id) && !candidates.has(root)) {
       candidates.set(root, { notice: ask.kind, target: { kind: "gate", locator } });
@@ -52,7 +59,8 @@ export function stepNotifications(prev: NotifyLedger | null, s: NotifySnapshot):
   }
   for (const row of s.sessions) {
     const root = row.head.id;
-    if (candidates.has(root) || !has(prev.turns, root) || turns[root] <= prev.turns[root]) continue;
+    // Never overwrite a still-open gate notice on the same root with a turn result.
+    if (candidates.has(root) || openGateByRoot.has(root) || !has(prev.turns, root) || turns[root] <= prev.turns[root]) continue;
     const outcome = endedNotice(row.state);
     if (!outcome) continue;
     const notice = outcome === "failed" ? "turnFailed" : "replyReady";
@@ -65,8 +73,26 @@ export function stepNotifications(prev: NotifyLedger | null, s: NotifySnapshot):
     shown[root] = target;
   }
   for (const [root, target] of Object.entries(shown)) {
+    const readingActive = s.active && s.reading === root;
     const resolved = target.kind === "gate" && !has(gates, target.locator.gateId);
-    if (!resolved && !(s.active && s.reading === root)) continue;
+    if (!resolved && !readingActive) continue;
+    if (resolved && !readingActive) {
+      const remaining = openGateByRoot.get(root);
+      if (remaining) {
+        shown[root] = {
+          kind: "gate",
+          locator: {
+            era,
+            root: remaining.root,
+            session: remaining.session,
+            gateId: remaining.id,
+            revision: remaining.revision,
+          },
+        };
+        actions.push({ kind: "show", root, notice: remaining.ask.kind, silent: true });
+        continue;
+      }
+    }
     actions.push({ kind: "close", root });
     delete shown[root];
   }
