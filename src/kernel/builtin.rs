@@ -181,6 +181,13 @@ impl Worker {
     async fn tool(&self, call: CallId, usage: &mut Option<Usage>) -> Result<ControlFlow<Outcome>> {
         let (attempt, completion) = loop {
             match self.mailbox.dispatch(self.turn, call).await {
+                Ok(Next::Declined(reason)) => {
+                    let message = match reason {
+                        None => "the owner declined this tool call".into(),
+                        Some(reason) => format!("the owner declined this tool call: {reason}"),
+                    };
+                    break (0, Completion::Err(message));
+                }
                 Ok(Next::Refused(reason)) => break (0, Completion::Err(reason.into())),
                 Ok(Next::Recorded) => return Ok(ControlFlow::Continue(())),
                 Ok(Next::Invoke(dispatch)) => {

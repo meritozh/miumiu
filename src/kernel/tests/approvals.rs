@@ -92,7 +92,7 @@ async fn an_approval_takes_each_decision() {
         vec![append()],
         vec![write()],
     ]);
-    let (kernel, id) = start(dir.path(), model, required(&cwd)).await;
+    let (kernel, id) = start(dir.path(), model.clone(), required(&cwd)).await;
     let mut inbox = kernel.inbox(None);
     submit(&kernel, id).await;
     let mut expected = vec![];
@@ -130,6 +130,12 @@ async fn an_approval_takes_each_decision() {
         })
         .collect::<Vec<_>>();
     assert_eq!(verdicts, expected);
+    assert!(model.requests()[1]
+        .messages
+        .last()
+        .unwrap()
+        .text_estimate()
+        .contains("declined"));
     assert_eq!(fs::read_to_string(cwd.join("log.txt")).unwrap(), "xx");
     assert!(!cwd.join("note.txt").exists());
     assert!(kernel.inbox(None).next().await.unwrap().gates.is_empty());

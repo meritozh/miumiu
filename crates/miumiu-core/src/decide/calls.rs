@@ -117,7 +117,7 @@ impl Decision<'_> {
             || self
                 .view
                 .approval(self.root, &intent, crate::permission::Gate::Allow)?
-                .is_some()
+                != Approval::Proceed
             || self.quarantined(&intent)
         {
             return Err(Rejection::Denied);

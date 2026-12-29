@@ -14,7 +14,7 @@ pub use calls::args_digest;
 mod external;
 pub use external::ExternalResult;
 mod gates;
-pub use gates::{resolve_effect, Reapproval};
+pub use gates::{resolve_effect, Approval, Reapproval};
 mod inputs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,6 +1,7 @@
 //! An approval is linked to a live worker. Only the committed verdict may
 //! wake it. The worker requests a fresh dispatch through the same actor.
 use super::*;
+use miumiu_core::decide::Approval as Decision;
 use miumiu_core::permission::{approval_expiry, builtin_gate, Gate};
 use std::time::Duration;
 
@@ -108,17 +109,21 @@ impl Tree {
         }
         let mode = &session.view.mode();
         let policy = builtin_gate(&dispatch.effect, mode, false);
-        if let Some(subject) = session
+        match session
             .view
             .approval(&root.view, &dispatch.intent, policy)?
         {
-            let ask = Ask::Approval {
-                call,
-                description: format!("{} {}", dispatch.intent.policy.tool, dispatch.arguments),
-                subject: Some(subject),
-            };
-            let wake = self.sessions.get_mut(&id).unwrap().ask(turn, ask).await?;
-            return Ok(Next::Waiting(wake));
+            Decision::Proceed => {}
+            Decision::Declined(reason) => return Ok(Next::Declined(reason)),
+            Decision::Ask(subject) => {
+                let ask = Ask::Approval {
+                    call,
+                    description: format!("{} {}", dispatch.intent.policy.tool, dispatch.arguments),
+                    subject: Some(subject),
+                };
+                let wake = self.sessions.get_mut(&id).unwrap().ask(turn, ask).await?;
+                return Ok(Next::Waiting(wake));
+            }
         }
         self.commit_dispatch(id, turn, Event::Intent(dispatch.intent.clone()))
             .await?;
@@ -139,19 +144,23 @@ impl Tree {
     ) -> Result<Option<oneshot::Receiver<()>>> {
         let session = &self.sessions[&id];
         let root = &self.sessions[&self.root];
-        if let Some(subject) = session.view.approval(&root.view, &intent, Gate::Allow)? {
-            let ask = Ask::Approval {
-                call: intent.call,
-                description: format!("{} {}", intent.policy.tool, input.prompt),
-                subject: Some(subject),
-            };
-            return self
-                .sessions
-                .get_mut(&id)
-                .unwrap()
-                .ask(turn, ask)
-                .await
-                .map(Some);
+        match session.view.approval(&root.view, &intent, Gate::Allow)? {
+            Decision::Proceed => {}
+            Decision::Declined(_) => return Err(Rejection::Denied.into()),
+            Decision::Ask(subject) => {
+                let ask = Ask::Approval {
+                    call: intent.call,
+                    description: format!("{} {}", intent.policy.tool, input.prompt),
+                    subject: Some(subject),
+                };
+                return self
+                    .sessions
+                    .get_mut(&id)
+                    .unwrap()
+                    .ask(turn, ask)
+                    .await
+                    .map(Some);
+            }
         }
         self.commit_dispatch(
             id,

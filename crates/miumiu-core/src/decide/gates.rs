@@ -45,6 +45,13 @@ impl SessionState {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Approval {
+    Proceed,
+    Ask(Digest),
+    Declined(Option<String>),
+}
+
 impl SessionView {
     fn confirmation_target(&self, id: GateId) -> Result<Reapproval, Rejection> {
         let gate = self.gates.get(&id).ok_or(Rejection::StaleGate)?;
@@ -67,14 +74,13 @@ impl SessionView {
             .ok_or(Rejection::CallMismatch)
     }
 
-    /// Return the exact subject to put before the Owner, or None if this
-    /// call may proceed. Both proposal and final Intent use this decision.
+    /// Both proposal and final Intent must check the exact approval subject.
     pub fn approval(
         &self,
         root: &SessionView,
         intent: &Intent,
         policy: Gate,
-    ) -> Result<Option<Digest>, Rejection> {
+    ) -> Result<Approval, Rejection> {
         let owner = match self.head.spec.kind {
             SessionKind::Child { parent, .. } => parent,
             _ => self.head.spec.id,
@@ -88,15 +94,21 @@ impl SessionView {
             gate.turn == self.state.last_turn
                 && matches!(gate.ask, Ask::Approval {call, ..} if call == intent.call)
         }) {
-            if !matches!(gate.ask, Ask::Approval {subject: Some(key), ..} if key == subject)
-                || !matches!(gate.answer, Some(Answer::Accept | Answer::AcceptForSession))
-            {
+            if !matches!(gate.ask, Ask::Approval {subject: Some(key), ..} if key == subject) {
                 return Err(Rejection::Denied);
             }
-            return Ok(None);
+            return match &gate.answer {
+                Some(Answer::Accept | Answer::AcceptForSession) => Ok(Approval::Proceed),
+                Some(Answer::Decline) => Ok(Approval::Declined(None)),
+                _ => Err(Rejection::Denied),
+            };
         }
         let needs_consent = retry.is_some() || policy == Gate::Ask;
-        Ok((needs_consent && !root.state.grants.contains(&subject)).then_some(subject))
+        Ok(if needs_consent && !root.state.grants.contains(&subject) {
+            Approval::Ask(subject)
+        } else {
+            Approval::Proceed
+        })
     }
 }
 

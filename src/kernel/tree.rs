@@ -37,6 +37,7 @@ type Reply<T> = oneshot::Sender<Result<T>>;
 
 pub(super) enum Next {
     Recorded,
+    Declined(Option<String>),
     Refused(&'static str),
     Invoke(builtin::Dispatch),
     Waiting(oneshot::Receiver<()>),
