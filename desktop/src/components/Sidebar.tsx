@@ -18,6 +18,7 @@ import {
   toggleProjectExpanded,
   ungroupedSessions,
 } from "../store";
+import { orderLineage } from "../sessionLineage";
 import type { AttentionSection } from "../sessionAttention";
 import type { Session } from "../watch";
 import type { ProjectRecord } from "../types";
@@ -33,7 +34,9 @@ import {
 } from "./Icons";
 import { IconButton } from "./ui";
 
-function SessionRow(props: { session: Session; place: "attention" | "list"; indented?: boolean }) {
+const BRANCH_INSET = ["", "", "ml-3", "ml-6"] as const;
+
+function SessionRow(props: { session: Session; place: "attention" | "list"; indented?: boolean; depth?: number }) {
   const id = () => props.session.head.id;
   const prefix = props.place === "attention" ? "sidebar-attention" : "session";
   const title = () => props.session.title || t("sidebar.untitledChatA11y");
@@ -70,6 +73,10 @@ function SessionRow(props: { session: Session; place: "attention" | "list"; inde
       }`}
       onPress={() => void selectSession(id())}
     >
+      <If when={props.place === "list" && (props.depth ?? 0) > 0}>
+        <View testID={`session-branch-${id()}`}
+          class={`${BRANCH_INSET[props.depth ?? 0]} mr-2 w-[2px] self-stretch rounded-full bg-sidebar-border`} />
+      </If>
       <Text
         class={`line-clamp-1 text-[13px] flex-1 ${
           isSelected() ? "text-white font-medium" : "text-sidebar-foreground"
@@ -140,8 +147,8 @@ function ProjectGroup(props: { project: ProjectRecord }) {
       </View>
       <If when={isProjectExpanded(props.project.id)}>
         <View class="gap-0.5">
-          <Each of={projectSessions()} key={(s) => s.head.id}>
-            {(sess) => <SessionRow place="list" session={sess()} indented />}
+          <Each of={orderLineage(projectSessions())} key={(r) => r.session.head.id}>
+            {(row) => <SessionRow place="list" session={row().session} depth={row().depth} indented />}
           </Each>
         </View>
       </If>
@@ -246,8 +253,8 @@ export function Sidebar(props: { memoriesEnabled: boolean; toggleMemories: () =>
                 <ComposeIcon size={14} />
                 <Text class="text-[13px] text-sidebar-foreground">{t("sidebar.newChat")}</Text>
               </View>
-              <Each of={ungroupedSessions()} key={(s) => s.head.id}>
-                {(sess) => <SessionRow place="list" session={sess()} />}
+              <Each of={orderLineage(ungroupedSessions())} key={(r) => r.session.head.id}>
+                {(row) => <SessionRow place="list" session={row().session} depth={row().depth} />}
               </Each>
             </View>
           </If>

@@ -8,6 +8,7 @@ import { bridge, type Agent, type CoreStatus, type Options } from "./bridge";
 import {
   attentionOf, attentionSections, markSeen, reconcileSeen, type SeenTurns, type SessionAttention,
 } from "./sessionAttention";
+import { branchOrigin } from "./sessionLineage";
 import { rpcCode } from "./daemonError";
 import {
   displayTurns, openGates, type Entry, type Gate, type GateCommand, type Hints, type InboxFrame,
@@ -213,6 +214,10 @@ export const activeWorkspaceRoot = computed(() => {
 });
 export const ungroupedSessions = computed(() => sessions().filter((s) => !projects().some(p => p.id === s.head.projectId)));
 export const selectableModels = computed(() => magpie()?.models ?? []);
+export const activeBranchOrigin = computed(() => {
+  const session = activeSession();
+  return session ? branchOrigin(session, sessions(), selectableModels()) : null;
+});
 const pendingRoute = linkedSignal<RouteConfig | null>(() => {
   activeSessionId();
   return null;

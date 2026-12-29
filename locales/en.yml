@@ -201,6 +201,12 @@ topBar:
   toggleInspector: "Toggle inspector"
 
 chat:
+  branch:
+    from: "Branched from %{title}"
+    fromEarlier: "Branched from an earlier chat"
+    switched: "Switched from %{from} to %{to}"
+    sourceRunning: "Original chat is still running"
+    open: "Open original"
   older: "Load earlier messages"
   empty:
     title: "How can MiuMiu help?"

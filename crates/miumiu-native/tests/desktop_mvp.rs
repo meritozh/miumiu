@@ -445,6 +445,7 @@ fn fixture_stream_delivers_preview_gate_answer_tool_result_and_exact_fork() {
             .unwrap();
             app.wait_press("id:fork-turn-1");
             app.wait_for("Branch").unwrap();
+            app.wait_for("id:branch-origin-banner").unwrap();
             app.wait_for("Done").unwrap();
             let p = peer.lock().unwrap();
             assert_eq!(p.requests[0], (GATE.into(), fixture()["answer"].clone()));

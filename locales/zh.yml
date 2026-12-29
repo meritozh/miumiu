@@ -201,6 +201,12 @@ topBar:
   toggleInspector: "展开或收起检查器"
 
 chat:
+  branch:
+    from: "从「%{title}」创建的分支"
+    fromEarlier: "从较早的对话创建的分支"
+    switched: "从 %{from} 切换到 %{to}"
+    sourceRunning: "原对话仍在运行"
+    open: "打开原对话"
   older: "加载更早的消息"
   empty:
     title: "MiuMiu 能帮你做什么？"

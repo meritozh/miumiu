@@ -1,4 +1,5 @@
 import { View } from "nsh";
+import { BranchOrigin } from "../components/BranchOrigin";
 import { Composer } from "../components/Composer";
 import { InspectorDrawer } from "../components/InspectorDrawer";
 import { MemoriesView } from "../components/MemoriesView";
@@ -13,6 +14,7 @@ export function sessions(cx: PanelContext) {
 export function chat() {
   return (
     <View class="flex-1 flex-col">
+      <BranchOrigin />
       <MessageList />
       <Composer />
     </View>

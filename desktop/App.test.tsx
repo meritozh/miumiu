@@ -1,5 +1,5 @@
 import fixture from "../crates/miumiu-client/fixtures/desktop.json";
-import { expect, open, test } from "nsh/test";
+import { expect, open, test, type LayoutTreeNode } from "nsh/test";
 
 interface StubOptions {
   notificationPermission?: import("nsh").NotificationPermission;
@@ -42,7 +42,11 @@ const online = {
 
 const mode = { runtime: "approval-required", interaction: "default", fallback: false };
 const session = (id: string, title: string, lastActivityMs = 0) => ({
-  head: { ...fixture.snapshot.data.head, id, projectId: null as string | null, route: { binding: "default", model: "gpt-4o", reasoningEffort: null } as { binding: string; model: string; reasoningEffort: string | null } | null }, title, mode: { ...mode },
+  head: {
+    ...fixture.snapshot.data.head, id, projectId: null as string | null,
+    forkedFrom: null as import("./src/watch").Fork | null,
+    route: { binding: "default", model: "gpt-4o", reasoningEffort: null } as { binding: string; model: string; reasoningEffort: string | null } | null,
+  }, title, mode: { ...mode },
   lastActivityMs, lastTurn: 0, expiredAtMs: null as number | null, pending: [] as string[], state: null as import("./src/watch").Session["state"],
 });
 const commandRequest = (id: string, root: string, description: string) => ({
@@ -263,14 +267,21 @@ function createNativeStubs(opts: StubOptions) {
             branch.lastTurn = source.lastTurn;
             branch.state = source.state;
           }
-          branch.head.agent = request.options?.agent?.profile ?? "builtin";
-          const agent = request.options?.agent;
-          const selected = agent?.kind === "pinned" ? agent : bootstrap.chatRoute;
-          branch.head.route = branch.head.agent === "builtin" && selected ? {
-            binding: agent?.kind === "pinned" ? "pinned" : "default",
-            model: selected.model, reasoningEffort: selected.reasoningEffort ?? null,
-          } : null;
-          Object.assign(branch.mode, request.options?.mode);
+          if (source && !request.options) {
+            branch.head = { ...source.head, id: branch.head.id };
+            branch.mode = { ...source.mode };
+          } else {
+            const agent = request.options?.agent;
+            branch.head.agent = agent?.profile ?? "builtin";
+            const selected = agent?.kind === "pinned" ? agent : bootstrap.chatRoute;
+            branch.head.route = branch.head.agent === "builtin" && selected ? {
+              binding: agent?.kind === "pinned" ? "pinned" : "default",
+              model: selected.model, reasoningEffort: selected.reasoningEffort ?? null,
+            } : null;
+            Object.assign(branch.mode, request.options?.mode);
+            branch.head.ceiling = { ...branch.head.ceiling, ...request.options?.mode };
+          }
+          if (request.fork) branch.head.forkedFrom = { session: request.fork.session, at: request.fork.at ?? 0 };
           bootstrap.sessions.push(branch);
           return JSON.stringify(branch.head.id);
         },
@@ -393,6 +404,7 @@ test("the picker refreshes Magpie and offers only advertised reasoning levels", 
   expect(app.shows("id:effort-max")).toBe(false);
   await app.press("id:effort-xhigh");
   await app.waitFor("id:session-row-fork-1");
+  await app.waitFor("id:branch-origin-change-effort");
   expect(app.shows("id:session-status-fork-1")).toBe(false);
   expect(app.shows("id:sidebar-attention-row-fork-1")).toBe(false);
   await app.waitFor("Extra high");
@@ -407,6 +419,8 @@ test("the picker refreshes Magpie and offers only advertised reasoning levels", 
   await app.press("id:mode-picker-btn");
   await app.press("id:mode-option-full-access");
   await app.waitFor("id:session-row-fork-2");
+  await app.waitFor("id:session-branch-fork-2");
+  await app.waitFor("id:branch-origin-change-mode");
   expect(stubs.opened[1]).toEqual({
     fork: { session: "fork-1", at: null },
     options: { projectId: null, agent, mode: { runtime: "full-access", interaction: "default" } },
@@ -1077,6 +1091,48 @@ test("session watch replaces previews and a stale cursor snapshot replaces histo
   expect(app.texts().filter(text => text === "Write a note")).toEqual(["Write a note"]);
 });
 
+function findView(nodes: LayoutTreeNode[], id: string): LayoutTreeNode | undefined {
+  for (const node of nodes) {
+    if (node.testID === id) return node;
+    const found = findView(node.children, id);
+    if (found) return found;
+  }
+}
+
+test("a purged source leaves a root branch with no navigation", async () => {
+  const branch = session("br", "Branch");
+  branch.head.forkedFrom = { session: "gone", at: 1 };
+  const { app } = await openApp({ needsSetup: false, extraSessions: [branch] });
+  await app.press("id:session-row-br");
+  await app.waitFor("Branched from an earlier chat");
+  expect(app.shows("id:session-branch-br")).toBe(false);
+  expect(app.shows("id:branch-origin-open")).toBe(false);
+});
+
+test("a running source stays flat in Attention while the branch reports its status", async () => {
+  const source = session("src", "Original");
+  source.head.forkedFrom = { session: "sess-1", at: 1 };
+  source.state = "running";
+  const branch = session("br", "Branch");
+  branch.head.forkedFrom = { session: "src", at: 1 };
+  const { app } = await openApp({ needsSetup: false, extraSessions: [source, branch] });
+  await app.press("id:session-row-br");
+  await app.waitFor("id:branch-origin-running");
+  await app.waitFor("id:sidebar-attention-row-src");
+  expect(app.shows("id:session-branch-src")).toBe(true);
+  const attention = findView(app.layoutTree(), "sidebar-attention-row-src")!;
+  expect(findView(attention.children, "session-branch-src")).toBe(undefined);
+});
+
+test("branch origin follows the Chinese locale", async () => {
+  const branch = session("br", "Branch");
+  branch.head.forkedFrom = { session: "sess-1", at: 1 };
+  const { app } = await openApp({ needsSetup: false, locale: "zh-CN", extraSessions: [branch] });
+  await app.press("id:session-row-br");
+  await app.waitFor("从「New Chat」创建的分支");
+  await app.waitFor("打开原对话");
+});
+
 test("fork and edit use closed entry sequences and never truncate the original", async () => {
   const { app, stubs } = await openApp({ needsSetup: false });
   await app.host.send("watch-sess-1", fixture.snapshot);
@@ -1085,7 +1141,18 @@ test("fork and edit use closed entry sequences and never truncate the original",
   await app.press("id:fork-turn-1");
   await app.waitFor("id:session-row-fork-1");
   expect(stubs.opened[0]).toEqual({ fork: { session: "sess-1", at: 8 } });
-  await app.press("id:session-row-sess-1");
+  await app.waitFor("id:session-branch-fork-1");
+  const guide = findView(app.layoutTree(), "session-branch-fork-1")!;
+  expect(guide.frame.width).toBe(2);
+  expect(guide.frame.height > 0).toBe(true);
+  expect(app.shows("id:session-branch-sess-1")).toBe(false);
+  await app.waitFor("id:branch-origin-title");
+  await app.waitFor("Branched from New Chat");
+  for (const kind of ["agent", "model", "effort", "mode"]) {
+    expect(app.shows(`id:branch-origin-change-${kind}`)).toBe(false);
+  }
+  await app.press("id:branch-origin-open");
+  await app.waitFor("id:branch-origin-banner", { state: "gone" });
   await app.host.send("watch-sess-1", fixture.snapshot);
   await app.host.send("watch-sess-1", fixture.delta);
   await app.press("id:edit-turn-1");

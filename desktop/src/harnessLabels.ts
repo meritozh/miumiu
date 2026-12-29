@@ -1,5 +1,5 @@
 import { t } from "nsh/i18n";
-import type { RuntimeMode, Session } from "./watch";
+import type { Mode, RuntimeMode, Session } from "./watch";
 
 const MODE_KEYS: Record<RuntimeMode, "approvalRequired" | "autoAcceptEdits" | "auto" | "fullAccess"> = {
   "approval-required": "approvalRequired",
@@ -17,7 +17,7 @@ export const modeHint = (mode: RuntimeMode | null): string =>
   t(`harness.modeHint.${mode ? MODE_KEYS[mode] : "default"}`);
 
 /** What the mode picker's button says the session's turns run at. */
-export function modeChipLabel(settings?: Session["mode"]): string {
+export function modeChipLabel(settings?: Mode | null): string {
   const mode = modeLabel(settings?.runtime ?? null);
   return settings?.interaction === "plan" ? t("harness.planChip", { mode }) : mode;
 }
