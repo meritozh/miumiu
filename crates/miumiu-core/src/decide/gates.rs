@@ -19,7 +19,7 @@ pub struct Reapproval {
 }
 
 impl SessionState {
-    pub(super) fn grant(&mut self, subject: Digest) {
+    fn grant(&mut self, subject: Digest) {
         self.grants.insert(subject);
     }
 

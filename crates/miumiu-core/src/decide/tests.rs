@@ -636,7 +636,7 @@ fn absent_fences_overlapping_retries_across_argument_and_epoch_changes() {
     propose(&mut view, &[1, 2]);
     let mut retry = intent(2);
     retry.policy.boundary = [7; 32];
-    commit(&mut view, Command::Grant(retry.policy.subject()));
+    view.state.grants.insert(retry.policy.subject());
     commit(&mut view, event(Event::Intent(intent(1))));
     commit(&mut view, tool(1, Completion::EffectUnknown));
     commit(
@@ -685,7 +685,7 @@ fn mode_changes_are_owner_only_idle_and_bounded_and_bind_receipts() {
         Err(Rejection::Denied)
     );
     commit(&mut view, finish(Outcome::Completed));
-    commit(&mut view, Command::Grant([11; 32]));
+    view.state.grants.insert([11; 32]);
     commit(&mut view, Command::ChangeMode(plan));
     assert!(view.state.grants.is_empty());
     assert_eq!(view.mode(), plan);

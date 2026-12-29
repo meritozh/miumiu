@@ -144,7 +144,6 @@ pub enum Command {
     Consume,
     Stop,
     Recover,
-    Grant(Digest),
     Answer(GateId, GateRevision, Answer),
     Resolve(GateId, String, Resolution),
     Observed(Observation),
@@ -387,12 +386,6 @@ pub fn decide_in_tree(
         Command::Submit(input) => decision.submit(input)?,
         Command::Withdraw(id) => decision.withdraw(id)?,
         Command::Consume => decision.consume()?,
-        Command::Grant(subject) => {
-            if matches!(view.head.spec.kind, SessionKind::Child { .. }) {
-                return Err(Rejection::Denied);
-            }
-            decision.change.state.grant(subject);
-        }
         Command::Recover => decision.recover()?,
         Command::Stop => decision.stop()?,
         Command::Answer(id, revision, answer) => decision.answer(id, revision, answer)?,
