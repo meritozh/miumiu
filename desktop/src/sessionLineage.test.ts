@@ -33,7 +33,9 @@ test("lineage orders families by first activity and siblings by input order", ()
 
 test("lineage promotes absent or self sources and terminates on cycles", () => {
   expect(order([session("a", "outside"), session("b", "b")])).toEqual([["a", 0], ["b", 0]]);
-  order([session("a", "b"), session("b", "a")]);
+  expect(order([session("a", "b"), session("b", "a")])).toEqual([["a", 0], ["b", 1]]);
+  expect(order([session("a", "b"), session("b", "c"), session("c", "b"), session("z")]))
+    .toEqual([["b", 0], ["a", 1], ["c", 1], ["z", 0]]);
 });
 
 test("lineage caps indentation without losing descendants", () => {

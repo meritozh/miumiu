@@ -50,15 +50,15 @@ export function orderLineage(rows: Session[], maxDepth = MAX_DEPTH): LineageRow[
   for (const row of rows) {
     if (emitted.has(row)) continue;
     const seen = new Set<Session>();
-    let ancestor: Session | undefined = row;
-    while (ancestor && !seen.has(ancestor)) {
+    let ancestor = row;
+    while (!seen.has(ancestor)) {
       seen.add(ancestor);
       const source = sourceOf(ancestor);
-      if (!source) emit(ancestor);
+      if (!source) break;
       ancestor = source;
     }
+    emit(ancestor);
   }
-  for (const row of rows) if (!emitted.has(row)) emit(row);
   return result;
 }
 
