@@ -3,7 +3,7 @@
     "class": null, "review": true, "after": null, "limit": 10
   },
   "memoryPage": {
-    "distillation": "active",
+    "distillation": { "active": { "lastSuccessMs": null, "failure": null } },
     "next": null,
     "memories": [
       {

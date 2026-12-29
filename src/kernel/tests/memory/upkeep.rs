@@ -12,6 +12,7 @@ use crate::{
     memory::MemoryUpkeep,
     tools::{implementations::search_tools::search_tools, registry::ToolRegistry},
 };
+use miumiu_core::memory::{DistillationErrorKind, DistillationFailure, DistillationHealth};
 use miumiu_core::FeatureScopeId;
 use plugin_config::MemoryConfig;
 use serde_json::{json, Value};
@@ -51,6 +52,91 @@ async fn turn(kernel: &Kernel, id: SessionId, text: &str) -> Seq {
 
 fn shown(model: &MockModel, index: usize) -> Value {
     serde_json::from_str(&model.requests()[index].messages[0].text_estimate()).unwrap()
+}
+
+#[tokio::test]
+async fn deferred_service_failure_keeps_its_streak_without_recording_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let chat_model = MockModel::from_stream_turns([vec![Mock::text("answer")]]);
+    let kernel = Kernel::start(
+        mmdb::Store::create(dir.path().join("store")).unwrap(),
+        drivers(dir.path(), chat_model),
+    ).unwrap();
+    let id = kernel.open(chat(dir.path())).await.unwrap();
+    // An exhausted mock returns a model protocol error.
+    let model = MockModel::default();
+    let mut worker = MemoryUpkeep::new(
+        router(model.clone(), "openai"),
+        Arc::new(ToolRegistry::new()),
+        MemoryConfig::default(),
+    );
+    let health = worker.health();
+    worker.run_once(&kernel, IDLE).await.unwrap();
+    assert_eq!(*health.borrow(), DistillationHealth::default());
+    turn(&kernel, id, "first").await;
+    for _ in 0..2 {
+        worker.run_once(&kernel, IDLE).await.unwrap();
+        assert_eq!(*health.borrow(), DistillationHealth {
+            last_success_ms: None,
+            failure: Some(DistillationFailure {
+                since_ms: IDLE,
+                kind: DistillationErrorKind::Service,
+                sessions: 1,
+                next_retry_ms: IDLE + 60_000,
+            }),
+        });
+    }
+    assert_eq!(model.request_count(), 1);
+    kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn renewed_activity_keeps_failure_until_a_model_round_commits() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    struct ActivityClock(AtomicU64);
+    impl Clock for ActivityClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ActivityClock(AtomicU64::new(500)));
+    let chat_model = MockModel::from_stream_turns((0..3).map(|_| vec![Mock::text("answer")]));
+    let kernel = Kernel::start(
+        mmdb::Store::create(dir.path().join("store")).unwrap(),
+        Drivers { clock: clock.clone(), ..drivers(dir.path(), chat_model) },
+    ).unwrap();
+    let id = kernel.open(chat(dir.path())).await.unwrap();
+    turn(&kernel, id, "first").await;
+    let model = MockModel::from_stream_turns([vec![Mock::text("invalid")], vec![Mock::text(EMPTY)]]);
+    let mut worker = MemoryUpkeep::new(
+        router(model.clone(), "openai"),
+        Arc::new(ToolRegistry::new()),
+        MemoryConfig::default(),
+    );
+    let health = worker.health();
+    worker.run_once(&kernel, IDLE).await.unwrap();
+    clock.0.store(IDLE, Ordering::Relaxed);
+    turn(&kernel, id, "second").await;
+    worker.run_once(&kernel, IDLE + 60_000).await.unwrap();
+    assert_eq!(model.request_count(), 1);
+    assert_eq!(health.borrow().last_success_ms, None);
+    assert_eq!(health.borrow().failure.as_ref().unwrap().since_ms, IDLE);
+
+    worker.run_once(&kernel, 2 * IDLE).await.unwrap();
+    assert_eq!(*health.borrow(), DistillationHealth {
+        last_success_ms: Some(2 * IDLE),
+        failure: None,
+    });
+    // Roll the clock back to the first failure and force another eligible round.
+    clock.0.store(500, Ordering::Relaxed);
+    let other = kernel.open(chat(dir.path())).await.unwrap();
+    turn(&kernel, other, "third").await;
+    worker.run_once(&kernel, IDLE).await.unwrap();
+    assert_eq!(health.borrow().last_success_ms, Some(2 * IDLE));
+    assert_eq!(health.borrow().failure.as_ref().unwrap().since_ms, IDLE + 1);
+    kernel.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -120,6 +206,7 @@ async fn only_completed_visible_evidence_can_change_facts_across_reopen() {
         .unwrap();
     worker.run_once(&kernel, IDLE).await.unwrap();
     assert_eq!(kernel.distilled_through(id).await.unwrap(), failed);
+    assert_eq!(*worker.health().borrow(), DistillationHealth::default());
     assert_eq!(model.request_count(), 0);
     echo.release.notify_one();
     let rows = through_turn(&mut kernel.watch(id, Some(failed)), 2).await;
@@ -199,10 +286,19 @@ async fn failed_or_untrusted_rounds_defer_expiry_until_the_whole_window_commits(
             MemoryConfig::default(),
         )
     };
-    make("anthropic").run_once(&kernel, DECAYED).await.unwrap();
+    let mut untrusted = make("anthropic");
+    untrusted.run_once(&kernel, DECAYED).await.unwrap();
+    assert_eq!(
+        untrusted.health().borrow().failure.as_ref().unwrap().kind,
+        DistillationErrorKind::Route
+    );
     assert_eq!(model.request_count(), 0);
     let mut worker = make("openai");
     worker.run_once(&kernel, DECAYED).await.unwrap();
+    assert_eq!(
+        worker.health().borrow().failure.as_ref().unwrap().kind,
+        DistillationErrorKind::Reply
+    );
     worker.run_once(&kernel, DECAYED + 1).await.unwrap();
     assert_eq!(model.request_count(), 1);
     assert_eq!(kernel.distilled_through(id).await.unwrap(), 0);

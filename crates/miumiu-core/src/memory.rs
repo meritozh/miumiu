@@ -3,16 +3,45 @@ pub mod tools;
 use serde::{Deserialize, Serialize};
 
 /// Whether the daemon distills memories from conversations right now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DistillationState {
-    Active,
+    Active(DistillationHealth),
     /// `memory.distill.enabled` is false.
     Disabled,
     /// No route is trusted with conversation content: neither `llm.routing.memory`
     /// nor `general` goes to the chat model's owner or an owner listed in
     /// `llm.memoryInference.trustedOwners`.
     Unrouted,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DistillationHealth {
+    /// Last committed round whose proposal came from the model.
+    pub last_success_ms: Option<u64>,
+    pub failure: Option<DistillationFailure>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DistillationFailure {
+    /// Monotonic streak identity for the lifetime of the worker.
+    pub since_ms: u64,
+    pub kind: DistillationErrorKind,
+    /// Sessions deferred for retry, possibly zero if listing failed.
+    pub sessions: u32,
+    pub next_retry_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DistillationErrorKind {
+    Service,
+    Rejected,
+    Reply,
+    Route,
+    Storage,
 }
 
 pub const SENSITIVE_ITEM_WITHHELD: &str = "[sensitive item withheld]";

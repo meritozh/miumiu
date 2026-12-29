@@ -1,7 +1,9 @@
 use crate::{Entry, Gate, Gateway, Head, Session, UpdateProjectRequest};
 pub use miumiu_core::alignment::{FactClass as MemoryClass, Scope, Tier};
 use miumiu_core::llm::RouteConfig;
-pub use miumiu_core::memory::DistillationState;
+pub use miumiu_core::memory::{
+    DistillationErrorKind, DistillationFailure, DistillationHealth, DistillationState,
+};
 use miumiu_core::permission::DriverModes;
 pub use miumiu_core::workspace::ProjectRecord;
 use serde::{Deserialize, Serialize};

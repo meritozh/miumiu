@@ -2,7 +2,9 @@
 //! kernel commits all revisions and the watermark in one transaction.
 //! After interruption a fresh worker resumes at the committed sequence.
 use super::{
-    distill::{validate, Change, DistillInput, DistillSource, KnownMemory, MemoryDistiller},
+    distill::{
+        validate, Change, DistillError, DistillInput, DistillSource, KnownMemory, MemoryDistiller,
+    },
     window::Window,
 };
 use crate::{
@@ -16,11 +18,13 @@ use crate::{
 };
 use miumiu_core::{
     alignment::{FactClass, Scope},
+    memory::{DistillationErrorKind, DistillationFailure, DistillationHealth},
     profiles::KNOWLEDGE_MEMORY,
     session::{Seq, SessionId, SessionKind},
 };
 use plugin_config::MemoryConfig;
 use std::{collections::HashMap, sync::Arc, time::Duration};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 const MINUTE: u64 = 60_000;
@@ -35,7 +39,21 @@ struct Retry {
     at: u64,
 }
 
+enum Progress {
+    Distilled,
+    CaughtUp,
+    Waiting,
+}
+
+fn classify(error: &anyhow::Error) -> DistillationErrorKind {
+    error
+        .downcast_ref::<DistillError>()
+        .map_or(DistillationErrorKind::Storage, DistillError::kind)
+}
+
 pub struct MemoryUpkeep {
+    health: watch::Sender<DistillationHealth>,
+    last_streak_since: u64,
     distiller: Arc<dyn MemoryDistiller>,
     tools: Arc<ToolRegistry>,
     config: MemoryConfig,
@@ -45,11 +63,17 @@ pub struct MemoryUpkeep {
 impl MemoryUpkeep {
     pub fn new(router: Arc<LlmRouter>, tools: Arc<ToolRegistry>, config: MemoryConfig) -> Self {
         Self {
+            health: watch::channel(DistillationHealth::default()).0,
+            last_streak_since: 0,
             distiller: router,
             tools,
             config,
             retries: HashMap::new(),
         }
+    }
+
+    pub fn health(&self) -> watch::Receiver<DistillationHealth> {
+        self.health.subscribe()
     }
 
     pub async fn run(mut self, kernel: Arc<Kernel>, stop: CancellationToken) {
@@ -72,7 +96,20 @@ impl MemoryUpkeep {
     }
 
     pub(crate) async fn run_once(&mut self, kernel: &Kernel, now: u64) -> anyhow::Result<()> {
-        let sessions = kernel.sessions().await?;
+        let sessions = match kernel.sessions().await {
+            Ok(sessions) => sessions,
+            Err(error) => {
+                self.publish_health(
+                    now,
+                    false,
+                    Some(DistillationErrorKind::Storage),
+                    Some(now.saturating_add(MINUTE)),
+                );
+                return Err(error.into());
+            }
+        };
+        let mut last_error_kind = None;
+        let mut any_distilled = false;
         let mut retries = HashMap::new();
         for session in sessions.iter().filter(|s| eligible(s)) {
             let id = session.head.spec.id;
@@ -81,20 +118,69 @@ impl MemoryUpkeep {
                 retries.insert(id, pending);
                 continue;
             }
-            if let Err(error) = self.maintain(kernel, session, now).await {
-                let delay = retry.map_or(MINUTE, |r| (r.delay * 2).min(60 * MINUTE));
-                tracing::warn!(session = %id.0, delay_ms = delay, "memory upkeep deferred: {error:#}");
-                retries.insert(
-                    id,
-                    Retry {
-                        delay,
-                        at: now.saturating_add(delay),
-                    },
-                );
+            match self.maintain(kernel, session, now).await {
+                Ok(Progress::Distilled) => any_distilled = true,
+                Ok(Progress::CaughtUp) => {}
+                Ok(Progress::Waiting) => {
+                    if let Some(old) = retry {
+                        retries.insert(id, old);
+                    }
+                }
+                Err(error) => {
+                    last_error_kind = Some(classify(&error));
+                    let delay = retry.map_or(MINUTE, |r| (r.delay * 2).min(60 * MINUTE));
+                    tracing::warn!(session = %id.0, delay_ms = delay, "memory upkeep deferred: {error:#}");
+                    retries.insert(
+                        id,
+                        Retry {
+                            delay,
+                            at: now.saturating_add(delay),
+                        },
+                    );
+                }
             }
         }
         self.retries = retries;
+        let next_retry = self
+            .retries
+            .values()
+            .map(|r| r.at.max(now.saturating_add(MINUTE)))
+            .min();
+        self.publish_health(now, any_distilled, last_error_kind, next_retry);
         Ok(())
+    }
+
+    fn publish_health(
+        &mut self,
+        now: u64,
+        distilled: bool,
+        kind: Option<DistillationErrorKind>,
+        next_retry: Option<u64>,
+    ) {
+        let mut next = self.health.borrow().clone();
+        if distilled {
+            next.last_success_ms = Some(now);
+        }
+        next.failure = next_retry.map(|next_retry_ms| {
+            if next.failure.is_none() {
+                self.last_streak_since = now.max(self.last_streak_since.saturating_add(1));
+            }
+            DistillationFailure {
+                since_ms: self.last_streak_since,
+                kind: kind
+                    .or_else(|| next.failure.as_ref().map(|f| f.kind))
+                    .unwrap_or(DistillationErrorKind::Storage),
+                sessions: self.retries.len() as u32,
+                next_retry_ms,
+            }
+        });
+        self.health.send_if_modified(|current| {
+            if *current == next {
+                return false;
+            }
+            *current = next;
+            true
+        });
     }
 
     async fn maintain(
@@ -102,25 +188,29 @@ impl MemoryUpkeep {
         kernel: &Kernel,
         session: &SessionSummary,
         now: u64,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Progress> {
         let id = session.head.spec.id;
         let idle = now.saturating_sub(session.last_activity_ms);
         let days = self.config.decay_after_days;
         let decayed = days > 0 && idle >= u64::from(days) * DAY;
         let policy = &self.config.distill;
-        if policy.enabled {
+        let (through, distilled) = if policy.enabled {
             let due = decayed || idle >= u64::from(policy.idle_minutes) * MINUTE;
             let min_turns = if due { 0 } else { policy.turns };
-            let through = self.catch_up(kernel, session, min_turns).await?;
-            if through < session.through {
-                return Ok(());
-            }
-        }
-        if decayed {
+            self.catch_up(kernel, session, min_turns).await?
+        } else {
+            (session.through, false)
+        };
+        let caught_up = through >= session.through;
+        if decayed && caught_up {
             // Revalidate activity and outstanding effects inside the tree.
             kernel.expire_session(id, session.version).await?;
         }
-        Ok(())
+        Ok(match (distilled, caught_up) {
+            (true, _) => Progress::Distilled,
+            (false, true) => Progress::CaughtUp,
+            (false, false) => Progress::Waiting,
+        })
     }
 
     async fn catch_up(
@@ -128,7 +218,8 @@ impl MemoryUpkeep {
         kernel: &Kernel,
         session: &SessionSummary,
         mut min_turns: u32,
-    ) -> anyhow::Result<Seq> {
+    ) -> anyhow::Result<(Seq, bool)> {
+        let mut distilled = false;
         let id = session.head.spec.id;
         let mut from = kernel.distilled_through(id).await?;
         for _ in 0..ROUNDS_PER_TICK {
@@ -143,6 +234,7 @@ impl MemoryUpkeep {
             if through <= from {
                 break;
             }
+            let has_records = !window.records.is_empty();
             let changes = self
                 .propose(kernel, window, session.head.spec.project.as_deref())
                 .await?;
@@ -154,10 +246,11 @@ impl MemoryUpkeep {
                     changes,
                 })
                 .await?;
+            distilled |= has_records;
             from = through;
             min_turns = 0;
         }
-        Ok(from)
+        Ok((from, distilled))
     }
 
     async fn propose(

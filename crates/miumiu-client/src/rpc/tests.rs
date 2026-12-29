@@ -383,7 +383,15 @@ fn all_response_payloads() {
         }),
         Response::Blob(vec![255, 0]),
         Response::Memories(crate::MemoryPage {
-            distillation: crate::DistillationState::Active,
+            distillation: crate::DistillationState::Active(crate::DistillationHealth {
+                last_success_ms: Some(100),
+                failure: Some(crate::DistillationFailure {
+                    since_ms: 200,
+                    kind: crate::DistillationErrorKind::Service,
+                    sessions: 2,
+                    next_retry_ms: 60_200,
+                }),
+            }),
             memories: vec![memory.clone()],
             next: None,
         }),

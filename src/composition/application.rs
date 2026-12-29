@@ -19,6 +19,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use miumiu_core::{
+    memory::DistillationHealth,
     permission::{Bound, DriverModes, Reach, RuntimeMode, RuntimeModes},
     profiles::{KNOWLEDGE_MEMORY, KNOWLEDGE_ONTOLOGY, WORKSPACE_READ},
     FeatureSnapshot,
@@ -35,6 +36,7 @@ pub struct Composition {
     _guard: DropGuard,
     paths: RuntimePaths,
     settings: Arc<tokio::sync::watch::Sender<u64>>,
+    distillation_health: tokio::sync::watch::Receiver<DistillationHealth>,
     settings_writer: std::sync::Mutex<()>,
     stop: CancellationToken,
     tasks: TaskTracker,
@@ -90,7 +92,14 @@ impl Composition {
         };
         let (kernel, mcp) = start_kernel(paths, &config, &tools, drivers).await?;
         let stop = kernel.host_token();
+        let upkeep = features.contains_feature_id(KNOWLEDGE_MEMORY).then(|| {
+            MemoryUpkeep::new(router.clone(), tools.clone(), config.memory.clone())
+        });
         let app = Self {
+            distillation_health: upkeep.as_ref().map_or_else(
+                || tokio::sync::watch::channel(DistillationHealth::default()).1,
+                MemoryUpkeep::health,
+            ),
             _guard: stop.clone().drop_guard(),
             paths: paths.clone(),
             settings: Arc::new(tokio::sync::watch::channel(0).0),
@@ -106,11 +115,11 @@ impl Composition {
             skills: skills.packages,
             mcp,
         };
-        app.start_background(tools);
+        app.start_background(tools, upkeep);
         Ok(app)
     }
 
-    fn start_background(&self, tools: Arc<ToolRegistry>) {
+    fn start_background(&self, tools: Arc<ToolRegistry>, upkeep: Option<MemoryUpkeep>) {
         let router = self.router.clone();
         let revisions = self.settings.clone();
         self.spawn(move |stop| settings::keep_models(router, revisions, stop));
@@ -129,8 +138,7 @@ impl Composition {
             let registry = tools.clone();
             self.spawn(move |stop| crate::ontology::run(config, registry, stop));
         }
-        if self.features.contains_feature_id(KNOWLEDGE_MEMORY) {
-            let upkeep = MemoryUpkeep::new(self.router.clone(), tools, self.config.memory.clone());
+        if let Some(upkeep) = upkeep {
             let kernel = self.kernel.clone();
             self.spawn(move |stop| upkeep.run(kernel, stop));
         }
@@ -156,7 +164,7 @@ impl Composition {
         if crate::memory::distill::distill_task(self.registry()).is_none() {
             return DistillationState::Unrouted;
         }
-        DistillationState::Active
+        DistillationState::Active(self.distillation_health.borrow().clone())
     }
 
     pub fn skills(&self) -> &[crate::skills::SkillPackage] {

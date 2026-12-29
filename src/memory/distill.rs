@@ -4,6 +4,7 @@
 use crate::kernel::memory::{MAX_MEMORY_SOURCES, MAX_MEMORY_TEXT_BYTES};
 use async_trait::async_trait;
 use miumiu_core::alignment::{FactClass, Tier};
+use miumiu_core::{memory::DistillationErrorKind, model::ModelError};
 use serde::{Deserialize, Serialize};
 
 use crate::llm::registry::Registry;
@@ -66,9 +67,26 @@ pub(crate) enum DistillError {
     /// No route the distiller may take carries session content to a trusted owner.
     #[error("no trusted route for memory distillation")]
     Untrusted,
-    /// The model call failed or its reply was not the JSON asked for.
-    #[error("memory distillation failed: {0:#}")]
-    Failed(anyhow::Error),
+    #[error("memory model call failed: {0:#}")]
+    Model(anyhow::Error),
+    #[error("invalid memory distillation reply: {0:#}")]
+    Reply(anyhow::Error),
+}
+
+impl DistillError {
+    pub(super) fn kind(&self) -> DistillationErrorKind {
+        use DistillationErrorKind::*;
+        match self {
+            Self::Untrusted => Route,
+            Self::Reply(_) => Reply,
+            Self::Model(error) => match error.downcast_ref::<ModelError>() {
+                Some(e) if e.is_transient() => Service,
+                Some(ModelError::Protocol(_)) => Service,
+                Some(ModelError::Http { .. } | ModelError::InvalidRequest(_)) => Rejected,
+                _ => Route,
+            },
+        }
+    }
 }
 
 /// Proposes memory changes for a window. The LLM implementation makes one
@@ -211,9 +229,9 @@ impl MemoryDistiller for LlmRouter {
     async fn propose(&self, input: &DistillInput) -> Result<Vec<ProposedChange>, DistillError> {
         let task = distill_task(self.registry()).ok_or(DistillError::Untrusted)?;
         let reply = self.trusted_completion(request(input, task)).await
-            .map_err(DistillError::Failed)?
+            .map_err(DistillError::Model)?
             .ok_or(DistillError::Untrusted)?;
-        parse_reply(&reply.content.unwrap_or_default()).map_err(DistillError::Failed)
+        parse_reply(&reply.content.unwrap_or_default()).map_err(DistillError::Reply)
     }
 }
 
@@ -346,6 +364,26 @@ fn sources_of(input: &DistillInput, class: FactClass, numbers: &[usize]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_distillation_errors_without_reading_messages() {
+        use DistillationErrorKind::*;
+        let http = |status| ModelError::Http { status, message: String::new(), retry_after_ms: None };
+        for (error, kind) in [
+            (http(429), Service),
+            (http(403), Rejected),
+            (ModelError::Transport(String::new()), Service),
+            (ModelError::Stream(String::new()), Service),
+            (ModelError::Protocol(String::new()), Service),
+            (ModelError::InvalidRequest(String::new()), Rejected),
+        ] {
+            assert_eq!(DistillError::Model(error.into()).kind(), kind);
+        }
+        assert_eq!(DistillError::Untrusted.kind(), Route);
+        assert_eq!(DistillError::Model(anyhow::anyhow!("connect")).kind(), Route);
+        assert_eq!(DistillError::Reply(anyhow::anyhow!("parse")).kind(), Reply);
+    }
+
     use crate::llm::magpie::{fixture_model, Upstream};
 
     #[test]

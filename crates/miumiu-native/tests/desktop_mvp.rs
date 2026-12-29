@@ -284,7 +284,7 @@ impl Peer {
                 Response::WorkspaceFiles(wire::WorkspaceFiles { files })
             }
             Request::ListMemories(_) => Response::Memories(decode(
-                &json!({"memories":self.memory,"next":null,"distillation":"active"}),
+                &json!({"memories":self.memory,"next":null,"distillation":{"active":{"lastSuccessMs":null,"failure":null}}}),
             )),
             Request::ForgetMemory { body, .. } => {
                 self.record("forget", json!(body));

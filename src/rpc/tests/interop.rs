@@ -311,10 +311,10 @@ async fn memory_operations_publish_inbox_hints_and_preserve_revision_conflicts()
         ..Default::default()
     };
     let page = b.memories(&q).await.unwrap();
-    assert_eq!(
+    assert!(matches!(
         page.distillation,
-        miumiu_core::memory::DistillationState::Active
-    );
+        miumiu_core::memory::DistillationState::Active(_)
+    ));
     assert_eq!(page.memories[0].id, first.id);
     q.after = page.next;
     assert_eq!(b.memories(&q).await.unwrap().memories[0].id, other.id);
