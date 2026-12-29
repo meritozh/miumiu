@@ -1090,7 +1090,7 @@ export async function refreshCandidates() {
 
 export async function changeAgent(id: string) {
   const session = activeSession();
-  if (session?.head.agent === id) return;
+  if ((session?.head.agent ?? "builtin") === id) return;
   await withErrorToast(() => openBranch(session, id === "builtin" ? { kind: "builtin" } : { kind: "external", profile: id }));
 }
 
@@ -1106,7 +1106,16 @@ export async function setModelAndEffort(
   }
   if (session.head.agent !== "builtin") return;
   const current = session.head.route;
-  if (current?.model === model && current.reasoningEffort === route.reasoningEffort) return;
+  const saved = chatRoute();
+  const followsCurrentDefault =
+    current?.binding === "default" &&
+    saved?.model === current.model &&
+    (saved.reasoningEffort ?? null) === current.reasoningEffort;
+  if (
+    current?.model === model &&
+    current.reasoningEffort === route.reasoningEffort &&
+    (current.binding === "pinned" || followsCurrentDefault)
+  ) return;
   await withErrorToast(() => openBranch(session, { kind: "pinned", ...route }));
 }
 

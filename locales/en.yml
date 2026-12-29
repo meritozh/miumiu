@@ -261,7 +261,7 @@ settings:
     browseA11y: "Browse default workspace"
   route:
     effort: "Default reasoning effort"
-    affected: "Changing the default affects %{count} open chats (%{running} running or stopping). Open a new chat or branch to continue."
+    affected: "Changing the default affects open chats: %{count} (%{running} running or stopping). Open a new chat or branch to continue."
     none: "No default model configured yet."
     active: "Active model · %{model}"
     activeWithEffort: "Active model · %{model} (%{effort})"

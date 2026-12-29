@@ -50,7 +50,7 @@ export function SettingsView() {
   const routeDirty = () => {
     const saved = settingsSnapshot()?.chatRoute;
     return draft.model() !== (saved?.model ?? "") ||
-      (levels().length > 0 && effort() !== (saved?.reasoningEffort ?? null));
+      (levels().length > 0 && chosenEffort() !== (saved?.reasoningEffort ?? null));
   };
   const saving = signal(false);
   const saved = signal(false);

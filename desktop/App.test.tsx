@@ -282,9 +282,7 @@ function createNativeStubs(opts: StubOptions) {
         },
         "MiuMiuNative.withdrawInput": (_id: string, id: string) => {
           withdrawals.push(id);
-          const initial = opts.bootstrapChatRoute !== undefined ? opts.bootstrapChatRoute : route;
-  first.head.route = initial ? { binding: "default", model: initial.model, reasoningEffort: opts.bootstrapChatRoute?.reasoningEffort ?? null } : null;
-  first.pending = first.pending.filter(x => x !== id);
+          first.pending = first.pending.filter(x => x !== id);
           return "null";
         },
         "MiuMiuNative.stopTurn": (id: string) => { stopped.push(id); return "null"; },
@@ -455,12 +453,44 @@ test("Settings saves effort alone and warns about matching default sessions", as
   expect(app.shows("id:settings-route-affected")).toBe(false);
   await app.press("id:settings-effort-xhigh");
   await app.waitFor("id:settings-route-affected");
-  expect(app.texts().join(" ")).toContain("2 open chats (1 running or stopping)");
+  expect(app.texts().join(" ")).toContain("open chats: 2 (1 running or stopping)");
   await app.press("id:save-settings-btn");
   await app.waitFor("Settings saved.");
   expect(stubs.getSettingsUpdates()[0].chatRoute).toEqual({ model: "gpt-4.1", reasoningEffort: "xhigh" });
   await app.press("id:settings-back-btn");
   await app.waitFor("High");
+  // Re-picking the stale default session's model/effort branches into a working pinned session.
+  await app.press("id:model-picker-btn");
+  await app.press("id:effort-high");
+  await app.waitFor("id:session-row-fork-1");
+  expect(stubs.opened).toEqual([{
+    fork: { session: "sess-1", at: null },
+    options: {
+      projectId: null,
+      agent: { kind: "pinned", model: "gpt-4.1", reasoningEffort: "high" },
+      mode: { runtime: "approval-required", interaction: "default" },
+    },
+  }]);
+});
+
+test("pre-send model pick drops unsupported effort and survives builtin harness re-pick", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false, onlineWithoutRoute: true });
+  await app.waitFor("id:model-picker-btn");
+  await app.press("id:model-picker-btn");
+  await app.press("id:model-option-gpt-4.1");
+  await app.press("id:model-picker-btn");
+  await app.press("id:effort-high");
+  await app.waitFor("High");
+  await app.press("id:model-picker-btn");
+  await app.press("id:model-option-gpt-4o");
+  await app.press("id:harness-picker-btn");
+  await app.press("id:harness-option-builtin");
+  await app.type("id:composer-input", "hello");
+  await app.press("id:send-btn");
+  await app.waitFor("id:session-row-fork-1");
+  expect(stubs.opened).toEqual([{
+    options: { projectId: null, agent: { kind: "pinned", model: "gpt-4o", reasoningEffort: null } },
+  }]);
 });
 
 test("onboarding skip enters workspace and lets user connect Magpie in settings", async () => {

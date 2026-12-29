@@ -53,7 +53,11 @@ export function Composer() {
     composerText().trim().length > 0 || pendingAttachments().length > 0;
 
   const handleSelectModel = (m: ModelInfo) => {
-    void setModelAndEffort(m.id, composerRoute()?.reasoningEffort ?? null);
+    const currentEffort = composerRoute()?.reasoningEffort ?? null;
+    const nextEffort = !activeSession() && currentEffort && !m.reasoning.includes(currentEffort)
+      ? null
+      : currentEffort;
+    void setModelAndEffort(m.id, nextEffort);
   };
 
   const handleSelectEffort = (effort: ReasoningEffort) => {
