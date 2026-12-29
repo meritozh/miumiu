@@ -3,15 +3,15 @@ import { dispatch } from "../commands/registry";
 import { batch, effect, signal, View } from "nsh";
 import { t } from "nsh/i18n";
 import {
-  activeGates,
+  gateReveal,
   isStreamingActive,
-  openPendingSession,
+  openNextGate,
   showChat,
   pendingGateCount,
   sessionQueue,
   settingsOpen,
 } from "../store";
-import { type AttentionTarget, revealAttention } from "./attention";
+import { cancelGateReveal, revealGate, revealQueue } from "./attention";
 import { Button } from "./ui";
 
 function Action(props: { id: string; label: string; onPress: () => void }) {
@@ -27,24 +27,20 @@ function Action(props: { id: string; label: string; onPress: () => void }) {
 }
 
 export function AttentionStrip() {
-  // Reveal only after the requested chat and its cards have mounted.
-  const request = signal<{ kind: AttentionTarget } | null>(null);
   effect(() => {
-    const target = request();
-    if (target) revealAttention(target.kind);
+    const req = gateReveal();
+    if (req) revealGate(req.key);
+    else cancelGateReveal();
   });
 
-  const show = (kind: AttentionTarget) => {
-    batch(() => {
-      // Reveal the waiting card without moving keyboard focus to the composer.
-      if (kind === "inbox" && !activeGates().length) {
-        if (!openPendingSession()) showChat();
-      } else {
-        showChat();
-      }
-      request.set({ kind });
-    });
-  };
+  const queueReveal = signal(0);
+  effect(() => {
+    if (queueReveal()) revealQueue();
+  });
+  const showQueue = () => batch(() => {
+    showChat();
+    queueReveal.update(n => n + 1);
+  });
 
   return (
     <View class="flex-row flex-wrap items-center gap-1 px-3 pb-1 border-b border-border">
@@ -52,14 +48,14 @@ export function AttentionStrip() {
         <Action
           id="attention-inbox"
           label={t("attention.inbox", { count: pendingGateCount() })}
-          onPress={() => show("inbox")}
+          onPress={() => { if (!openNextGate()) showChat(); }}
         />
       </If>
       <If when={sessionQueue().length > 0}>
         <Action
           id="attention-queue"
           label={t("attention.queue", { count: sessionQueue().length })}
-          onPress={() => show("queue")}
+          onPress={showQueue}
         />
       </If>
       <View class="flex-1" />

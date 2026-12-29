@@ -1,3 +1,4 @@
+import { gateKey, nextRequest, resolveGate, triage, type GateLocator } from "./inboxTriage";
 import { layoutPersistence } from "./layout/persistence";
 import { defaultLayout, openPanel, togglePanel, visible, type LayoutDoc } from "./layout/doc";
 import { batch, computed, linkedSignal, locale, setColorScheme, signal } from "nsh";
@@ -172,7 +173,9 @@ export const copiedId = signal<string | null>(null);
 export const workspaceFiles = signal<string[]>([]);
 export const workspaceFileQuery = signal("");
 
-const gates = signal<Gate[]>([]);
+const inbox = signal<{ era: string | null; gates: Gate[] }>({ era: null, gates: [] });
+export const gateReveal = signal<{ key: string } | null>(null);
+export const inboxTriage = computed(() => triage(inbox().era, inbox().gates, sessions(), projects()));
 export const answering = signal<Record<string, boolean>>({});
 export const runtimeModes = signal<Mode["runtime"][]>([]);
 export const candidates = signal<{ id: string }[]>([]);
@@ -249,12 +252,12 @@ export const isStreamingActive = computed(() => {
   return state === "running" || state === "stopping";
 });
 
-export const activeGates = computed(() => gates().filter(g => g.root === activeSessionId()));
+export const activeGates = computed(() => inbox().gates.filter(g => g.root === activeSessionId()));
 export const sessionQueue = computed(() => activeSession()?.pending ?? []);
-export const pendingGateCount = computed(() => gates().length);
+export const pendingGateCount = computed(() => inbox().gates.length);
 export const pendingBySession = computed(() => {
   const counts: Record<string, number> = {};
-  for (const gate of gates()) counts[gate.root] = (counts[gate.root] ?? 0) + 1;
+  for (const gate of inbox().gates) counts[gate.root] = (counts[gate.root] ?? 0) + 1;
   return counts;
 });
 
@@ -576,7 +579,7 @@ function watchInbox() {
   stopInbox = bridge.watchInbox(async frame => {
     if (generation !== inboxGeneration) return;
     if ("type" in frame) return showError(frame.message);
-    gates.update(current => openGates(current, frame));
+    inbox.update(current => ({ era: frame.era, gates: openGates(current.gates, frame) }));
     try {
       await refreshHints(frame, previous);
       previous = frame.data.hints;
@@ -587,11 +590,25 @@ function watchInbox() {
   });
 }
 
-export function openPendingSession(): boolean {
-  const gate = gates().find(g => g.root !== activeSessionId()) ?? gates()[0];
-  if (!gate) return false;
-  void selectSession(gate.root);
+export function openGate(loc: GateLocator): boolean {
+  const { era, gates } = inbox();
+  const gate = resolveGate(era, gates, loc);
+  if (!gate) {
+    gateReveal.set(null);
+    showError(t("inbox.stale"));
+    return false;
+  }
+  batch(() => {
+    if (loc.root === activeSessionId()) showChat();
+    else selectSession(loc.root);
+    gateReveal.set({ key: gateKey(gate) });
+  });
   return true;
+}
+
+export function openNextGate(): boolean {
+  const loc = nextRequest(inboxTriage(), activeSessionId());
+  return loc ? openGate(loc) : false;
 }
 
 export async function submitGate(gate: Gate, command: GateCommand) {
@@ -605,7 +622,8 @@ export async function submitGate(gate: Gate, command: GateCommand) {
     showError(t("inbox.changed"));
     // A different owner won. Ask for a new authoritative snapshot, never
     // retry the old choice against a new revision.
-    gates.set([]);
+    inbox.set({ era: null, gates: [] });
+    gateReveal.set(null);
     watchInbox();
   } finally {
     answering.update(prev => {
@@ -689,7 +707,8 @@ async function start(open: () => Promise<CoreStatus>, progress: "loading" | "res
     }
     restartRequired.set(false);
     toastError.set(null);
-    gates.set([]);
+    inbox.set({ era: null, gates: [] });
+    gateReveal.set(null);
     const launch = await bridge.getLaunchState();
     if (current !== lifecycle) return;
     applyAppearance(launch.appearance);

@@ -127,6 +127,7 @@ sidebar:
     edit: "Edit project %{name}"
 
 inbox:
+  stale: "This request has already changed."
   approval: "Approval requested"
   question: "Question"
   reply: "Send answer"

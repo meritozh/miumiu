@@ -1,21 +1,42 @@
 import { cleanup, type ViewRef } from "nsh";
 
-export type AttentionTarget = "inbox" | "queue";
+const queue = new Set<ViewRef>();
+const gateNodes = new Map<string, ViewRef>();
+let pendingGateKey: string | null = null;
 
-// Chat can already be open, or mount during navigation. Keep only mounted
-// targets and reveal the first waiting item after NSH applies the route.
-const targets: Record<AttentionTarget, Set<ViewRef>> = {
-  inbox: new Set(),
-  queue: new Set(),
-};
-
-export function attentionTarget(kind: AttentionTarget) {
+export function queueTarget() {
   return (node: ViewRef) => {
-    targets[kind].add(node);
-    cleanup(() => targets[kind].delete(node));
+    queue.add(node);
+    cleanup(() => queue.delete(node));
   };
 }
 
-export function revealAttention(kind: AttentionTarget) {
-  targets[kind].values().next().value?.reveal({ animated: false });
+export function revealQueue() {
+  cancelGateReveal();
+  queue.values().next().value?.reveal({ animated: false });
+}
+
+export function cancelGateReveal() {
+  pendingGateKey = null;
+}
+
+export function gateTarget(key: string) {
+  return (node: ViewRef) => {
+    gateNodes.set(key, node);
+    cleanup(() => {
+      if (gateNodes.get(key) === node) gateNodes.delete(key);
+    });
+    if (pendingGateKey !== key) return;
+    pendingGateKey = null;
+    // Wait for layout when navigation mounts the requested card.
+    setTimeout(() => {
+      if (gateNodes.get(key) === node) node.reveal({ animated: false });
+    }, 0);
+  };
+}
+
+export function revealGate(key: string) {
+  const node = gateNodes.get(key);
+  pendingGateKey = node ? null : key;
+  node?.reveal({ animated: false });
 }

@@ -6,7 +6,7 @@ import {
   attentionSectionList,
   chatsExpanded,
   isProjectExpanded,
-  openPendingSession,
+  openNextGate,
   sessionAttention,
   pendingGateCount,
   projectModal,
@@ -261,7 +261,7 @@ export function Sidebar(props: { memoriesEnabled: boolean; toggleMemories: () =>
             role="button"
             accessibilityLabel={t("sidebar.pendingA11y", { count: pendingGateCount() })}
             class="flex-row items-center justify-between rounded-lg px-2.5 py-2 hover:bg-sidebar-accent active:bg-sidebar-accent"
-            onPress={() => void openPendingSession()}
+            onPress={() => void openNextGate()}
           >
             <Text class="text-[13px] font-medium text-sidebar-foreground">{t("sidebar.pending")}</Text>
             <Text testID="sidebar-pending-count" class="text-[12px] font-semibold text-primary">

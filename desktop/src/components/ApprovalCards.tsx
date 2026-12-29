@@ -1,7 +1,8 @@
+import { gateKey } from "../inboxTriage";
 import { signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
-import { attentionTarget } from "./attention";
+import { gateTarget } from "./attention";
 import { activeGates, answering, submitGate } from "../store";
 import type { ApprovalDecision, Gate } from "../watch";
 import { ReconcileCard } from "./ReconcileCard";
@@ -51,9 +52,9 @@ function GateCard(props: { gate: Gate }) {
 
 export function ApprovalCards() {
   return (
-    <Each of={activeGates()} key={g => `${g.id}:${g.revision}`}>
+    <Each of={activeGates()} key={gateKey}>
       {gate => (
-        <View ref={attentionTarget("inbox")} class="gap-1 w-full">
+        <View ref={gateTarget(gateKey(gate()))} class="gap-1 w-full">
           <If when={gate().root !== gate().session}>
             <Text class="text-[12px] text-muted-foreground">{t("inbox.child", { id: gate().session })}</Text>
           </If>

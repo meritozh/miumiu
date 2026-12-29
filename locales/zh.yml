@@ -127,6 +127,7 @@ sidebar:
     edit: "编辑项目 %{name}"
 
 inbox:
+  stale: "这条请求已变化。"
   approval: "请求审批"
   question: "提问"
   reply: "发送回答"
