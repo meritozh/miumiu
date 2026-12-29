@@ -51,7 +51,7 @@ export interface Gate {
     | { kind: "confirmEffect"; claim: string; call: string };
 }
 
-type Outcome = "completed" | "interrupted" | "cancelled" | { failed: string } | { faulted: string };
+export type Outcome = "completed" | "interrupted" | "cancelled" | { failed: string } | { faulted: string };
 type Part = { kind: "text"; text: string } | ({ kind: "media" } & SessionImage);
 type ModelItem =
   | { kind: "text"; text: string }

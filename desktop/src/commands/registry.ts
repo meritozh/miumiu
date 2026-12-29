@@ -2,7 +2,7 @@ import { cleanup, type ViewRef, keymap, signal, untracked, type KeymapSection } 
 import { t } from "nsh/i18n";
 import { available } from "../panels/registry";
 import {
-  cancelActiveRun, grantedFeatures, createNewChat, isStreamingActive, memoriesOpen,
+  cancelActiveRun, closeSettings, grantedFeatures, createNewChat, isStreamingActive, memoriesOpen,
   resetLayout, saveSettingsPatch, settingsOpen, settingsSnapshot, showChat,
   showError, toggleInspector, toggleMemoriesPanel, toggleSidebar,
 } from "../store";
@@ -25,8 +25,8 @@ function focusChat() {
 }
 
 function openMemories() {
-  settingsOpen.set(false);
   if (!memoriesOpen()) toggleMemoriesPanel();
+  closeSettings();
 }
 
 async function clearCustomKeymap() {
@@ -42,7 +42,7 @@ export const COMMANDS = [
   { id: "miumiu::CloseMemories", titleKey: "commands.closeMemories", run: toggleMemoriesPanel,
     enabled: () => !settingsOpen() && memoriesOpen() },
   { id: "miumiu::OpenSettings", titleKey: "chat.empty.openSettings", run: () => settingsOpen.set(true), enabled: () => !settingsOpen() },
-  { id: "miumiu::CloseSettings", titleKey: "commands.closeSettings", run: () => settingsOpen.set(false), enabled: settingsOpen },
+  { id: "miumiu::CloseSettings", titleKey: "commands.closeSettings", run: closeSettings, enabled: settingsOpen },
   { id: "miumiu::NewSession", titleKey: "topBar.newChat", run: createNewChat },
   { id: "miumiu::Stop", titleKey: "composer.stop", run: cancelActiveRun, enabled: isStreamingActive },
   { id: "miumiu::OpenPalette", titleKey: "commands.palette", run: () => paletteOpen.set(true) },

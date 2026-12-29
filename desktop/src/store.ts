@@ -3,6 +3,9 @@ import { defaultLayout, openPanel, togglePanel, visible, type LayoutDoc } from "
 import { batch, computed, linkedSignal, locale, setColorScheme, signal } from "nsh";
 import { setLocale, t } from "nsh/i18n";
 import { bridge, type Agent, type CoreStatus, type Options } from "./bridge";
+import {
+  attentionOf, attentionSections, markSeen, reconcileSeen, type SeenTurns, type SessionAttention,
+} from "./sessionAttention";
 import { rpcCode } from "./daemonError";
 import {
   displayTurns, openGates, type Entry, type Gate, type GateCommand, type Hints, type InboxFrame,
@@ -122,6 +125,7 @@ function adoptLayout(next: LayoutDoc): void {
   const loadMemory = !memoriesOpen() && visible(next, "memories");
   const loadFiles = !inspectorOpen() && visible(next, "inspector");
   layout.set(next);
+  markReading();
   if (loadMemory) void loadMemories();
   if (loadFiles) void refreshWorkspaceFiles();
 }
@@ -132,8 +136,13 @@ export function resetLayout(): void {
   persistence.reset();
 }
 
-export function showChat(): void {
+export function closeSettings(): void {
   settingsOpen.set(false);
+  markReading();
+}
+
+export function showChat(): void {
+  closeSettings();
   changeLayout(openPanel(layout(), "chat", grantedFeatures()));
 }
 
@@ -242,6 +251,25 @@ export const pendingBySession = computed(() => {
   for (const gate of gates()) counts[gate.root] = (counts[gate.root] ?? 0) + 1;
   return counts;
 });
+
+const seenTurns = signal<SeenTurns>({});
+const readingId = () => !settingsOpen() && chatOpen() ? activeSessionId() : null;
+
+function markReading(): void {
+  const id = readingId();
+  const row = id && sessions().find(s => s.head.id === id);
+  if (row) seenTurns.update(prev => markSeen(prev, row));
+}
+
+export const sessionAttention = computed<Record<string, SessionAttention>>(() => {
+  const counts = pendingBySession();
+  const seen = seenTurns();
+  return Object.fromEntries(sessions().map(s => {
+    const id = s.head.id;
+    return [id, attentionOf(s, counts[id] ?? 0, seen[id])];
+  }));
+});
+export const attentionSectionList = computed(() => attentionSections(sessions(), pendingBySession(), seenTurns()));
 
 export const sessionArtifacts = computed<ArtifactRef[]>(() => {
   const out: ArtifactRef[] = [];
@@ -455,6 +483,7 @@ function follow(id: string | null) {
   imageLoadingPaths.clear();
   batch(() => {
     activeSessionId.set(id);
+    markReading();
     turns.set([]);
     olderBefore.set(null);
     streamingText.set("");
@@ -486,7 +515,11 @@ function roots(rows: Session[]) {
 function adoptSessions(rows: Session[], initial = false) {
   const current = activeSessionId();
   const wasExpired = activeSessionExpired();
-  sessions.set(roots(rows));
+  batch(() => {
+    const next = roots(rows);
+    sessions.set(next);
+    seenTurns.update(prev => reconcileSeen(prev, next, readingId()));
+  });
   if (initial || (current && !activeSession())) {
     follow(sessions().find(s => !s.expiredAtMs)?.head.id ?? null);
   } else if (wasExpired !== activeSessionExpired()) {
@@ -690,7 +723,7 @@ async function connectAndLoadWorkspace(current: number): Promise<void> {
   dataRoot.set(bootstrap.dataRoot);
   projects.set(sortProjects(bootstrap.projects));
   adoptSessions(bootstrap.sessions, true);
-  settingsOpen.set(false);
+  closeSettings();
   watchInbox();
   phase.set("ready");
 }
@@ -722,8 +755,8 @@ export const completeOnboarding = (input: SubmitSetupRequest) =>
 export const skipOnboarding = () => finishOnboarding(bridge.skipSetup);
 
 export function selectSession(id: string) {
-  showChat();
   follow(id);
+  showChat();
 }
 
 async function openChat(...args: Parameters<typeof bridge.openSession>) {
@@ -743,8 +776,8 @@ function newChatOptions(extra: Partial<Options> = {}): Options {
 
 export async function createNewChat(projectId?: string | null): Promise<void> {
   if (!(activeSession() ? chatRoute() : composerRoute()) && !projectId) {
-    showChat();
     follow(null);
+    showChat();
     return;
   }
   await withErrorToast(async () => {
