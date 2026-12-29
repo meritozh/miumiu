@@ -74,6 +74,7 @@ mod tests {
         assert!(frozen.contains(&format!("Workspace: {}", cwd.display())));
         assert!(frozen.contains("Be precise") && frozen.contains("Use local sources"));
         assert!(frozen.contains("web_search") && frozen.contains("Demo: Check citations"));
+        assert!(frozen.contains("opening memory card") && frozen.contains("call recall"));
         assert!(frozen.contains("recalled memories"));
         for omitted in [
             "private body",
@@ -87,7 +88,7 @@ mod tests {
         let limited = prompts.system(&FeatureSnapshot::default(), cwd, Some(&project));
         assert!(limited.contains("Be precise") && limited.contains("Changed instructions"));
         assert!(!frozen.contains("Changed instructions"));
-        for omitted in ["web_search", "Demo", "skill_read", "recalled memories"] {
+        for omitted in ["web_search", "Demo", "skill_read", "call recall", "recalled memories"] {
             assert!(!limited.contains(omitted));
         }
         let empty = SessionPrompts::new(&[], &[])
