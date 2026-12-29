@@ -427,3 +427,31 @@ async fn spaiware_tool_instructions_cannot_become_owner_facts_cards_or_recall_re
     assert!(!chat_model.requests()[2].system.as_deref().unwrap().contains("cobalt"));
     kernel.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn partial_multi_round_commit_preserves_last_success_ms() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = "界".repeat(3000);
+    let chat_model = MockModel::from_stream_turns((0..4).map(|_| vec![Mock::text(&text)]));
+    let kernel = Kernel::start(
+        mmdb::Store::create(dir.path().join("store")).unwrap(),
+        drivers(dir.path(), chat_model),
+    )
+    .unwrap();
+    let id = kernel.open(chat(dir.path())).await.unwrap();
+    for i in 0..4 {
+        turn(&kernel, id, &format!("{i}{text}")).await;
+    }
+    // Round 1 commits a real model distillation; round 2 fails with invalid reply.
+    let model = MockModel::from_stream_turns([vec![Mock::text(EMPTY)], vec![Mock::text("invalid")]]);
+    let mut cfg = MemoryConfig::default();
+    cfg.distill.turns = 4;
+    let mut upkeep = MemoryUpkeep::new(router(model, "openai"), Arc::new(ToolRegistry::new()), cfg);
+    upkeep.run_once(&kernel, IDLE).await.unwrap();
+    let health = upkeep.health().borrow().clone();
+    assert_eq!(health.last_success_ms, Some(IDLE));
+    let failure = health.failure.expect("round 2 failure recorded");
+    assert_eq!(failure.kind, DistillationErrorKind::Reply);
+    assert_eq!(failure.sessions, 1);
+    kernel.shutdown().await.unwrap();
+}

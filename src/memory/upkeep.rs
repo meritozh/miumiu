@@ -11,19 +11,24 @@ use crate::{
     kernel::{
         memory::{Distillation, DistilledChange, Memory},
         ports::{Clock, SystemClock},
-        Kernel, SessionSummary,
+        Error as KernelError, Kernel, SessionSummary,
     },
     llm::router::LlmRouter,
     tools::registry::ToolRegistry,
 };
 use miumiu_core::{
     alignment::{FactClass, Scope},
+    decide::Rejection,
     memory::{DistillationErrorKind, DistillationFailure, DistillationHealth},
     profiles::KNOWLEDGE_MEMORY,
     session::{Seq, SessionId, SessionKind},
 };
 use plugin_config::MemoryConfig;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -49,6 +54,13 @@ fn classify(error: &anyhow::Error) -> DistillationErrorKind {
     error
         .downcast_ref::<DistillError>()
         .map_or(DistillationErrorKind::Storage, DistillError::kind)
+}
+
+fn is_benign_race(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<KernelError>(),
+        Some(KernelError::NotFound | KernelError::Rejected(Rejection::Stale | Rejection::Busy))
+    )
 }
 
 pub struct MemoryUpkeep {
@@ -108,29 +120,37 @@ impl MemoryUpkeep {
                 return Err(error.into());
             }
         };
+        let eligible_sessions: Vec<&SessionSummary> =
+            sessions.iter().filter(|s| eligible(s)).collect();
+        let eligible_ids: HashSet<SessionId> =
+            eligible_sessions.iter().map(|s| s.head.spec.id).collect();
+        self.retries.retain(|id, _| eligible_ids.contains(id));
+
         let mut last_error_kind = None;
-        let mut any_distilled = false;
-        let mut retries = HashMap::new();
-        for session in sessions.iter().filter(|s| eligible(s)) {
+        for session in eligible_sessions {
             let id = session.head.spec.id;
-            let retry = self.retries.remove(&id);
-            if let Some(pending) = retry.filter(|r| r.at > now) {
-                retries.insert(id, pending);
+            if self.retries.get(&id).is_some_and(|r| r.at > now) {
                 continue;
             }
-            match self.maintain(kernel, session, now).await {
-                Ok(Progress::Distilled) => any_distilled = true,
-                Ok(Progress::CaughtUp) => {}
+            let retry = self.retries.remove(&id);
+            let mut distilled = false;
+            match self.maintain(kernel, session, now, &mut distilled).await {
+                Ok(Progress::Distilled | Progress::CaughtUp) => {}
                 Ok(Progress::Waiting) => {
                     if let Some(old) = retry {
-                        retries.insert(id, old);
+                        self.retries.insert(id, old);
+                    }
+                }
+                Err(error) if is_benign_race(&error) => {
+                    if let Some(old) = retry {
+                        self.retries.insert(id, old);
                     }
                 }
                 Err(error) => {
                     last_error_kind = Some(classify(&error));
                     let delay = retry.map_or(MINUTE, |r| (r.delay * 2).min(60 * MINUTE));
                     tracing::warn!(session = %id.0, delay_ms = delay, "memory upkeep deferred: {error:#}");
-                    retries.insert(
+                    self.retries.insert(
                         id,
                         Retry {
                             delay,
@@ -139,15 +159,24 @@ impl MemoryUpkeep {
                     );
                 }
             }
+            self.publish_current(now, distilled, last_error_kind);
         }
-        self.retries = retries;
+        self.publish_current(now, false, last_error_kind);
+        Ok(())
+    }
+
+    fn publish_current(
+        &mut self,
+        now: u64,
+        distilled: bool,
+        kind: Option<DistillationErrorKind>,
+    ) {
         let next_retry = self
             .retries
             .values()
             .map(|r| r.at.max(now.saturating_add(MINUTE)))
             .min();
-        self.publish_health(now, any_distilled, last_error_kind, next_retry);
-        Ok(())
+        self.publish_health(now, distilled, kind, next_retry);
     }
 
     fn publish_health(
@@ -188,25 +217,34 @@ impl MemoryUpkeep {
         kernel: &Kernel,
         session: &SessionSummary,
         now: u64,
+        distilled: &mut bool,
     ) -> anyhow::Result<Progress> {
         let id = session.head.spec.id;
         let idle = now.saturating_sub(session.last_activity_ms);
         let days = self.config.decay_after_days;
         let decayed = days > 0 && idle >= u64::from(days) * DAY;
         let policy = &self.config.distill;
-        let (through, distilled) = if policy.enabled {
+        let through = if policy.enabled {
             let due = decayed || idle >= u64::from(policy.idle_minutes) * MINUTE;
             let min_turns = if due { 0 } else { policy.turns };
-            self.catch_up(kernel, session, min_turns).await?
+            self.catch_up(kernel, session, min_turns, distilled).await?
         } else {
-            (session.through, false)
+            session.through
         };
         let caught_up = through >= session.through;
         if decayed && caught_up {
             // Revalidate activity and outstanding effects inside the tree.
-            kernel.expire_session(id, session.version).await?;
+            // Session expiry is separate from memory distillation health.
+            if let Err(error) = kernel.expire_session(id, session.version).await {
+                if !matches!(
+                    error,
+                    KernelError::NotFound | KernelError::Rejected(Rejection::Stale | Rejection::Busy)
+                ) {
+                    tracing::warn!(session = %id.0, "session expiry deferred: {error:#}");
+                }
+            }
         }
-        Ok(match (distilled, caught_up) {
+        Ok(match (*distilled, caught_up) {
             (true, _) => Progress::Distilled,
             (false, true) => Progress::CaughtUp,
             (false, false) => Progress::Waiting,
@@ -218,8 +256,8 @@ impl MemoryUpkeep {
         kernel: &Kernel,
         session: &SessionSummary,
         mut min_turns: u32,
-    ) -> anyhow::Result<(Seq, bool)> {
-        let mut distilled = false;
+        distilled: &mut bool,
+    ) -> anyhow::Result<Seq> {
         let id = session.head.spec.id;
         let mut from = kernel.distilled_through(id).await?;
         for _ in 0..ROUNDS_PER_TICK {
@@ -246,11 +284,11 @@ impl MemoryUpkeep {
                     changes,
                 })
                 .await?;
-            distilled |= has_records;
+            *distilled |= has_records;
             from = through;
             min_turns = 0;
         }
-        Ok((from, distilled))
+        Ok(from)
     }
 
     async fn propose(
