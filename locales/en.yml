@@ -127,6 +127,10 @@ sidebar:
     edit: "Edit project %{name}"
 
 inbox:
+  triage:
+    requests: "Requests"
+    verify: "Needs verification"
+    a11y: "Open request: %{title}"
   stale: "This request has already changed."
   approval: "Approval requested"
   question: "Question"
@@ -360,6 +364,7 @@ purge:
   purging: "Purging…"
 
 commands:
+  inbox: "Open Inbox"
   menu: "Commands"
   palette: "Open command palette"
   placeholder: "Search commands…"

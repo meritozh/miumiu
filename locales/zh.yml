@@ -127,6 +127,10 @@ sidebar:
     edit: "编辑项目 %{name}"
 
 inbox:
+  triage:
+    requests: "请求"
+    verify: "待核对"
+    a11y: "打开请求：%{title}"
   stale: "这条请求已变化。"
   approval: "请求审批"
   question: "提问"
@@ -360,6 +364,7 @@ purge:
   purging: "正在清除…"
 
 commands:
+  inbox: "打开收件箱"
   menu: "命令"
   palette: "打开命令面板"
   placeholder: "搜索命令…"

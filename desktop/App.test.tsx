@@ -1358,3 +1358,78 @@ test("a repeated quit request stops once and quits even on shutdown failure", as
   expect(stubs.lifecycle).toEqual(["shutdown"]);
   expect(app.quit()).toBe(true);
 });
+
+test("inbox triage opens a specific request among several roots and revisions", async () => {
+  const { app } = await openApp({
+    needsSetup: false, extraSessions: [otherChat],
+    approvals: [
+      { ...commandRequest("a", "sess-1", "Local"), revision: 1 },
+      { ...commandRequest("b", "sess-2", "First"), revision: 2 },
+      { ...commandRequest("c", "sess-2", "Second"), session: "child", revision: 3 },
+    ],
+  });
+  await app.waitFor("id:attention-inbox");
+  await app.press("id:attention-inbox");
+  await app.waitFor("id:inbox-triage");
+  expect(app.shows("id:inbox-triage-verify")).toBe(false);
+  expect(app.texts()).toContain("Delegated session child");
+  await app.press("id:inbox-triage-row-c");
+  await app.waitFor("id:inbox-triage", { state: "gone" });
+  await app.waitFor("id:approval-card-c");
+  expect(app.shows("id:approval-card-a")).toBe(false);
+});
+
+test("Chinese inbox separates verification from requests and opens the reconciliation card", async () => {
+  const { app } = await openApp({ needsSetup: false, locale: "zh-CN", extraSessions: [otherChat] });
+  await app.waitFor("id:settings-btn");
+  await app.host.send("inbox", inbox([
+    commandRequest("a", "sess-1", "Local"),
+    { ...commandRequest("e", "sess-2", ""), ask: { kind: "confirmEffect", claim: "Rename", call: "mv" } },
+  ]));
+  await app.press("id:attention-inbox");
+  await app.waitFor("id:inbox-triage-verify");
+  expect(app.shows("id:inbox-triage-requests")).toBe(true);
+  expect(app.texts()).toContain("请求");
+  expect(app.texts()).toContain("待核对");
+  await app.press("id:inbox-triage-row-e");
+  await app.waitFor("id:reconcile-card-e");
+});
+
+test("Open Inbox in the palette shows live rows and replaces them on a new era", async () => {
+  const { app } = await openApp({
+    needsSetup: false, approvals: [commandRequest("a", "sess-1", "Old"), commandRequest("b", "sess-1", "Old")],
+  });
+  await app.waitFor("id:attention-inbox");
+  await app.keyboard.press("mod+k");
+  await app.waitFor("id:command-palette");
+  await app.press("Open Inbox");
+  await app.waitFor("id:inbox-triage-row-a");
+  expect(app.shows("id:command-palette")).toBe(false);
+  await app.host.send("inbox", {
+    ...inbox([
+      commandRequest("c", "sess-1", "New"), commandRequest("d", "sess-1", "New"),
+      commandRequest("b", "sess-1", "Reused ID"),
+    ]), era: "next",
+  });
+  await app.waitFor("id:inbox-triage-row-c");
+  expect(app.shows("id:inbox-triage-row-d")).toBe(true);
+  expect(app.shows("id:inbox-triage-row-a")).toBe(false);
+  expect(app.texts()).not.toContain("Old");
+  await app.press("id:inbox-triage-row-b");
+  expect(app.texts()).toContain("Reused ID");
+});
+
+test("stale inbox selections report the change without leaving the current chat", async () => {
+  const other = commandRequest("b", "sess-2", "Remote");
+  const { app } = await openApp({
+    needsSetup: false, extraSessions: [otherChat], approvals: [commandRequest("a", "sess-1", "Local"), other],
+  });
+  await app.waitFor("id:approval-card-a");
+  const loc = { era: fixture.inbox.era, root: other.root, session: other.session, gateId: other.id, revision: other.revision };
+  for (const change of [{ era: "old" }, { revision: other.revision + 1 }]) {
+    await app.host.send("open-gate", { ...loc, ...change });
+    expect(app.texts()).toContain("This request has already changed.");
+    expect(app.shows("id:approval-card-a")).toBe(true);
+    expect(app.shows("id:approval-card-b")).toBe(false);
+  }
+});

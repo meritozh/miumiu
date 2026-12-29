@@ -52,7 +52,8 @@ function GateCard(props: { gate: Gate }) {
 
 export function ApprovalCards() {
   return (
-    <Each of={activeGates()} key={gateKey}>
+    // A new era can reuse an id and revision. Never reuse the old answer or evidence.
+    <Each of={activeGates()} key={g => JSON.stringify([g.era, g.root, g.session, gateKey(g)])}>
       {gate => (
         <View ref={gateTarget(gateKey(gate()))} class="gap-1 w-full">
           <If when={gate().root !== gate().session}>

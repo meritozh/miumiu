@@ -252,7 +252,10 @@ export const isStreamingActive = computed(() => {
   return state === "running" || state === "stopping";
 });
 
-export const activeGates = computed(() => inbox().gates.filter(g => g.root === activeSessionId()));
+export const activeGates = computed(() => {
+  const { era, gates } = inbox();
+  return gates.filter(g => g.root === activeSessionId()).map(gate => ({ ...gate, era }));
+});
 export const sessionQueue = computed(() => activeSession()?.pending ?? []);
 export const pendingGateCount = computed(() => inbox().gates.length);
 export const pendingBySession = computed(() => {

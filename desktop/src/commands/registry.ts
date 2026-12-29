@@ -3,11 +3,21 @@ import { t } from "nsh/i18n";
 import { available } from "../panels/registry";
 import {
   cancelActiveRun, closeSettings, grantedFeatures, createNewChat, isStreamingActive, memoriesOpen,
-  resetLayout, saveSettingsPatch, settingsOpen, settingsSnapshot, showChat,
+  openNextGate, pendingGateCount, resetLayout, saveSettingsPatch, settingsOpen, settingsSnapshot, showChat,
   showError, toggleInspector, toggleMemoriesPanel, toggleSidebar,
 } from "../store";
 
 export const paletteOpen = signal(false);
+export const inboxOpen = signal(false);
+
+export function openInbox(): void {
+  if (pendingGateCount() <= 1) {
+    inboxOpen.set(false);
+    openNextGate();
+    return;
+  }
+  inboxOpen.set(true);
+}
 
 let composer: ViewRef | undefined;
 
@@ -45,6 +55,7 @@ export const COMMANDS = [
   { id: "miumiu::CloseSettings", titleKey: "commands.closeSettings", run: closeSettings, enabled: settingsOpen },
   { id: "miumiu::NewSession", titleKey: "topBar.newChat", run: createNewChat },
   { id: "miumiu::Stop", titleKey: "composer.stop", run: cancelActiveRun, enabled: isStreamingActive },
+  { id: "miumiu::OpenInbox", titleKey: "commands.inbox", run: openInbox, enabled: () => pendingGateCount() > 0 },
   { id: "miumiu::OpenPalette", titleKey: "commands.palette", run: () => paletteOpen.set(true) },
   { id: "miumiu::ResetLayout", titleKey: "attention.reset", run: () => {
     disableOverlay();

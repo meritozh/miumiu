@@ -1,4 +1,4 @@
-import { colorScheme, type JSX, Text, View } from "nsh";
+import { colorScheme, type JSX, type ViewRef, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
 
@@ -52,6 +52,7 @@ export function CenteredErrorView(props: {
 }
 
 export function Button(props: {
+  buttonRef?: (node: ViewRef) => void;
   testID?: string;
   label: string;
   accessibilityLabel?: string;
@@ -62,6 +63,7 @@ export function Button(props: {
 }) {
   return (
     <View
+      ref={node => { props.buttonRef?.(node); }}
       testID={props.testID}
       role="button"
       accessibilityLabel={props.accessibilityLabel ?? props.label}
