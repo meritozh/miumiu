@@ -480,6 +480,23 @@ fn a_cursor_gap_reopens_without_a_cursor_and_replaces_history_and_draft() {
 }
 
 #[test]
+fn decline_with_reason_submits_owner_text() {
+    run(
+        |_| {},
+        |app, peer| {
+            app.wait_press(&format!("id:approval-declineWithReason-{GATE}"));
+            app.wait_type(&format!("id:decline-reason-{GATE}"), "  Read only  ");
+            app.wait_press(&format!("id:decline-reason-send-{GATE}"));
+            app.wait_for_gone("id:attention-inbox", Duration::from_secs(3))
+                .unwrap();
+            let p = peer.lock().unwrap();
+            assert_eq!(p.requests[0].0, GATE);
+            assert_eq!(p.requests[0].1["answer"]["declineWithReason"], "Read only");
+        },
+    );
+}
+
+#[test]
 fn gate_conflict_refreshes_the_inbox_without_replaying_the_answer() {
     run(
         |_| {},

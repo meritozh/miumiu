@@ -8,6 +8,14 @@ import {
   memorySourceText,
 } from "./memoryLabels";
 
+import { excerpt } from "./watch";
+
+test("only a decline with a reason has a verdict excerpt", () => {
+  const row = { kind: "verdict", gate: "g", seq: 4, turn: 1, atMs: 1004, byOwner: true } as const;
+  expect(excerpt({ ...row, verdict: { answer: { declineWithReason: "Read only" } } })).toBe("Read only");
+  expect(excerpt({ ...row, verdict: { answer: "decline" } })).toBe("");
+});
+
 // Sources as `MemorySourceView` serializes them.
 test("a memory's source shows its excerpt, or what became of it", () => {
   const source = { sessionId: "s1", sequence: 3 };

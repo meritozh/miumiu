@@ -151,6 +151,11 @@ approvals:
     acceptForSession: "Accept for this session"
     decline: "Decline"
     cancel: "Cancel this turn"
+    declineWithReason: "Decline with reason…"
+  reason:
+    placeholder: "Tell the assistant why"
+    send: "Decline"
+    back: "Back"
 
 harness:
   mode:

@@ -151,6 +151,11 @@ approvals:
     acceptForSession: "本会话内同意"
     decline: "拒绝"
     cancel: "取消本轮"
+    declineWithReason: "拒绝并说明…"
+  reason:
+    placeholder: "告诉助手原因"
+    send: "拒绝"
+    back: "返回"
 
 harness:
   mode:

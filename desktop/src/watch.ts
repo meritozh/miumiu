@@ -39,9 +39,10 @@ export interface Session {
 }
 
 export type ApprovalDecision = "accept" | "acceptForSession" | "decline" | "cancel";
+export type GateAnswer = ApprovalDecision | { text: string } | { declineWithReason: string };
 export type Resolution = "applied" | "absent" | "abandonedWithRisk";
 export type GateCommand =
-  | { kind: "answer"; revision: number; answer: ApprovalDecision | { text: string } }
+  | { kind: "answer"; revision: number; answer: GateAnswer }
   | { kind: "resolve"; evidence: string; resolution: Resolution };
 
 export interface Gate {
@@ -74,7 +75,11 @@ export type Entry = { seq: number; turn: number; atMs: number } & (
   | { kind: "compaction"; summary: string }
   | { kind: "external"; update: { activity?: { title: string; status: string } } | string }
   | { kind: "context"; category: string; text: string }
-  | { kind: "gate" | "verdict" | "externalPrompt" | "withdrawnOnRestart" }
+  | {
+      kind: "verdict"; gate: string; byOwner: boolean;
+      verdict: { answer: GateAnswer } | { resolved: { evidence: string; resolution: Resolution } } | "interrupted";
+    }
+  | { kind: "gate" | "externalPrompt" | "withdrawnOnRestart" }
 );
 
 export interface Hints {
@@ -111,6 +116,12 @@ export function excerpt(entry: Entry): string {
   switch (entry.kind) {
     case "input": return entry.parts.flatMap(p => p.kind === "text" ? [p.text] : []).join("\n");
     case "model": return entry.items.flatMap(p => p.kind === "text" ? [p.text] : []).join("\n");
+    case "verdict": {
+      const verdict = entry.verdict;
+      if (!entry.byOwner || verdict === "interrupted" || !("answer" in verdict)) return "";
+      const answer = verdict.answer;
+      return typeof answer === "object" && "declineWithReason" in answer ? answer.declineWithReason : "";
+    }
     case "outcome": return entry.text;
     case "childEnd": case "compaction": return entry.summary;
     default: return "";

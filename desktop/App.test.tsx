@@ -1164,6 +1164,36 @@ test("fork and edit use closed entry sequences and never truncate the original",
   expect(stubs.getSentMessages()[0].sessionId).toBe("fork-2");
 });
 
+test("declining with a reason requires text and submits the trimmed correction", async () => {
+  const request = { ...commandRequest("why", "sess-1", "Write note.txt"), revision: 7 };
+  const { app, stubs } = await openApp({ needsSetup: false, approvals: [request] });
+  await app.waitFor("Decline with reason…");
+  await app.press("id:approval-declineWithReason-why");
+  await app.waitFor("id:decline-reason-why");
+  expect(app.enabled("id:decline-reason-send-why")).toBe(false);
+  await app.type("id:decline-reason-why", "   ");
+  expect(app.enabled("id:decline-reason-send-why")).toBe(false);
+  await app.press("id:decline-reason-back-why");
+  await app.waitFor("id:approval-decline-why");
+  expect(stubs.answers).toEqual([]);
+  await app.press("id:approval-declineWithReason-why");
+  await app.type("id:decline-reason-why", "  Read only  ");
+  await app.press("id:decline-reason-send-why");
+  expect(stubs.answers).toEqual([
+    { id: "why", kind: "answer", revision: 7, answer: { declineWithReason: "Read only" } },
+  ]);
+});
+
+test("approval reasons use the Chinese labels", async () => {
+  const { app } = await openApp({
+    needsSetup: false, locale: "zh-CN", approvals: [commandRequest("why", "sess-1", "Write note.txt")],
+  });
+  await app.waitFor("拒绝并说明…");
+  await app.press("id:approval-declineWithReason-why");
+  await app.waitFor("返回");
+  expect(app.shows("拒绝")).toBe(true);
+});
+
 test("a lost inbox CAS resubscribes and never retries a different revision", async () => {
   const request = { ...commandRequest("old", "sess-1", "Write note.txt"), revision: 9 };
   const { app, stubs } = await openApp({ needsSetup: false, approvals: [request], gateConflict: true });
