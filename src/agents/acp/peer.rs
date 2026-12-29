@@ -92,6 +92,7 @@ pub(crate) enum Prompted {
     /// "asked". A request answered `Cancelled` ends its turn cancelled once
     /// the client cancels it, as the protocol has it.
     Ask(Vec<Asking>),
+    AskTogether(Vec<Asking>),
     /// Makes each request in turn as `Ask` does, but ends its turn with no
     /// answer at all once a request is refused, as agy 1.6.4 did.
     AskUntilRefused(Vec<Asking>),
@@ -366,6 +367,12 @@ impl AgentBackend for ScriptedBackend {
                         return Ok(v2::StopReason::EndTurn);
                     }
                 }
+                cx.send_text_chunk(&session, "asked")?;
+            }
+            Prompted::AskTogether(requests) => {
+                futures::future::try_join_all(
+                    requests.into_iter().map(|asking| self.ask(&session, &cx, asking)),
+                ).await?;
                 cx.send_text_chunk(&session, "asked")?;
             }
             Prompted::Report(updates) => {

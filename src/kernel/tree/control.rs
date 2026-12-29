@@ -3,6 +3,7 @@
 use super::*;
 use miumiu_core::decide::Approval as Decision;
 use miumiu_core::permission::{approval_expiry, builtin_gate, Gate};
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 pub(super) struct Approval {
@@ -219,10 +220,10 @@ impl Tree {
     ) -> Result<()> {
         let session = &self.sessions[&id];
         let live = session.approvals.get(&gate).ok_or(Rejection::StaleGate)?;
-        if live.wake.is_closed() || self.drivers.clock.now_ms() >= live.expires {
+        let now_ms = self.drivers.clock.now_ms();
+        if live.wake.is_closed() || now_ms >= live.expires {
             return Err(Rejection::StaleGate.into());
         }
-        let grant = answer == Answer::AcceptForSession && id != self.root;
         let response = match answer {
             Answer::Accept | Answer::AcceptForSession => Verdict::Allow,
             Answer::Cancel => Verdict::Cancel,
@@ -230,17 +231,41 @@ impl Tree {
             Answer::Text(_) | Answer::Interrupted | Answer::Resolved { .. } => Verdict::Reject,
         };
         let cancel = answer == Answer::Cancel;
-        let verdict = session.decide(Command::Answer(gate, revision, answer))?;
-        let mut batch = vec![verdict];
-        if grant {
-            let Ask::Approval {
-                subject: Some(subject),
-                ..
-            } = session.view.gates[&gate].ask
-            else {
-                return Err(Rejection::InvalidAnswer.into());
-            };
-            batch.push(self.sessions[&self.root].decide(Command::Grant(subject))?);
+        let mut live = BTreeSet::new();
+        if answer == Answer::AcceptForSession {
+            for (&sid, candidate) in &self.sessions {
+                // Only the clicked session has a disclosure guard on this commit.
+                if candidate.tasks.token().is_cancelled()
+                    || (sid != id
+                        && matches!(candidate.view.head.spec.agent, AgentRef::External { .. }))
+                {
+                    continue;
+                }
+                for (&gid, entry) in &candidate.approvals {
+                    if !entry.wake.is_closed() && now_ms < entry.expires {
+                        live.insert(gid);
+                    }
+                }
+            }
+        }
+        let batch = miumiu_core::decide::answer_in_tree(
+            &session.view,
+            &self.sessions[&self.root].view,
+            gate,
+            revision,
+            answer,
+            self.sessions.values().map(|s| &s.view),
+            &live,
+            &Supplied {
+                now_ms,
+                ids: Ids::default(),
+            },
+        )?;
+        let mut woken = Vec::new();
+        for change in &batch {
+            for &gid in change.gates.keys() {
+                woken.push((change.session, gid));
+            }
         }
         self.commit(batch).await?;
         let session = self.sessions.get_mut(&id).unwrap();
@@ -249,6 +274,14 @@ impl Tree {
             session.tasks.token().cancel();
         }
         approval.wake.deliver(response);
+        for (sid, gid) in woken {
+            if (sid, gid) == (id, gate) {
+                continue;
+            }
+            let session = self.sessions.get_mut(&sid).unwrap();
+            let approval = session.approvals.remove(&gid).unwrap();
+            approval.wake.deliver(Verdict::Allow);
+        }
         Ok(())
     }
 

@@ -616,3 +616,163 @@ async fn absent_requires_consent_before_a_new_writable_prompt_is_sent() {
     assert_eq!(agent.seen.lock().unwrap().prompts.len(), 2);
     kernel.shutdown().await.unwrap();
 }
+
+async fn concurrent_approvals(
+    inbox: &mut Inbox,
+    root: SessionId,
+    count: usize,
+) -> std::collections::BTreeMap<[u8; 32], Vec<GateId>> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut groups = std::collections::BTreeMap::new();
+        let mut seen = 0;
+        while seen < count {
+            for (gate, row) in inbox.next().await.unwrap().gates {
+                assert_eq!(row.root, root);
+                assert!(row.gate.answer.is_none());
+                let Ask::Approval {
+                    subject: Some(key), ..
+                } = row.gate.ask
+                else {
+                    panic!()
+                };
+                groups.entry(key).or_insert_with(Vec::new).push(gate);
+                seen += 1;
+            }
+        }
+        groups
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn session_grant_wakes_matching_concurrent_requests_in_one_commit() {
+    use miumiu_core::entry::Actor;
+    use tokio::time::{timeout, Duration};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ask = Asking::about("edit", v2::ToolKind::Edit, &[&dir.path().join("note")]);
+    let different = Asking::about("other", v2::ToolKind::Edit, &[&dir.path().join("other")]);
+    let (kernel, agent) = start(
+        dir.path(),
+        Script::answering([
+            Prompted::AskTogether(vec![ask.clone(), ask.clone(), different]),
+            Prompted::Ask(vec![ask]),
+        ]),
+    );
+    let id = kernel.open(expert(dir.path())).await.unwrap();
+    kernel
+        .submit(id, input("edit", WhenBusy::Reject))
+        .await
+        .unwrap();
+    let mut inbox = kernel.inbox(None);
+    let groups = concurrent_approvals(&mut inbox, id, 3).await;
+    let [clicked, sibling] = groups.values().find(|g| g.len() == 2).unwrap()[..] else {
+        unreachable!()
+    };
+    let third = groups.values().find(|g| g.len() == 1).unwrap()[0];
+    kernel
+        .answer(clicked, 1, Answer::AcceptForSession)
+        .await
+        .unwrap();
+    let changes = inbox.current().await.unwrap().gates;
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0].1.cursor, changes[1].1.cursor);
+    let open = kernel.inbox(None).next().await.unwrap().gates;
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].0, third);
+    timeout(Duration::from_secs(10), async {
+        while agent.seen.lock().unwrap().permissions.len() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        agent.seen.lock().unwrap().permissions,
+        [selected("option-1"), selected("option-1")]
+    );
+    kernel.answer(third, 1, Answer::Accept).await.unwrap();
+    let rows = through_turn(&mut kernel.watch(id, None), 1).await;
+    ended(&rows, Outcome::Completed);
+    let verdicts: Vec<_> = rows
+        .iter()
+        .filter_map(|r| match &r.entry {
+            Entry::Verdict { gate, answer, by } => Some((*gate, answer, by)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        verdicts,
+        [
+            (clicked, &Answer::AcceptForSession, &Actor::Owner),
+            (sibling, &Answer::Accept, &Actor::Kernel),
+            (third, &Answer::Accept, &Actor::Owner),
+        ]
+    );
+    let kernel = kernel.reopen(dir.path().join("store")).await.unwrap();
+    granted(&submit(&kernel, id, "again", 2).await);
+    kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn external_child_settles_both_requests_and_grants_only_on_root() {
+    use crate::llm::providers::mock::MockStreamEvent as Mock;
+    let dir = tempfile::tempdir().unwrap();
+    let ask = Asking::about("edit", v2::ToolKind::Edit, &[&dir.path().join("note")]);
+    let (mut drivers, agent) = peer(
+        dir.path(),
+        Script::answering([Prompted::AskTogether(vec![ask.clone(), ask])]),
+    );
+    drivers.tools = Arc::new(children::Family::default());
+    drivers.model = Arc::new(MockModel::from_stream_turns([
+        vec![Mock::tool_call(
+            "child",
+            "delegate",
+            json!({"task":"edit","harness":"peer"}),
+        )],
+        vec![Mock::text("done")],
+    ]));
+    let kernel = Kernel::start(
+        mmdb::Store::create(dir.path().join("store")).unwrap(),
+        drivers,
+    )
+    .unwrap();
+    let root = kernel.open(control::required(dir.path())).await.unwrap();
+    kernel
+        .submit(root, input("edit", WhenBusy::Reject))
+        .await
+        .unwrap();
+    let mut inbox = kernel.inbox(None);
+    let groups = concurrent_approvals(&mut inbox, root, 2).await;
+    let (subject, gates) = groups.into_iter().next().unwrap();
+    assert_eq!(gates.len(), 2);
+    kernel
+        .answer(gates[0], 1, Answer::AcceptForSession)
+        .await
+        .unwrap();
+    let changes = inbox.current().await.unwrap().gates;
+    assert_eq!(changes.len(), 2);
+    let child = changes[0].1.session;
+    assert_ne!(child, root);
+    assert_eq!(changes[1].1.session, child);
+    assert_eq!(changes[0].1.cursor, changes[1].1.cursor);
+    ended(
+        &through_turn(&mut kernel.watch(root, None), 1).await,
+        Outcome::Completed,
+    );
+    assert_eq!(
+        agent.seen.lock().unwrap().permissions,
+        [selected("option-1"), selected("option-1")]
+    );
+    kernel
+        .reader
+        .read(move |db| {
+            assert!(db.session(root)?.unwrap().state.grants.contains(&subject));
+            assert!(!db.session(child)?.unwrap().state.grants.contains(&subject));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    kernel.shutdown().await.unwrap();
+}
