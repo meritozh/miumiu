@@ -37,8 +37,11 @@ export function AttentionStrip() {
   const show = (kind: AttentionTarget) => {
     batch(() => {
       // Reveal the waiting card without moving keyboard focus to the composer.
-      showChat();
-      if (kind === "inbox" && !activeGates().length) void openPendingSession();
+      if (kind === "inbox" && !activeGates().length) {
+        if (!openPendingSession()) showChat();
+      } else {
+        showChat();
+      }
       request.set({ kind });
     });
   };

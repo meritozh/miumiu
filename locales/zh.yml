@@ -99,7 +99,7 @@ onboarding:
 sidebar:
   attention:
     needsOwner: "等你处理"
-    working: "进行中"
+    working: "运行中"
     failedUnseen: "失败"
     finishedUnseen: "新回复"
     rowA11y: "%{title}，%{status}"

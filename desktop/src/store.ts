@@ -124,21 +124,27 @@ export function changeLayout(next: LayoutDoc): void {
 function adoptLayout(next: LayoutDoc): void {
   const loadMemory = !memoriesOpen() && visible(next, "memories");
   const loadFiles = !inspectorOpen() && visible(next, "inspector");
-  layout.set(next);
-  markReading();
+  batch(() => {
+    layout.set(next);
+    markReading();
+  });
   if (loadMemory) void loadMemories();
   if (loadFiles) void refreshWorkspaceFiles();
 }
 
 export function resetLayout(): void {
-  settingsOpen.set(false);
-  adoptLayout(defaultLayout(grantedFeatures()));
+  batch(() => {
+    settingsOpen.set(false);
+    adoptLayout(defaultLayout(grantedFeatures()));
+  });
   persistence.reset();
 }
 
 export function closeSettings(): void {
-  settingsOpen.set(false);
-  markReading();
+  batch(() => {
+    settingsOpen.set(false);
+    markReading();
+  });
 }
 
 export function showChat(): void {
@@ -581,9 +587,11 @@ function watchInbox() {
   });
 }
 
-export function openPendingSession() {
+export function openPendingSession(): boolean {
   const gate = gates().find(g => g.root !== activeSessionId()) ?? gates()[0];
-  if (gate) selectSession(gate.root);
+  if (!gate) return false;
+  void selectSession(gate.root);
+  return true;
 }
 
 export async function submitGate(gate: Gate, command: GateCommand) {

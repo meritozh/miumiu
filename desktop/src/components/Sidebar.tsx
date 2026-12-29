@@ -18,6 +18,7 @@ import {
   toggleProjectExpanded,
   ungroupedSessions,
 } from "../store";
+import type { AttentionSection } from "../sessionAttention";
 import type { Session } from "../watch";
 import type { ProjectRecord } from "../types";
 import {
@@ -148,6 +149,15 @@ function ProjectGroup(props: { project: ProjectRecord }) {
   );
 }
 
+function attentionHeading(kind: AttentionSection["kind"]): string {
+  switch (kind) {
+    case "needsOwner": return t("sidebar.attention.needsOwner");
+    case "working": return t("sidebar.attention.working");
+    case "failedUnseen": return t("sidebar.attention.failedUnseen");
+    case "finishedUnseen": return t("sidebar.attention.finishedUnseen");
+  }
+}
+
 export function Sidebar(props: { memoriesEnabled: boolean; toggleMemories: () => void }) {
   const topBtnCls = "p-1.5 rounded-md hover:bg-sidebar-accent active:bg-sidebar-accent";
 
@@ -184,7 +194,7 @@ export function Sidebar(props: { memoriesEnabled: boolean; toggleMemories: () =>
                     testID={`sidebar-attention-${sec().kind}`}
                     class="px-2 pb-1 text-[11px] font-medium text-muted-foreground"
                   >
-                    {t(`sidebar.attention.${sec().kind}`)}
+                    {attentionHeading(sec().kind)}
                   </Text>
                   <Each of={sec().sessions} key={(s) => s.head.id}>
                     {(sess) => <SessionRow place="attention" session={sess()} />}

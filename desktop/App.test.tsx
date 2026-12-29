@@ -895,6 +895,25 @@ test("visible results are read immediately and returning from Settings acknowled
   expect(app.shows("id:sidebar-attention")).toBe(false);
 });
 
+test("jumping to another session's inbox request from Settings keeps the previous session unseen", async () => {
+  const waiting = session("sess-wait", "Waiting");
+  const { app, stubs } = await openApp({
+    needsSetup: false,
+    extraSessions: [waiting],
+    approvals: [commandRequest("ccccccccccc4", "sess-wait", "shell · ls")],
+  });
+  await app.waitFor("id:settings-btn");
+  await app.press("id:settings-btn");
+  await app.waitFor("id:settings-back-btn");
+  stubs.first.lastTurn = 2;
+  stubs.first.state = { ended: "completed" };
+  await app.host.send("inbox", inbox([commandRequest("ccccccccccc4", "sess-wait", "shell · ls")], 1, 2));
+  await app.press("id:attention-inbox");
+  await app.waitFor("id:approval-card-ccccccccccc4");
+  expect(app.shows("id:sidebar-attention-row-sess-1")).toBe(true);
+  expect(app.shows("id:session-status-sess-1")).toBe(true);
+});
+
 test("a collapsed project's gate keeps its project and Chinese attention heading", async () => {
   const chat = session("project-chat", "Packing");
   chat.head.projectId = "trip";
