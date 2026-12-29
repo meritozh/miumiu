@@ -8,9 +8,10 @@ import type { ApprovalDecision, Gate, GateAnswer } from "../watch";
 import { ReconcileCard } from "./ReconcileCard";
 import { Button, INPUT_CLASS } from "./ui";
 
-const choices: ApprovalDecision[] = ["accept", "acceptForSession", "decline", "cancel"];
+const choices: ApprovalDecision[] = ["accept", "acceptForSession", "decline"];
 
 const buttonClass = "rounded-lg border border-border bg-background px-3 py-1.5 hover:bg-secondary disabled:opacity-50";
+const buttonTextClass = "text-[12px] text-foreground";
 
 function choiceLabel(choice: ApprovalDecision) {
   switch (choice) {
@@ -29,6 +30,10 @@ function GateCard(props: { gate: Gate }) {
   const reason = signal<string | null>(null);
   const answer = (answer: GateAnswer) =>
     void submitGate(gate, { kind: "answer", revision: gate.revision, answer });
+  const submitReason = () => {
+    const trimmed = (reason() ?? "").trim();
+    if (!busy() && trimmed) answer({ declineWithReason: trimmed });
+  };
   if (ask.kind === "confirmEffect") return <ReconcileCard gate={gate} claim={ask.claim} call={ask.call} />;
   return (
     <View testID={`approval-card-${gate.id}`} class="rounded-xl border border-primary/40 bg-primary/5 px-3.5 py-3 gap-2">
@@ -45,24 +50,26 @@ function GateCard(props: { gate: Gate }) {
                   testID={`approval-${choice()}-${gate.id}`}
                   label={choiceLabel(choice())}
                   class={buttonClass}
-                  textClass={choice() === "cancel" ? "text-[12px] text-destructive" : "text-[12px] text-foreground"}
+                  textClass={buttonTextClass}
                   disabled={busy()}
                   onPress={() => answer(choice())}
                 />
               )}
             </Each>
             <Button testID={`approval-declineWithReason-${gate.id}`} label={t("approvals.answer.declineWithReason")}
-              class={buttonClass} textClass="text-[12px] text-foreground" disabled={busy()} onPress={() => reason.set("")} />
+              class={buttonClass} textClass={buttonTextClass} disabled={busy()} onPress={() => reason.set("")} />
+            <Button testID={`approval-cancel-${gate.id}`} label={choiceLabel("cancel")}
+              class={buttonClass} textClass="text-[12px] text-destructive" disabled={busy()} onPress={() => answer("cancel")} />
           </View>
         }>
           <View class="flex-row items-center gap-2">
             <Input testID={`decline-reason-${gate.id}`} placeholder={t("approvals.reason.placeholder")}
-              value={reason() ?? ""} onChange={e => reason.set(e.value)} class={`${INPUT_CLASS} flex-1`} />
+              value={reason() ?? ""} onChange={e => reason.set(e.value)} onSubmit={submitReason} class={`${INPUT_CLASS} flex-1`} />
             <Button testID={`decline-reason-send-${gate.id}`} label={t("approvals.reason.send")}
-              class={buttonClass} disabled={busy() || !(reason() ?? "").trim()}
-              onPress={() => answer({ declineWithReason: (reason() ?? "").trim() })} />
+              class={buttonClass} textClass={buttonTextClass} disabled={busy() || !(reason() ?? "").trim()}
+              onPress={submitReason} />
             <Button testID={`decline-reason-back-${gate.id}`} label={t("approvals.reason.back")}
-              class={buttonClass} disabled={busy()} onPress={() => reason.set(null)} />
+              class={buttonClass} textClass={buttonTextClass} disabled={busy()} onPress={() => reason.set(null)} />
           </View>
         </If>
       }>
