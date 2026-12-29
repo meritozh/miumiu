@@ -1,7 +1,7 @@
 use super::{invalid, projects, sessions, settings, setup, wire, Composition, Reply, RpcError};
 use crate::llm::{
     magpie::{Connection, GatewayError, GatewayReport},
-    types::{RouteConfig, TaskType},
+    types::TaskType,
 };
 
 pub(super) fn gateway(report: GatewayReport) -> wire::Gateway {
@@ -49,8 +49,8 @@ pub(crate) async fn status(app: &Composition) -> wire::ControlStatus {
     )
 }
 
-fn reload_requires_restart(app: &Composition, preserve: bool) -> bool {
-    match app.reload_llm(preserve) {
+fn reload_requires_restart(app: &Composition) -> bool {
+    match app.reload_llm() {
         Ok(()) => false,
         Err(error) => {
             tracing::warn!(%error,"settings saved but Magpie reload requires restart");
@@ -66,7 +66,7 @@ pub(crate) async fn save_setup(
     let result = app.update_settings(|| {
         setup::persist_valid_choices(app.paths(), &body).map_err(invalid)?;
         let restart_required =
-            reload_requires_restart(app, false) || (body.add_cua_mcp && body.cua_path.is_some());
+            reload_requires_restart(app) || (body.add_cua_mcp && body.cua_path.is_some());
         Ok::<_, RpcError>(wire::SetupResponse {
             saved: true,
             restart_required,
@@ -87,7 +87,7 @@ pub(crate) async fn skip(app: &Composition) -> Reply<wire::SetupResponse> {
         setup::persist_skip_setup(app.paths()).map_err(invalid)?;
         Ok(wire::SetupResponse {
             saved: true,
-            restart_required: reload_requires_restart(app, false),
+            restart_required: reload_requires_restart(app),
         })
     })
 }
@@ -143,8 +143,7 @@ pub(crate) async fn update(
             changed,
             route.as_ref(),
         )?;
-        let reload =
-            (changed.is_some() || route.is_some()) && reload_requires_restart(app, route.is_none());
+        let reload = (changed.is_some() || route.is_some()) && reload_requires_restart(app);
         Ok(wire::UpdateSettingsResponse {
             saved: true,
             restart_required: workspace_changed || reload,
@@ -155,14 +154,6 @@ pub(crate) async fn update(
         app.refresh_models().await;
     }
     Ok(result)
-}
-
-pub(crate) async fn route(app: &Composition, body: wire::ModelRouteRequest) -> Reply<RouteConfig> {
-    app.update_settings(|| {
-        app.registry()
-            .set_chat_route(&body.model, body.reasoning_effort)
-            .map_err(invalid)
-    })
 }
 
 pub(crate) async fn profiles(app: &Composition) -> Reply<Vec<wire::Profile>> {

@@ -193,11 +193,6 @@ async fn settings_reload_and_profile_changes_distinguish_disk_from_live_drivers(
     };
     assert!(!a.update_settings(&update).await.unwrap().restart_required);
     assert_eq!(server.b.settings().await.unwrap().appearance, "dark");
-    let route = wire::ModelRouteRequest {
-        model: "fixture".into(),
-        reasoning_effort: None,
-    };
-    assert_eq!(a.set_chat_route(&route).await.unwrap().model, "fixture");
     let profile = wire::Profile {
         id: "review".into(),
         driver: serde_json::from_value(

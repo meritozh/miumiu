@@ -29,10 +29,9 @@ impl Composition {
         Ok(value)
     }
 
-    pub fn reload_llm(&self, preserve_live_route: bool) -> Result<()> {
+    pub fn reload_llm(&self) -> Result<()> {
         let config = super::host::config(&self.paths)?;
-        self.registry()
-            .reload(&config.llm, &config.magpie, preserve_live_route);
+        self.registry().reload(&config.llm, &config.magpie);
         Ok(())
     }
 

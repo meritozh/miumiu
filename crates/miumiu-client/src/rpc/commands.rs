@@ -1,7 +1,6 @@
 //! Typed command projections. Each invocation issues one RPC attempt.
 use super::{convert, projection as view, Reply, Request, Response, RpcClient, RpcError};
 use crate::*;
-use miumiu_core::llm::RouteConfig;
 use uuid::Uuid;
 
 fn unexpected() -> RpcError {
@@ -63,16 +62,6 @@ impl RpcClient {
             restart_required,
             settings: view::settings(settings)?,
         })
-    }
-
-    pub async fn set_chat_route(&self, request: &ModelRouteRequest) -> Reply<RouteConfig> {
-        let Response::ChatRoute(v) = self
-            .request(Request::SetChatRoute(view::route_request(request)))
-            .await?
-        else {
-            return Err(unexpected());
-        };
-        Ok(view::route(v))
     }
 
     pub async fn probe_magpie(&self, request: &MagpieOverride) -> Reply<Gateway> {

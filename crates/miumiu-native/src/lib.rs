@@ -123,13 +123,6 @@ impl MiuMiuNative {
         })
     }
 
-    /// Select the live chat route with ModelRouteRequest. Returns RouteConfig.
-    pub fn set_chat_route(request_json: String) -> Later<String> {
-        rpc::request(request_json, |client, body| async move {
-            client.set_chat_route(&body).await
-        })
-    }
-
     /// Discover models using an unsaved Magpie override.
     pub fn probe_magpie(request_json: String) -> Later<String> {
         rpc::request(request_json, |client, body| async move {

@@ -72,25 +72,14 @@ impl Registry {
         }
     }
 
-    pub fn reload(&self, llm: &LlmConfig, configured: &MagpieConfig, preserve_live_route: bool) {
+    pub fn reload(&self, llm: &LlmConfig, configured: &MagpieConfig) {
         let mut state = self.state.write().expect("registry lock poisoned");
         state.epoch = state.epoch.wrapping_add(1);
         if state.configured != *configured {
             state.configured = configured.clone();
             state.report = GatewayReport::detecting();
         }
-        let mut routing = llm.routing.clone();
-        if preserve_live_route {
-            if let Some(chat) = state.routing.get(&TaskType::Chat) {
-                routing.insert(TaskType::Chat, chat.clone());
-            }
-            if let Some(general) = state.routing.get(&TaskType::General) {
-                routing
-                    .entry(TaskType::General)
-                    .or_insert_with(|| general.clone());
-            }
-        }
-        state.routing = routing;
+        state.routing.clone_from(&llm.routing);
         state.trusted_owners = llm.memory_inference.trusted_owners.clone();
     }
 
@@ -161,24 +150,6 @@ impl Registry {
             .chat_route(model, effort)
     }
 
-    pub fn set_chat_route(
-        &self,
-        model: &str,
-        effort: Option<ReasoningEffort>,
-    ) -> Result<RouteConfig> {
-        let mut state = self.state.write().expect("registry lock poisoned");
-        let route = state.report.chat_route(model, effort)?;
-        state
-            .routing
-            .entry(TaskType::General)
-            .or_insert_with(|| RouteConfig {
-                model: route.model.clone(),
-                reasoning_effort: None,
-            });
-        state.routing.insert(TaskType::Chat, route.clone());
-        Ok(route)
-    }
-
     pub fn route_for(&self, task: TaskType) -> Option<RouteConfig> {
         self.state
             .read()
@@ -243,28 +214,33 @@ mod tests {
                 api_key: Some("new".into()),
                 base_url: None,
             },
-            false,
         );
         assert!(!reg.publish(stale, first));
         assert_eq!(reg.status(), GatewayReport::detecting());
     }
 
     #[test]
-    fn selection_is_validated_and_seeds_only_missing_routes() {
+    fn selection_normalizes_effort_without_changing_routes_until_reload() {
         let reg = Registry::new(&LlmConfig::default(), &MagpieConfig::default());
-        assert!(reg.set_chat_route("unknown", None).is_err());
+        assert!(reg.chat_route("unknown", None).is_err());
         reg.publish(reg.begin_refresh().0, online("localhost:2"));
         let first = reg
-            .set_chat_route("codex/gpt-6.3-astra", Some(ReasoningEffort::Max))
+            .chat_route("codex/gpt-6.3-astra", Some(ReasoningEffort::Max))
             .unwrap();
         assert_eq!(first.reasoning_effort, Some(ReasoningEffort::XHigh));
         assert_eq!(
-            reg.set_chat_route("claude/sonnet", Some(ReasoningEffort::High))
+            reg.chat_route("claude/sonnet", Some(ReasoningEffort::High))
                 .unwrap()
                 .reasoning_effort,
             None
         );
-        assert_eq!(reg.route_for(TaskType::General).unwrap().model, first.model);
-        assert!(!reg.route_trusted(TaskType::General));
+        assert_eq!(reg.route_for(TaskType::Chat), None);
+        let mut cfg = LlmConfig::default();
+        cfg.routing.insert(TaskType::Chat, first.clone());
+        reg.reload(&cfg, &Default::default());
+        assert_eq!(reg.route_for(TaskType::Chat), Some(first));
+        assert_eq!(reg.route_for(TaskType::General), None);
+        reg.reload(&LlmConfig::default(), &Default::default());
+        assert_eq!(reg.route_for(TaskType::Chat), None);
     }
 }

@@ -27,7 +27,7 @@ fn change_default(router: &LlmRouter, model: &str, effort: ReasoningEffort) {
             reasoning_effort: Some(effort),
         },
     );
-    router.registry().reload(&cfg, &Default::default(), false);
+    router.registry().reload(&cfg, &Default::default());
 }
 
 #[tokio::test]
@@ -180,10 +180,7 @@ async fn a_route_change_rejects_the_inflight_reply_and_old_sessions_without_fall
     let chat = router.session_model(None).unwrap();
     let mut stream = router.stream(request(&chat)).await.unwrap();
     stream.next().await.unwrap().unwrap();
-    router
-        .registry()
-        .set_chat_route(NAME, Some(ReasoningEffort::Low))
-        .unwrap();
+    change_default(&router, NAME, ReasoningEffort::Low);
     assert!(
         matches!(stream.next().await, Some(Err(ModelError::InvalidRequest(e))) if e.contains("route changed"))
     );
@@ -191,10 +188,7 @@ async fn a_route_change_rejects_the_inflight_reply_and_old_sessions_without_fall
     assert!(router.complete(request(&chat)).await.is_err());
     assert_eq!(primary.request_count(), 1);
 
-    router
-        .registry()
-        .set_chat_route(OTHER, Some(ReasoningEffort::High))
-        .unwrap();
+    change_default(&router, OTHER, ReasoningEffort::High);
     assert!(router.stream(request(&chat)).await.is_err());
     assert_eq!(other.request_count(), 0);
     let next = router.session_model(None).unwrap();
@@ -268,9 +262,7 @@ async fn memory_trust_is_frozen_for_pins() {
 
     let mut trusted = config();
     trusted.memory_inference.trusted_owners.push("b".into());
-    router
-        .registry()
-        .reload(&trusted, &Default::default(), false);
+    router.registry().reload(&trusted, &Default::default());
     let (chat, true) = router.session_binding(None).unwrap() else {
         panic!("trusted chat")
     };
@@ -278,9 +270,7 @@ async fn memory_trust_is_frozen_for_pins() {
         panic!("trusted pin")
     };
 
-    router
-        .registry()
-        .reload(&config(), &Default::default(), false);
+    router.registry().reload(&config(), &Default::default());
     assert!(router.input_tokens(&chat).is_ok());
     assert!(router.input_tokens(&pinned).is_err());
     assert!(router.stream(request(&pinned)).await.is_err());

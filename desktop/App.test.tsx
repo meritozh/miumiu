@@ -213,9 +213,6 @@ function createNativeStubs(opts: StubOptions) {
         "MiuMiuNative.putLayout": (raw: string) => layout("PUT", raw),
         "MiuMiuNative.workspaceFiles": () => JSON.stringify({ files: ["README.md"] }),
         "MiuMiuNative.listProjects": () => "[]",
-        "MiuMiuNative.setChatRoute": (raw: string) => {
-          throw new Error("Unexpected route change");
-        },
         "MiuMiuNative.listMemories": (raw: string) => {
           const body = JSON.parse(raw);
           memoryRequests.push({ method: "GET", id: "", body });

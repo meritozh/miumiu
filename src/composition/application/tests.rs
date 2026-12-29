@@ -250,7 +250,7 @@ async fn settings_publish_only_after_reload_and_candidates_use_the_bound_drivers
     let initial = app.registry().status();
     assert!(app.update_settings(|| Err::<(), _>("rejected")).is_err());
     assert!(!revisions.has_changed().unwrap());
-    app.update_settings(|| app.reload_llm(true)).unwrap();
+    app.update_settings(|| app.reload_llm()).unwrap();
     assert_eq!(*revisions.borrow_and_update(), 1);
     assert_eq!(app.refresh_models().await, initial);
     assert!(!revisions.has_changed().unwrap());

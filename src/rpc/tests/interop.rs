@@ -254,7 +254,7 @@ async fn era_mismatch_and_invalid_cursors_reset_both_streams_and_settings_invali
 }
 
 #[tokio::test]
-async fn settings_hint_refreshes_the_live_chat_route_without_overwriting_the_saved_default() {
+async fn settings_hint_publishes_the_saved_default_effort() {
     use crate::llm::types::ReasoningEffort;
     let server = Server::start([]).await;
     let (a, b) = (&server.a, &server.b);
@@ -264,23 +264,18 @@ async fn settings_hint_refreshes_the_live_chat_route_without_overwriting_the_sav
         model: "fixture".into(),
         reasoning_effort: Some(ReasoningEffort::High),
     };
-    a.set_chat_route(&route).await.unwrap();
+    let save = wire::UpdateSettingsRequest {
+        chat_route: Some(route),
+        ..Default::default()
+    };
+    assert!(!a.update_settings(&save).await.unwrap().restart_required);
     let live = next(&mut inbox).await;
     assert_eq!(live.position(), initial.position());
     assert!(live.data.hints.settings > initial.data.hints.settings);
     let current = b.bootstrap().await.unwrap().chat_route.unwrap();
     let saved = b.settings().await.unwrap().chat_route.unwrap();
     assert_eq!(current.reasoning_effort, Some(ReasoningEffort::High));
-    assert_eq!(saved.reasoning_effort, None);
-
-    let save = wire::UpdateSettingsRequest {
-        chat_route: Some(route),
-        ..Default::default()
-    };
-    assert!(!a.update_settings(&save).await.unwrap().restart_required);
-    assert!(next(&mut inbox).await.data.hints.settings > live.data.hints.settings);
-    let saved = b.settings().await.unwrap().chat_route.unwrap();
-    assert_eq!(saved.reasoning_effort, current.reasoning_effort);
+    assert_eq!(saved, current);
     server.shutdown().await;
 }
 

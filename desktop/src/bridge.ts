@@ -68,7 +68,6 @@ export const bridge = {
     ]);
     return { bootstrap, settings };
   },
-  setChatRoute: (route: RouteConfig) => decode<RouteConfig>(api.setChatRoute(JSON.stringify(route))),
   updateSettings: (input: UpdateSettingsRequest) => decode<UpdateSettingsResponse>(api.updateSettings(JSON.stringify(input))),
   listProjects: () => decode<ProjectRecord[]>(api.listProjects()),
   createProject: (input: ProjectEdit) => decode<ProjectRecord>(api.createProject(JSON.stringify(input))),

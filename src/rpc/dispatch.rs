@@ -26,9 +26,6 @@ pub(super) async fn ready(app: &Composition, request: Request) -> Reply<Response
                 settings: convert::settings(result.settings)?,
             }
         }
-        SetChatRoute(route) => Response::ChatRoute(convert::route(
-            control::route(app, convert::route_request(route)).await?,
-        )),
         ProbeMagpie(patch) => {
             let config = super::settings::override_config(app.registry().configured(), &patch)
                 .map_err(invalid)?;

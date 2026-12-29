@@ -29,13 +29,6 @@ fn profile() -> Profile {
     }
 }
 
-fn model_route() -> ModelRoute {
-    ModelRoute {
-        model: "local".into(),
-        reasoning_effort: None,
-    }
-}
-
 #[test]
 fn all_client_frames_and_commands() {
     use Request::*;
@@ -86,7 +79,6 @@ fn all_client_frames_and_commands() {
             }),
             ..Default::default()
         }),
-        SetChatRoute(model_route()),
         ProbeMagpie(Default::default()),
         RefreshModels,
         ListProfiles,
@@ -351,7 +343,6 @@ fn all_response_payloads() {
             restart_required: true,
             settings: settings(),
         },
-        Response::ChatRoute(model_route()),
         Response::Gateway(gateway()),
         Response::Profiles(vec![profile()]),
         Response::Candidates(vec![Candidate {

@@ -217,16 +217,6 @@ impl Peer {
                     restart_required: false,
                 }
             }
-            Request::SetChatRoute(primary) => {
-                self.record(
-                    "route",
-                    json!(convert::route_request(ModelRoute {
-                        model: primary.model.clone(),
-                        reasoning_effort: primary.reasoning_effort
-                    })),
-                );
-                Response::ChatRoute(primary)
-            }
             Request::ListSessions => Response::Sessions(
                 decode::<Vec<wire::Session>>(&self.bootstrap["sessions"])
                     .into_iter()
