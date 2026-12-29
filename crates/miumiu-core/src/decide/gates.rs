@@ -74,6 +74,13 @@ impl SessionView {
             .ok_or(Rejection::CallMismatch)
     }
 
+    fn belongs_to(&self, root: &SessionView) -> bool {
+        match self.head.spec.kind {
+            SessionKind::Child { parent, .. } => parent == root.head.spec.id,
+            _ => self.head.spec.id == root.head.spec.id,
+        }
+    }
+
     /// Both proposal and final Intent must check the exact approval subject.
     pub fn approval(
         &self,
@@ -81,11 +88,7 @@ impl SessionView {
         intent: &Intent,
         policy: Gate,
     ) -> Result<Approval, Rejection> {
-        let owner = match self.head.spec.kind {
-            SessionKind::Child { parent, .. } => parent,
-            _ => self.head.spec.id,
-        };
-        if root.head.spec.id != owner || policy == Gate::Refuse {
+        if !self.belongs_to(root) || policy == Gate::Refuse {
             return Err(Rejection::Denied);
         }
         let retry = root.state.retry_subject(intent);
@@ -113,6 +116,56 @@ impl SessionView {
             Approval::Proceed
         })
     }
+}
+
+/// An Owner answer plus every live approval its session grant covers.
+/// Each session appears at most once; the answered session is first.
+#[allow(clippy::too_many_arguments)]
+pub fn answer_in_tree<'a>(
+    view: &SessionView,
+    root: &SessionView,
+    gate: GateId,
+    revision: GateRevision,
+    answer: Answer,
+    tree: impl IntoIterator<Item = &'a SessionView>,
+    live: &BTreeSet<GateId>,
+    env: &Supplied,
+) -> Result<Vec<ChangeSet>, Rejection> {
+    if !view.belongs_to(root) {
+        return Err(Rejection::Denied);
+    }
+    let mut clicked = Decision::new(view, root, env);
+    let grant = answer == Answer::AcceptForSession;
+    clicked.answer(gate, revision, answer)?;
+    if !grant {
+        return Ok(vec![clicked.into_change()?]);
+    }
+    let Ask::Approval {
+        subject: Some(subject),
+        ..
+    } = view.gates[&gate].ask
+    else {
+        return Err(Rejection::InvalidAnswer);
+    };
+    clicked.settle(subject, live)?;
+    let mut batch = vec![clicked.into_change()?];
+    let mut seen = BTreeSet::from([view.head.spec.id]);
+    if seen.insert(root.head.spec.id) {
+        let mut owner = Decision::new(root, root, env);
+        owner.change.state.grant(subject);
+        owner.settle(subject, live)?;
+        batch.push(owner.into_change()?);
+    }
+    for other in tree {
+        if !other.belongs_to(root) || !seen.insert(other.head.spec.id) {
+            continue;
+        }
+        let mut decision = Decision::new(other, root, env);
+        if decision.settle(subject, live)? > 0 {
+            batch.push(decision.into_change()?);
+        }
+    }
+    Ok(batch)
 }
 
 /// A child's verdict and the root's retry restriction must commit together.
@@ -207,6 +260,26 @@ impl Decision<'_> {
             _ => return Err(Rejection::InvalidAnswer),
         }
         self.verdict(id, answer, Actor::Owner)
+    }
+
+    fn settle(&mut self, subject: Digest, live: &BTreeSet<GateId>) -> Result<usize, Rejection> {
+        let Some(turn) = self.view.active().filter(|t| t.state == TurnState::Running) else {
+            return Ok(0);
+        };
+        let mut count = 0;
+        for (&id, gate) in &self.view.gates {
+            if gate.turn != turn.id
+                || gate.answer.is_some()
+                || self.change.gates.contains_key(&id)
+                || !live.contains(&id)
+                || !matches!(gate.ask, Ask::Approval { subject: Some(s), .. } if s == subject)
+            {
+                continue;
+            }
+            self.verdict(id, Answer::Accept, Actor::Kernel)?;
+            count += 1;
+        }
+        Ok(count)
     }
 
     pub(super) fn resolve(

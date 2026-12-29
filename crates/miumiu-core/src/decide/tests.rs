@@ -709,3 +709,149 @@ fn mode_changes_are_owner_only_idle_and_bounded_and_bind_receipts() {
         Err(Rejection::NeedsBranch(ceiling))
     );
 }
+
+fn approval_gate(view: &mut SessionView, n: u128, subject: Option<Digest>) -> GateId {
+    let id = GateId(Uuid::from_u128(n));
+    view.gates.insert(
+        id,
+        GateRecord {
+            turn: view.active().unwrap().id,
+            revision: 1,
+            ask: Ask::Approval {
+                call: call(n),
+                description: "edit".into(),
+                subject,
+            },
+            answer: None,
+        },
+    );
+    id
+}
+
+#[test]
+fn session_grant_settles_only_live_matching_approvals_in_owner_first_order() {
+    let mut view = started();
+    let sibling = intent(1);
+    let subject = Some(sibling.policy.subject());
+    let other = approval_gate(&mut view, 1, subject);
+    let clicked = approval_gate(&mut view, 2, subject);
+    approval_gate(&mut view, 3, Some([0; 32]));
+    approval_gate(&mut view, 4, None);
+    let question = approval_gate(&mut view, 5, subject);
+    view.gates.get_mut(&question).unwrap().ask = Ask::Question {
+        text: "why?".into(),
+    };
+    let effect = approval_gate(&mut view, 6, subject);
+    view.gates.get_mut(&effect).unwrap().ask = Ask::ConfirmEffect {
+        call: call(6),
+        claim: ResourceClaim::Workspace("/project".into()),
+    };
+    let stale = approval_gate(&mut view, 7, subject);
+    view.gates.get_mut(&stale).unwrap().turn = 0;
+    let closed = approval_gate(&mut view, 8, subject);
+    view.gates.get_mut(&closed).unwrap().answer = Some(Answer::Decline);
+    let live = view.gates.keys().copied().collect();
+    approval_gate(&mut view, 9, subject);
+    let mut batch = answer_in_tree(
+        &view,
+        &view,
+        clicked,
+        1,
+        Answer::AcceptForSession,
+        [&view],
+        &live,
+        &env(),
+    )
+    .unwrap();
+    assert_eq!(batch.len(), 1);
+    let change = batch.pop().unwrap();
+    assert_eq!(change.gates.len(), 2);
+    assert_eq!(change.state.version, view.state.version + 1);
+    assert!(matches!(change.entries.as_slice(), [
+        Record { entry: Entry::Verdict { gate: a, answer: Answer::AcceptForSession, by: Actor::Owner }, seq: first, .. },
+        Record { entry: Entry::Verdict { gate: b, answer: Answer::Accept, by: Actor::Kernel }, seq: second, .. }
+    ] if *a == clicked && *b == other && *first == view.state.seq + 1 && *second == first + 1));
+    view.apply(change).unwrap();
+    assert_eq!(
+        view.approval(&view, &sibling, crate::permission::Gate::Ask),
+        Ok(Approval::Proceed)
+    );
+}
+
+#[test]
+fn child_grant_updates_each_affected_session_once_and_stays_in_its_tree() {
+    let mut root = started();
+    let subject = [1; 32];
+    let root_gate = approval_gate(&mut root, 1, Some(subject));
+    let child = |n, parent, key| {
+        let mut view = started();
+        view.head.spec.id = SessionId(Uuid::from_u128(n));
+        view.head.spec.session_root = parent;
+        view.head.spec.kind = SessionKind::Child {
+            parent,
+            call: call(n),
+        };
+        let gate = approval_gate(&mut view, n, Some(key));
+        (view, gate)
+    };
+    let id = root.head.spec.id;
+    let (a, clicked) = child(2, id, subject);
+    let (b, other) = child(3, id, subject);
+    let (c, different) = child(4, id, [2; 32]);
+    let (foreign, outside) = child(5, SessionId(Uuid::from_u128(10)), subject);
+    let (mut stopping, stopped) = child(6, id, subject);
+    stopping.turn.as_mut().unwrap().state = TurnState::Stopping;
+    let live = BTreeSet::from([root_gate, clicked, other, different, outside, stopped]);
+    let tree = [&root, &a, &b, &c, &foreign, &stopping, &b];
+    assert_eq!(
+        answer_in_tree(
+            &foreign,
+            &root,
+            outside,
+            1,
+            Answer::AcceptForSession,
+            tree,
+            &live,
+            &env()
+        ),
+        Err(Rejection::Denied)
+    );
+    for answer in [
+        Answer::Accept,
+        Answer::Decline,
+        Answer::DeclineWithReason("no".into()),
+        Answer::Cancel,
+    ] {
+        let batch =
+            answer_in_tree(&a, &root, clicked, 1, answer.clone(), tree, &live, &env()).unwrap();
+        assert_eq!(
+            batch,
+            [decide(&a, Command::Answer(clicked, 1, answer), &env()).unwrap()]
+        );
+    }
+    let batch = answer_in_tree(
+        &a,
+        &root,
+        clicked,
+        1,
+        Answer::AcceptForSession,
+        tree,
+        &live,
+        &env(),
+    )
+    .unwrap();
+    assert_eq!(batch.len(), 3);
+    assert!(batch[1].state.grants.contains(&subject));
+    assert!(!batch[0].state.grants.contains(&subject));
+    for (change, (view, gate, answer)) in batch.iter().zip([
+        (&a, clicked, Answer::AcceptForSession),
+        (&root, root_gate, Answer::Accept),
+        (&b, other, Answer::Accept),
+    ]) {
+        assert_eq!(change.session, view.head.spec.id);
+        assert_eq!(change.expected_version, Some(view.state.version));
+        assert_eq!(change.entries.len(), 1);
+        assert_eq!(change.entries[0].seq, view.state.seq + 1);
+        assert_eq!(change.gates[&gate].answer, Some(answer));
+    }
+}
