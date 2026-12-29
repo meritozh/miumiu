@@ -222,7 +222,13 @@ pub fn open(data: Open) -> wire::Open {
         agent: match o.agent {
             Agent::Builtin => wire::Agent::Builtin,
             Agent::External { profile } => wire::Agent::External { profile },
-            Agent::Pinned { model } => wire::Agent::Pinned { model },
+            Agent::Pinned {
+                model,
+                reasoning_effort,
+            } => wire::Agent::Pinned {
+                model,
+                reasoning_effort,
+            },
         },
     });
     wire::Open {

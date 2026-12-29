@@ -3,6 +3,7 @@
 use super::Composition;
 use crate::kernel::OpenSession;
 use anyhow::{ensure, Result};
+use miumiu_core::llm::{ReasoningEffort, RouteConfig};
 use miumiu_core::{
     agents::BUILTIN,
     permission::{Asked, DriverModes},
@@ -18,6 +19,7 @@ pub enum SessionAgent<'a> {
     Builtin,
     Pinned {
         model: &'a str,
+        reasoning_effort: Option<ReasoningEffort>,
     },
     External(&'a str),
 }
@@ -69,9 +71,15 @@ impl Composition {
                 });
             }
             SessionAgent::Builtin => None,
-            SessionAgent::Pinned { model } => Some(model),
+            SessionAgent::Pinned {
+                model,
+                reasoning_effort,
+            } => Some(RouteConfig {
+                model: model.into(),
+                reasoning_effort,
+            }),
         };
-        let (model, trusted) = self.router.session_binding(pinned)?;
+        let (model, trusted) = self.router.session_binding(pinned.as_ref())?;
         let disclose_memory = trusted && features.contains_feature_id(KNOWLEDGE_MEMORY);
         let system = self.prompts.system(&features, &cwd, options.project);
         Ok(OpenSession {

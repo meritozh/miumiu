@@ -84,6 +84,38 @@ impl Server {
 }
 
 #[tokio::test]
+async fn pinned_effort_is_projected_without_changing_the_default() {
+    let server = Server::start([]).await;
+    let a = &server.a;
+    a.refresh_models().await.unwrap();
+    let before = a.bootstrap().await.unwrap().chat_route;
+    let reasoning_effort = Some(miumiu_core::llm::ReasoningEffort::High);
+    let id = a
+        .open(&wire::Open {
+            fork: None,
+            options: Some(wire::Options {
+                agent: wire::Agent::Pinned {
+                    model: "fixture".into(),
+                    reasoning_effort,
+                },
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        a.session(id).await.unwrap().head.route,
+        Some(wire::SessionRoute {
+            binding: wire::RouteBinding::Pinned,
+            model: "fixture".into(),
+            reasoning_effort
+        })
+    );
+    assert_eq!(a.bootstrap().await.unwrap().chat_route, before);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn store_failure_retires_the_connection_and_restart_reads_durable_state() {
     let server = Server::start([]).await;
     let saved = server

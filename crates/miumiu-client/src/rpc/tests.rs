@@ -3,6 +3,13 @@ use miumiu_core::permission::RuntimeMode;
 use serde::de::DeserializeOwned;
 use std::io::ErrorKind;
 
+#[test]
+fn pinned_agent_json() {
+    let value = serde_json::json!({"kind":"pinned","model":"m","reasoningEffort":"high"});
+    let agent: crate::Agent = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(serde_json::to_value(agent).unwrap(), value);
+}
+
 #[track_caller]
 fn round_trip<T: Serialize + DeserializeOwned>(frame: T) {
     let bytes = postcard::to_allocvec(&frame).unwrap();
@@ -120,7 +127,10 @@ fn all_client_frames_and_commands() {
                 at: None,
             }),
             options: Some(Options {
-                agent: Agent::Pinned { model: "m".into() },
+                agent: Agent::Pinned {
+                    model: "m".into(),
+                    reasoning_effort: Some(miumiu_core::llm::ReasoningEffort::High),
+                },
                 ..Default::default()
             }),
         }),
@@ -260,7 +270,11 @@ fn session() -> Session {
             project_id: None,
             workspace_root: "/".into(),
             agent: "a".into(),
-            model: "m".into(),
+            route: Some(crate::SessionRoute {
+                binding: crate::RouteBinding::Pinned,
+                model: "m".into(),
+                reasoning_effort: None,
+            }),
             ceiling: Default::default(),
             forked_from: Some(crate::Fork { session: id, at: 0 }),
             epoch: 0,

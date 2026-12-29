@@ -170,6 +170,7 @@ pub enum Agent {
     Builtin,
     Pinned {
         model: String,
+        reasoning_effort: Option<ReasoningEffort>,
     },
     External {
         profile: String,

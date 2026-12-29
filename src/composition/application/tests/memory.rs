@@ -203,6 +203,7 @@ async fn untrusted_pinned_chat_has_no_disclosure_but_trusted_upkeep_still_distil
     let open = app
         .prepare_session(SessionOptions {
             agent: SessionAgent::Pinned {
+                reasoning_effort: None,
                 model: "other/fixture",
             },
             ..Default::default()
@@ -401,6 +402,7 @@ async fn cold_forks_cannot_redisclose_memory_entries_to_another_project_or_untru
     let mut untrusted = app
         .prepare_session(SessionOptions {
             agent: SessionAgent::Pinned {
+                reasoning_effort: None,
                 model: "other/fixture",
             },
             ..Default::default()

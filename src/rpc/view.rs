@@ -22,7 +22,18 @@ fn head(head: HeadRecord) -> wire::Head {
             AgentRef::Builtin { route } => route,
             AgentRef::External { profile } => profile,
         },
-        model: spec.model.id,
+        route: crate::llm::router::binding(&spec.model).map(|binding| {
+            use crate::llm::router::Binding;
+            let (binding, model) = match binding {
+                Binding::Default { model } => (wire::RouteBinding::Default, model),
+                Binding::Pinned { model } => (wire::RouteBinding::Pinned, model),
+            };
+            wire::SessionRoute {
+                binding,
+                model: model.into(),
+                reasoning_effort: spec.model.reasoning_effort,
+            }
+        }),
         ceiling: spec.mode_ceiling,
         forked_from: spec
             .forked_from

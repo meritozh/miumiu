@@ -11,6 +11,79 @@ const NAME: &str = "vendor/same-name";
 
 const OTHER: &str = "other/vendor/same-name";
 
+fn pin(model: &str) -> RouteConfig {
+    RouteConfig {
+        model: model.into(),
+        reasoning_effort: None,
+    }
+}
+
+fn change_default(router: &LlmRouter, model: &str, effort: ReasoningEffort) {
+    let mut cfg = config();
+    cfg.routing.insert(
+        TaskType::Chat,
+        RouteConfig {
+            model: model.into(),
+            reasoning_effort: Some(effort),
+        },
+    );
+    router.registry().reload(&cfg, &Default::default(), false);
+}
+
+#[tokio::test]
+async fn a_pin_normalizes_once_then_rejects_effort_loss() {
+    let (router, primary, _) = fixture().await;
+    let pinned = router
+        .session_model(Some(&RouteConfig {
+            model: NAME.into(),
+            reasoning_effort: Some(ReasoningEffort::Max),
+        }))
+        .unwrap();
+    assert_eq!(pinned.reasoning_effort, Some(ReasoningEffort::High));
+    let registry = router.registry();
+    let mut report = registry.status();
+    report.models[0].reasoning = vec![ReasoningEffort::Low];
+    assert!(registry.publish(registry.begin_refresh().0, report));
+    assert!(router
+        .input_tokens(&pinned)
+        .unwrap_err()
+        .to_string()
+        .contains("route changed"));
+    assert!(router.stream(request(&pinned)).await.is_err());
+    assert_eq!(primary.request_count(), 0);
+}
+
+#[tokio::test]
+async fn a_pin_survives_default_effort_changes_but_not_an_owner_trust_flip() {
+    let (router, _, other) = fixture().await;
+    let chat = router.session_model(None).unwrap();
+    let (pinned, trusted) = router.session_binding(Some(&pin(OTHER))).unwrap();
+    assert!(!trusted);
+    assert_eq!(binding(&chat), Some(Binding::Default { model: NAME }));
+    assert_eq!(binding(&pinned), Some(Binding::Pinned { model: OTHER }));
+    assert_eq!(
+        binding(&Model {
+            id: "acp/codex".into(),
+            reasoning_effort: None
+        }),
+        None
+    );
+    let mut stream = router.stream(request(&pinned)).await.unwrap();
+    stream.next().await.unwrap().unwrap();
+    change_default(&router, NAME, ReasoningEffort::Low);
+    assert!(router.input_tokens(&chat).is_err());
+    assert!(matches!(
+        stream.next().await,
+        Some(Ok(ModelStreamEvent::Completed(_)))
+    ));
+    router.complete(request(&pinned)).await.unwrap();
+    change_default(&router, OTHER, ReasoningEffort::High);
+    assert!(router.session_binding(Some(&pin(OTHER))).unwrap().1);
+    assert!(router.input_tokens(&pinned).is_err());
+    assert!(router.stream(request(&pinned)).await.is_err());
+    assert_eq!(other.request_count(), 2);
+}
+
 fn models() -> Vec<ModelInfo> {
     let mut chat = fixture_model(NAME, "a");
     chat.limit = ModelLimit {
@@ -32,7 +105,8 @@ fn config() -> LlmConfig {
 async fn fixture() -> (LlmRouter, MockModel, MockModel) {
     let registry = Arc::new(Registry::new(&config(), &Default::default()));
     let primary = MockModel::from_stream_turns([vec![Mock::text("primary")]]);
-    let other = MockModel::from_stream_turns([vec![Mock::text("other")]]);
+    let other =
+        MockModel::from_stream_turns([vec![Mock::text("other")], vec![Mock::text("again")]]);
     let (a, b) = (primary.clone(), other.clone());
     let upstream = Upstream::fixed(
         models(),
@@ -69,7 +143,7 @@ fn request(model: &Model) -> ModelRequest {
 async fn frozen_routes_share_a_router_but_keep_model_limits_and_prefixes() {
     let (router, primary, other) = fixture().await;
     let chat = router.session_model(None).unwrap();
-    let pinned = router.session_model(Some(OTHER)).unwrap();
+    let pinned = router.session_model(Some(&pin(OTHER))).unwrap();
     assert_ne!(chat.id, pinned.id);
     assert_eq!(chat.reasoning_effort, Some(ReasoningEffort::High));
     assert_eq!(router.input_tokens(&chat).unwrap(), 14000);
@@ -180,16 +254,17 @@ async fn failed_calls_are_not_replayed_and_only_compatible_changes_preserve_sess
     assert!(publish(report));
     assert!(router.stream(request(&chat)).await.is_err());
     assert_eq!(primary.request_count(), 2);
-    assert!(router.session_model(Some("unknown")).is_err());
+    assert!(router.session_model(Some(&pin("unknown"))).is_err());
 }
 
 #[tokio::test]
 async fn memory_trust_is_frozen_for_pins() {
     let (router, primary, other) = fixture().await;
-    let pin = Some(OTHER);
+    let other_route = pin(OTHER);
+    let pin_route = Some(&other_route);
     assert!(router.session_binding(None).unwrap().1);
-    assert!(!router.session_binding(pin).unwrap().1);
-    assert!(router.session_binding(Some(NAME)).unwrap().1);
+    assert!(!router.session_binding(pin_route).unwrap().1);
+    assert!(router.session_binding(Some(&pin(NAME))).unwrap().1);
 
     let mut trusted = config();
     trusted.memory_inference.trusted_owners.push("b".into());
@@ -199,7 +274,7 @@ async fn memory_trust_is_frozen_for_pins() {
     let (chat, true) = router.session_binding(None).unwrap() else {
         panic!("trusted chat")
     };
-    let (pinned, true) = router.session_binding(pin).unwrap() else {
+    let (pinned, true) = router.session_binding(pin_route).unwrap() else {
         panic!("trusted pin")
     };
 

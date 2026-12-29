@@ -6,6 +6,7 @@ use super::{
     types::{AssistantMessage, ChatRequest},
 };
 use miumiu_core::model::ModelRequest;
+pub use session::{binding, Binding};
 use std::sync::Arc;
 
 pub struct LlmRouter {

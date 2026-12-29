@@ -1,3 +1,4 @@
+use miumiu_core::llm::ReasoningEffort;
 use miumiu_core::permission::{EffectiveMode, InteractionMode, RuntimeMode};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -58,6 +59,8 @@ pub enum Agent {
     Builtin,
     Pinned {
         model: String,
+        #[serde(rename = "reasoningEffort", default)]
+        reasoning_effort: Option<ReasoningEffort>,
     },
     External {
         profile: String,
@@ -92,13 +95,28 @@ pub struct Title {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub enum RouteBinding {
+    Default,
+    Pinned,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRoute {
+    pub binding: RouteBinding,
+    pub model: String,
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Head {
     pub id: Uuid,
     pub parent: Option<Uuid>,
     pub project_id: Option<String>,
     pub workspace_root: String,
     pub agent: String,
-    pub model: String,
+    pub route: Option<SessionRoute>,
     pub ceiling: EffectiveMode,
     pub forked_from: Option<Fork>,
     pub epoch: u64,

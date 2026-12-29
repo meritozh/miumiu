@@ -1,7 +1,10 @@
 //! A generation uses the exact model frozen when the session opened.
 use super::{LlmRouter, Registry};
 use crate::llm::window::WindowBudget;
-use crate::llm::{registry::RoutedModel, types::TaskType};
+use crate::llm::{
+    registry::RoutedModel,
+    types::{RouteConfig, TaskType},
+};
 use anyhow::{ensure, Context};
 use futures::StreamExt;
 use miumiu_core::model::{
@@ -9,6 +12,26 @@ use miumiu_core::model::{
 };
 use miumiu_core::session::Model;
 use std::sync::Arc;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Binding<'a> {
+    Default { model: &'a str },
+    Pinned { model: &'a str },
+}
+
+/// Only the router interprets durable ids. Upstream names may contain slashes.
+pub fn binding(model: &Model) -> Option<Binding<'_>> {
+    let (scope, rest) = model.id.split_once('/')?;
+    let (stamp, model) = rest.split_once('/')?;
+    if stamp.is_empty() || model.is_empty() {
+        return None;
+    }
+    match scope {
+        "chat" => Some(Binding::Default { model }),
+        "pinned" => Some(Binding::Pinned { model }),
+        _ => None,
+    }
+}
 
 struct Route {
     routed: RoutedModel,
@@ -18,9 +41,9 @@ struct Route {
 }
 
 impl Route {
-    fn resolve(registry: &Registry, pinned: Option<&str>) -> anyhow::Result<Self> {
+    fn resolve(registry: &Registry, pinned: Option<&RouteConfig>) -> anyhow::Result<Self> {
         let (routed, trusted) = match pinned {
-            Some(id) => registry.resolve_pinned(id)?,
+            Some(route) => registry.resolve_pinned(route)?,
             None => registry.resolve(TaskType::Chat)?,
         };
         let info = &routed.model;
@@ -52,16 +75,14 @@ impl Route {
     }
 
     fn current(registry: &Registry, frozen: &Model) -> anyhow::Result<Self> {
-        // Only the router interprets this durable id. Preserve
-        // slashes in arbitrary user-defined upstream model names.
-        let pinned = match frozen.id.strip_prefix("pinned/") {
-            Some(rest) => {
-                let (_, name) = rest.split_once('/').context("missing model")?;
-                Some(name)
-            }
-            None => None,
+        let pinned = match binding(frozen).context("unknown model binding")? {
+            Binding::Default { .. } => None,
+            Binding::Pinned { model } => Some(RouteConfig {
+                model: model.to_owned(),
+                reasoning_effort: frozen.reasoning_effort,
+            }),
         };
-        let route = Self::resolve(registry, pinned)?;
+        let route = Self::resolve(registry, pinned.as_ref())?;
         ensure!(
             route.model == *frozen,
             "model route changed; open or fork a session"
@@ -84,13 +105,13 @@ fn invalid(error: anyhow::Error) -> ModelError {
 impl LlmRouter {
     /// Resolve the default chat route or an explicit profile pin at open.
     /// The returned id is opaque to the kernel and survives daemon restart.
-    pub fn session_model(&self, pinned: Option<&str>) -> anyhow::Result<Model> {
+    pub fn session_model(&self, pinned: Option<&RouteConfig>) -> anyhow::Result<Model> {
         Ok(self.session_binding(pinned)?.0)
     }
 
     /// The trust bit is part of the opaque binding. Even a pinned model
     /// must refuse a frozen card if a settings change revokes that trust.
-    pub fn session_binding(&self, pinned: Option<&str>) -> anyhow::Result<(Model, bool)> {
+    pub fn session_binding(&self, pinned: Option<&RouteConfig>) -> anyhow::Result<(Model, bool)> {
         let route = Route::resolve(&self.registry, pinned)?;
         Ok((route.model, route.trusted))
     }

@@ -114,7 +114,13 @@ pub(super) fn open(o: view::Open) -> Open {
         mode: o.mode,
         agent: match o.agent {
             view::Agent::Builtin => Agent::Builtin,
-            view::Agent::Pinned { model } => Agent::Pinned { model },
+            view::Agent::Pinned {
+                model,
+                reasoning_effort,
+            } => Agent::Pinned {
+                model,
+                reasoning_effort,
+            },
             view::Agent::External { profile } => Agent::External { profile },
         },
     });

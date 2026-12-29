@@ -145,14 +145,12 @@ impl Registry {
         state.resolve(route.clone())
     }
 
-    pub fn resolve_pinned(&self, model: &str) -> Result<(RoutedModel, bool)> {
-        self.state
-            .read()
-            .expect("registry lock poisoned")
-            .resolve(RouteConfig {
-                model: model.to_owned(),
-                reasoning_effort: None,
-            })
+    pub fn resolve_pinned(&self, route: &RouteConfig) -> Result<(RoutedModel, bool)> {
+        let state = self.state.read().expect("registry lock poisoned");
+        let normalized = state
+            .report
+            .chat_route(&route.model, route.reasoning_effort)?;
+        state.resolve(normalized)
     }
 
     pub fn chat_route(&self, model: &str, effort: Option<ReasoningEffort>) -> Result<RouteConfig> {

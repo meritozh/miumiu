@@ -196,6 +196,7 @@ async fn runtime_profile_and_route_trust_limit_builtin_cards_and_exclude_externa
     let pinned = app
         .prepare_session(SessionOptions {
             agent: SessionAgent::Pinned {
+                reasoning_effort: None,
                 model: "other/fixture",
             },
             ..Default::default()
