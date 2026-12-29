@@ -25,6 +25,7 @@ fn desktop_command_and_frame_views_round_trip() {
     round_trip::<Open>(&wire["open"]);
     round_trip::<Input>(&wire["input"]);
     round_trip::<GateCommand>(&wire["answer"]);
+    round_trip::<Entry>(&wire["declinedVerdict"]);
     let snapshot = round_trip::<SessionFrame>(&wire["snapshot"]);
     let delta = round_trip::<SessionFrame>(&wire["delta"]);
     let inbox = round_trip::<InboxFrame>(&wire["inbox"]);

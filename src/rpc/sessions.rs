@@ -161,6 +161,7 @@ pub(crate) async fn gate(app: &Composition, id: Uuid, action: wire::GateCommand)
                 wire::Answer::Accept => Answer::Accept,
                 wire::Answer::AcceptForSession => Answer::AcceptForSession,
                 wire::Answer::Decline => Answer::Decline,
+                wire::Answer::DeclineWithReason(reason) => Answer::DeclineWithReason(reason),
                 wire::Answer::Cancel => Answer::Cancel,
                 wire::Answer::Text(text) => Answer::Text(text),
             };

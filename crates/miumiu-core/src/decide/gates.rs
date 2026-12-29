@@ -99,6 +99,9 @@ impl SessionView {
             }
             return match &gate.answer {
                 Some(Answer::Accept | Answer::AcceptForSession) => Ok(Approval::Proceed),
+                Some(Answer::DeclineWithReason(reason)) => {
+                    Ok(Approval::Declined(Some(reason.clone())))
+                }
                 Some(Answer::Decline) => Ok(Approval::Declined(None)),
                 _ => Err(Rejection::Denied),
             };
@@ -197,6 +200,8 @@ impl Decision<'_> {
                     self.change.state.grant(*subject);
                 }
             }
+            (Ask::Approval { .. }, Answer::DeclineWithReason(reason))
+                if !reason.trim().is_empty() => {}
             (Ask::Question { .. }, Answer::Text(text)) if !text.trim().is_empty() => {}
             (Ask::Question { .. } | Ask::Approval { .. }, Answer::Cancel) => self.stop()?,
             _ => return Err(Rejection::InvalidAnswer),

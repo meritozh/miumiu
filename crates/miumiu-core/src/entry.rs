@@ -226,6 +226,7 @@ pub enum Answer {
         resolution: Resolution,
     },
     Interrupted,
+    DeclineWithReason(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

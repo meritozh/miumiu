@@ -830,3 +830,45 @@ fn review_pages_cross_classes_and_drop_confirmed_or_forgotten_facts() {
             .is_empty());
     }
 }
+
+#[test]
+fn only_a_decline_with_owner_text_can_source_feedback() {
+    for answer in [
+        Answer::Decline,
+        Answer::DeclineWithReason("read only".into()),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Store::create(dir.path().join("db")).unwrap();
+        let mut chat = start(&db, sid(1));
+        apply(
+            &db,
+            &mut chat,
+            event(Event::Gate(Ask::Approval {
+                call: intent().call,
+                description: "write".into(),
+                subject: None,
+            })),
+        );
+        apply(
+            &db,
+            &mut chat,
+            Command::Answer(supplied().ids.gate.unwrap(), 1, answer.clone()),
+        );
+        let seq = chat.state.seq;
+        apply(
+            &db,
+            &mut chat,
+            event(Event::Finish(Outcome::Completed, Usage::default())),
+        );
+        let feedback = source(FactClass::Feedback, "read only", vec![seq]);
+        let result = db.commit_memory(&round(&chat, vec![feedback]), 1);
+        if answer == Answer::Decline {
+            assert!(matches!(result, Err(StoreError::Invalid(_))));
+        } else {
+            let (_, Applied::Proposals(proposals)) = result.unwrap() else {
+                panic!()
+            };
+            assert_eq!(proposals.changed.len(), 1);
+        }
+    }
+}

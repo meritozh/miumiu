@@ -6,7 +6,7 @@ use super::*;
 use miumiu_core::{
     alignment::{assign_tier, FactClass, MemoryEvent, Provenance, Scope, Tier, Why},
     decide::{TurnRecord, TurnState},
-    entry::{Author, Entry, Record, ToolResult},
+    entry::{Actor, Answer, Author, Entry, Record, ToolResult},
     session::{Seq, SessionSpec},
 };
 use std::collections::BTreeSet;
@@ -535,6 +535,11 @@ impl Writer<'_> {
             match row.entry {
                 Entry::Input {
                     author: Author::Owner,
+                    ..
+                }
+                | Entry::Verdict {
+                    by: Actor::Owner,
+                    answer: Answer::DeclineWithReason(_),
                     ..
                 } => {}
                 Entry::Outcome {

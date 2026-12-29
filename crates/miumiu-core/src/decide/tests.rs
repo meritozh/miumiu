@@ -232,6 +232,8 @@ fn gate_cas_accepts_one_compatible_answer_and_denial_blocks_dispatch() {
     );
     for bad in [
         Answer::AcceptForSession,
+        Answer::DeclineWithReason(String::new()),
+        Answer::DeclineWithReason("  \t".into()),
         Answer::Text("x".into()),
         Answer::Interrupted,
     ] {
@@ -240,6 +242,23 @@ fn gate_cas_accepts_one_compatible_answer_and_denial_blocks_dispatch() {
             Err(Rejection::InvalidAnswer)
         );
     }
+    let reason = Answer::DeclineWithReason("read only".into());
+    let mut question = started();
+    commit(
+        &mut question,
+        event(Event::Gate(Ask::Question {
+            text: "why?".into(),
+        })),
+    );
+    assert_eq!(
+        decide(&question, Command::Answer(id, 1, reason.clone()), &env()),
+        Err(Rejection::InvalidAnswer)
+    );
+    let mut declined = view.clone();
+    commit(&mut declined, Command::Answer(id, 1, reason.clone()));
+    assert!(
+        matches!(&declined.window.last().unwrap().entry, Entry::Verdict { by: Actor::Owner, answer, .. } if *answer == reason)
+    );
     let loser = decide(&view, Command::Answer(id, 1, Answer::Accept), &env()).unwrap();
     commit(&mut view, Command::Answer(id, 1, Answer::Decline));
     assert_eq!(view.apply(loser), Err(Rejection::Stale));

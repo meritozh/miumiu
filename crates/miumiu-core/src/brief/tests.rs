@@ -205,3 +205,29 @@ fn delegation_needs_a_matching_task_pin_and_media_is_never_silently_dropped() {
     assert_eq!(delta(&log, 0), Err(DisclosureError::Media));
     assert_eq!(brief(spec(), &log), Err(DisclosureError::Media));
 }
+
+#[test]
+fn owner_quotes_exclude_decline_reasons() {
+    let log = [
+        input(1, "previous"),
+        record(
+            2,
+            Entry::Verdict {
+                gate: crate::session::GateId(Uuid::from_u128(2)),
+                by: crate::entry::Actor::Owner,
+                answer: crate::entry::Answer::DeclineWithReason("private correction".into()),
+            },
+        ),
+        input(3, "latest"),
+    ];
+    let package = brief(
+        Brief {
+            max_owner_quotes: 10,
+            ..spec()
+        },
+        &log,
+    )
+    .unwrap();
+    assert!(package.prompt.contains("previous"));
+    assert!(!package.prompt.contains("private correction"));
+}

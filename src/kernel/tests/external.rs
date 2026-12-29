@@ -516,3 +516,36 @@ async fn a_narrower_mode_changes_the_external_brief_and_breaks_continuation() {
     }
     kernel.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn external_decline_delivers_only_reject_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let ask = Asking::about("shell", v2::ToolKind::Execute, &[]);
+    let (drivers, agent) = peer(dir.path(), Script::answering([Prompted::Ask(vec![ask])]));
+    let kernel = Kernel::start(
+        mmdb::Store::create(dir.path().join("store")).unwrap(),
+        drivers,
+    )
+    .unwrap();
+    let id = kernel.open(expert(dir.path())).await.unwrap();
+    let mut inbox = kernel.inbox(None);
+    kernel
+        .submit(id, input("inspect", WhenBusy::Reject))
+        .await
+        .unwrap();
+    let (gate, row) = control::approval(&mut inbox).await;
+    assert!(agent.seen.lock().unwrap().permissions.is_empty());
+    kernel
+        .answer(
+            gate,
+            row.gate.revision,
+            Answer::DeclineWithReason("private correction".into()),
+        )
+        .await
+        .unwrap();
+    let mut watch = kernel.watch(id, None);
+    through_turn(&mut watch, 1).await;
+    assert!(matches!(&agent.seen.lock().unwrap().permissions[..],
+        [v2::RequestPermissionOutcome::Selected(s)] if s.option_id.to_string() == "option-2"));
+    kernel.shutdown().await.unwrap();
+}

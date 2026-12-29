@@ -65,6 +65,15 @@
     "whenBusy": "queue",
     "selfContained": false
   },
+  "declinedVerdict": {
+    "seq": 4,
+    "turn": 1,
+    "atMs": 1004,
+    "kind": "verdict",
+    "gate": "01940101-0000-7000-8000-000000000003",
+    "verdict": { "answer": { "declineWithReason": "Ask before writing" } },
+    "byOwner": true
+  },
   "answer": {
     "kind": "answer",
     "revision": 1,

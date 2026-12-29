@@ -177,6 +177,13 @@ fn all_client_frames_and_commands() {
             id,
             command: GateCommand::Answer {
                 revision: 1,
+                answer: crate::Answer::DeclineWithReason("Ask before writing".into()),
+            },
+        },
+        SubmitGate {
+            id,
+            command: GateCommand::Answer {
+                revision: 1,
                 answer: crate::Answer::Accept,
             },
         },

@@ -222,6 +222,7 @@ pub enum Answer {
     Decline,
     Cancel,
     Text(String),
+    DeclineWithReason(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

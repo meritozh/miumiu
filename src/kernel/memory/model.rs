@@ -5,7 +5,7 @@ use crate::kernel::{store::Reader, Committer};
 use miumiu_core::{
     alignment::{FactClass, FactId, Tier, MAX_RECALL_BYTES, MAX_ZOOM_BYTES},
     decide::Rejection,
-    entry::{Author, Entry, Part, ToolResult},
+    entry::{Actor, Answer, Author, Entry, Part, ToolResult},
     memory::{provider_safe_text, text_looks_sensitive},
     session::{Seq, SessionSpec},
 };
@@ -210,6 +210,11 @@ fn evidence(db: &mmdb::ReadView, content: SourceContent) -> Result<(&'static str
                 .join("\n");
             Ok(("Owner input", text))
         }
+        Entry::Verdict {
+            by: Actor::Owner,
+            answer: Answer::DeclineWithReason(reason),
+            ..
+        } => Ok(("Owner decline reason", reason)),
         Entry::Outcome {
             result: ToolResult::Ok(output),
             ..

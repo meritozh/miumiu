@@ -4,7 +4,9 @@ use super::distill::{DistillRecord, DistillSource};
 use crate::kernel::{Kernel, SessionSummary};
 use miumiu_core::{
     decide::TurnState,
-    entry::{Author, Entry, Execution, ModelItem, Outcome, Part, Record, ToolResult},
+    entry::{
+        Actor, Answer, Author, Entry, Execution, ModelItem, Outcome, Part, Record, ToolResult,
+    },
     session::{AttemptNo, CallId, Seq},
 };
 
@@ -144,6 +146,11 @@ impl Turn {
                     .join("\n");
                 (DistillSource::User, text)
             }
+            Entry::Verdict {
+                by: Actor::Owner,
+                answer: Answer::DeclineWithReason(reason),
+                ..
+            } => (DistillSource::User, reason),
             Entry::Model { items, .. } => {
                 if items
                     .iter()
@@ -184,5 +191,31 @@ impl Turn {
         };
         text.truncate(text.floor_char_boundary(RECORD_BYTES));
         Some(DistillRecord { source, text })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use miumiu_core::session::GateId;
+
+    #[test]
+    fn only_owner_decline_reasons_are_user_evidence() {
+        let evidence = |by, answer| {
+            Turn::default().evidence(
+                Entry::Verdict {
+                    gate: GateId(uuid::Uuid::nil()),
+                    by,
+                    answer,
+                },
+                &|_| false,
+            )
+        };
+        let reason = Answer::DeclineWithReason("read only".into());
+        let record = evidence(Actor::Owner, reason.clone()).unwrap();
+        assert_eq!(record.source, DistillSource::User);
+        assert_eq!(record.text, "read only");
+        assert!(evidence(Actor::Owner, Answer::Decline).is_none());
+        assert!(evidence(Actor::Kernel, reason).is_none());
     }
 }

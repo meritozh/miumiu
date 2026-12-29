@@ -226,7 +226,8 @@ impl Tree {
         let response = match answer {
             Answer::Accept | Answer::AcceptForSession => Verdict::Allow,
             Answer::Cancel => Verdict::Cancel,
-            _ => Verdict::Reject,
+            Answer::Decline | Answer::DeclineWithReason(_) => Verdict::Reject,
+            Answer::Text(_) | Answer::Interrupted | Answer::Resolved { .. } => Verdict::Reject,
         };
         let cancel = answer == Answer::Cancel;
         let verdict = session.decide(Command::Answer(gate, revision, answer))?;

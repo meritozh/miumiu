@@ -401,3 +401,80 @@ async fn a_chat_turn_asks_for_its_sessions_modes() {
         .all(|r| !r.tools.iter().any(|t| t.name == "write")));
     kernel.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn decline_reasons_reach_the_model_and_zoom_redacts_sensitive_evidence() {
+    use crate::kernel::memory::{Distillation, DistilledChange, ModelMemory};
+    use miumiu_core::{alignment::FactClass, memory::SENSITIVE_ITEM_WITHHELD};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().join("workspace");
+    let model =
+        MockModel::from_stream_turns([vec![write()], vec![append()], vec![Mock::text("ok")]]);
+    let mut open = required(&cwd);
+    open.disclose_memory = true;
+    let (kernel, id) = start(dir.path(), model.clone(), open).await;
+    let mut inbox = kernel.inbox(None);
+    submit(&kernel, id).await;
+    let reasons = ["keep the workspace read only", "password=secret-value"];
+    for reason in reasons {
+        let (gate, row) = approval(&mut inbox).await;
+        kernel
+            .answer(
+                gate,
+                row.gate.revision,
+                Answer::DeclineWithReason(reason.into()),
+            )
+            .await
+            .unwrap();
+    }
+    let records = through_turn(&mut kernel.watch(id, None), 1).await;
+    let expected = format!("the owner declined this tool call: {}", reasons[0]);
+    assert!(records.iter().any(|r| matches!(&r.entry, Entry::Outcome { result: ToolResult::Err(output), .. } if output.text() == expected)));
+    assert!(model.requests()[1]
+        .messages
+        .last()
+        .unwrap()
+        .text_estimate()
+        .contains(&expected));
+    let changes = records
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.entry,
+                Entry::Verdict {
+                    by: Actor::Owner,
+                    answer: Answer::DeclineWithReason(_),
+                    ..
+                }
+            )
+        })
+        .map(|r| DistilledChange::Add {
+            class: FactClass::Feedback,
+            text: format!("review change {}", r.seq),
+            sources: vec![r.seq],
+        })
+        .collect();
+    let facts = kernel
+        .distill(Distillation {
+            session: id,
+            from: 0,
+            through: records.last().unwrap().seq,
+            changes,
+        })
+        .await
+        .unwrap()
+        .changed;
+    assert_eq!(facts.len(), 2);
+    let head = kernel.head(id).await.unwrap().head;
+    let memory =
+        ModelMemory::for_turn(&kernel.reader, &kernel.writer, &head.spec, None, 1).unwrap();
+    let visible = memory.zoom(facts[0], None).await.unwrap();
+    assert!(visible.contains("Owner decline reason") && visible.ends_with(reasons[0]));
+    assert!(memory
+        .zoom(facts[1], None)
+        .await
+        .unwrap()
+        .ends_with(SENSITIVE_ITEM_WITHHELD));
+    kernel.shutdown().await.unwrap();
+}

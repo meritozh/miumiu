@@ -99,6 +99,7 @@ fn verdict(value: log::Answer) -> wire::Verdict {
         log::Answer::Accept => Answer::Accept,
         log::Answer::AcceptForSession => Answer::AcceptForSession,
         log::Answer::Decline => Answer::Decline,
+        log::Answer::DeclineWithReason(reason) => Answer::DeclineWithReason(reason),
         log::Answer::Cancel => Answer::Cancel,
         log::Answer::Text(text) => Answer::Text(text),
         log::Answer::Interrupted => return Verdict::Interrupted,
