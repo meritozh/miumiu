@@ -260,6 +260,8 @@ settings:
     folder: "默认工作区文件夹"
     browseA11y: "浏览默认工作区"
   route:
+    effort: "默认推理强度"
+    affected: "更改默认路由将影响 %{count} 个会话（其中 %{running} 个正在运行或停止中）。请新建会话或分支以继续。"
     none: "还没有配置默认模型。"
     active: "当前模型 · %{model}"
     activeWithEffort: "当前模型 · %{model}（%{effort}）"

@@ -20,10 +20,11 @@ type Revision = { revision: number };
 type ProjectEdit = { name?: string; workspaceRoot?: string | null; instructions?: string | null };
 type Fork = { session: string; at: number | null };
 type ModeChange = { kind: "applied" } | { kind: "needsBranch"; mode: Mode };
-type Options = {
+export type Agent = { kind: "builtin" } | { kind: "external"; profile: string } | ({ kind: "pinned" } & RouteConfig);
+export type Options = {
   projectId: string | null;
   mode?: Partial<Mode>;
-  agent?: { kind: "builtin" } | { kind: "external"; profile: string };
+  agent?: Agent;
 };
 type Receipt = { status: "pending" | "accepted" | "withdrawn" | "tombstone" };
 

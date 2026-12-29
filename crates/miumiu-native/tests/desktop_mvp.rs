@@ -333,6 +333,19 @@ impl Peer {
         }
         if !body["options"].is_null() {
             fork["head"]["projectId"] = body["options"]["projectId"].clone();
+            let agent = &body["options"]["agent"];
+            fork["head"]["route"] = match agent["kind"].as_str() {
+                Some("external") => {
+                    fork["head"]["agent"] = agent["profile"].clone();
+                    Value::Null
+                }
+                Some("pinned") => json!({"binding":"pinned", "model":agent["model"], "reasoningEffort":agent["reasoningEffort"]}),
+                _ => {
+                    let mut route = self.bootstrap["chatRoute"].clone();
+                    route["binding"] = json!("default");
+                    route
+                }
+            };
         }
         fork["through"] = json!(body["fork"]["at"].as_u64().unwrap_or(0));
         if fork["through"] == 0 {
@@ -598,7 +611,10 @@ fn setup_create_project_change_model_and_filter_workspace_through_native_binding
             assert!(!p.setup);
             assert_eq!(p.requests[0].1["addCuaMcp"], false);
             assert_eq!(p.requests[1].1["options"]["projectId"], "trip");
-            assert_eq!(p.requests[2].1["model"], "second");
+            assert_eq!(p.requests[2].0, "open");
+            let agent = &p.requests[2].1["options"]["agent"];
+            assert_eq!(agent["kind"], "pinned");
+            assert_eq!(agent["model"], "second");
         },
     );
 }

@@ -5,7 +5,8 @@ import { t } from "nsh/i18n";
 import {
   activeProject,
   activeSessionExpired,
-  chatRoute,
+  activeSession,
+  composerRoute,
   composerText,
   formatReasoningEffort,
   magpie,
@@ -39,20 +40,26 @@ export function Composer() {
   const pickerOpen = signal(false);
   let pickerButtonRef: ViewRef | undefined;
 
+  const showPicker = () => !activeSession() || activeSession()?.head.agent === "builtin";
+  const displayEffort = () => {
+    const effort = composerRoute()?.reasoningEffort;
+    return effort && (activeSession() || selectedModel()?.reasoning.includes(effort)) ? effort : null;
+  };
   const displayModelName = () =>
     selectedModel()?.name ??
-    chatRoute()?.model ??
+    composerRoute()?.model ??
     (selectableModels().length ? t("composer.selectModel") : t("composer.configureModel"));
   const hasPayload = () =>
     composerText().trim().length > 0 || pendingAttachments().length > 0;
 
   const handleSelectModel = (m: ModelInfo) => {
-    void setModelAndEffort(m.id, chatRoute()?.reasoningEffort);
+    void setModelAndEffort(m.id, composerRoute()?.reasoningEffort ?? null);
   };
 
   const handleSelectEffort = (effort: ReasoningEffort) => {
     const activeModel = selectedModel();
     if (activeModel) void setModelAndEffort(activeModel.id, effort);
+    pickerOpen.set(false);
   };
 
   return (
@@ -115,24 +122,26 @@ export function Composer() {
             <View class="flex-row items-center gap-2">
               <ModePicker />
               <HarnessPicker />
-              <View
-                ref={(el) => {
-                  pickerButtonRef = el;
-                }}
-                testID="model-picker-btn"
-                role="button"
-                accessibilityLabel={t("composer.modelPicker")}
-                class="flex-row items-center gap-1.5 rounded-full border border-border bg-background px-3 py-1.5 hover:bg-secondary active:bg-secondary"
-                onPress={() => pickerOpen.update((open) => !open)}
-              >
-                <CloudModelIcon size={14} />
-                <Text class="text-[12px] font-medium text-foreground">{displayModelName()}</Text>
-                <If when={selectedModelSupportsReasoning()}>
-                  <Text testID="composer-effort-label" class="text-[12px] text-muted-foreground">
-                    {formatReasoningEffort(chatRoute()?.reasoningEffort)}
-                  </Text>
-                </If>
-              </View>
+              <If when={showPicker()}>
+                <View
+                  ref={(el) => {
+                    pickerButtonRef = el;
+                  }}
+                  testID="model-picker-btn"
+                  role="button"
+                  accessibilityLabel={t("composer.modelPicker")}
+                  class="flex-row items-center gap-1.5 rounded-full border border-border bg-background px-3 py-1.5 hover:bg-secondary active:bg-secondary"
+                  onPress={() => pickerOpen.update((open) => !open)}
+                >
+                  <CloudModelIcon size={14} />
+                  <Text class="text-[12px] font-medium text-foreground">{displayModelName()}</Text>
+                  <If when={selectedModelSupportsReasoning()}>
+                    <Text testID="composer-effort-label" class="text-[12px] text-muted-foreground">
+                      {formatReasoningEffort(displayEffort())}
+                    </Text>
+                  </If>
+                </View>
+              </If>
 
               <If
                 when={isStreamingActive()}
@@ -175,7 +184,7 @@ export function Composer() {
         </View>
       </View>
 
-      <If when={pickerOpen()}>
+      <If when={showPicker() && pickerOpen()}>
         <Overlay
           anchor={pickerButtonRef}
           placement="top"
@@ -203,7 +212,7 @@ export function Composer() {
                           testID={`effort-${opt()}`}
                           label={label()}
                           accessibilityLabel={t("composer.effortA11y", { effort: label() })}
-                          active={chatRoute()?.reasoningEffort === opt()}
+                          active={composerRoute()?.reasoningEffort === opt()}
                           class="flex-1 items-center py-1 rounded-md"
                           idleClass="hover:bg-background/60"
                           onPress={() => handleSelectEffort(opt())}

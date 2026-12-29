@@ -1,8 +1,8 @@
 import { layoutPersistence } from "./layout/persistence";
 import { defaultLayout, openPanel, togglePanel, visible, type LayoutDoc } from "./layout/doc";
-import { batch, computed, locale, setColorScheme, signal } from "nsh";
+import { batch, computed, linkedSignal, locale, setColorScheme, signal } from "nsh";
 import { setLocale, t } from "nsh/i18n";
-import { bridge, type CoreStatus } from "./bridge";
+import { bridge, type Agent, type CoreStatus, type Options } from "./bridge";
 import { rpcCode } from "./daemonError";
 import {
   displayTurns, openGates, type Entry, type Gate, type GateCommand, type Hints, type InboxFrame,
@@ -181,8 +181,30 @@ export const activeWorkspaceRoot = computed(() => {
 });
 export const ungroupedSessions = computed(() => sessions().filter((s) => !projects().some(p => p.id === s.head.projectId)));
 export const selectableModels = computed(() => magpie()?.models ?? []);
+const pendingRoute = linkedSignal<RouteConfig | null>(() => {
+  activeSessionId();
+  return null;
+});
+
+export const composerRoute = computed<RouteConfig | null>(() => {
+  const session = activeSession();
+  return session ? session.head.route : pendingRoute() ?? chatRoute();
+});
+
+export const defaultFollowers = computed(() => {
+  const route = chatRoute();
+  const followers = sessions().filter(({ head, expiredAtMs }) =>
+    expiredAtMs == null && head.route?.binding === "default" &&
+    head.route.model === route?.model && head.route.reasoningEffort === (route?.reasoningEffort ?? null),
+  );
+  return {
+    count: followers.length,
+    running: followers.filter(s => s.state === "running" || s.state === "stopping").length,
+  };
+});
+
 export const selectedModel = computed<ModelInfo | null>(() =>
-  selectableModels().find((m) => m.id === chatRoute()?.model) ?? null,
+  selectableModels().find((m) => m.id === composerRoute()?.model) ?? null,
 );
 
 export function gatewayStatus(report: Gateway | null): string {
@@ -714,14 +736,19 @@ async function openChat(...args: Parameters<typeof bridge.openSession>) {
   return session;
 }
 
+function newChatOptions(extra: Partial<Options> = {}): Options {
+  const route = pendingRoute();
+  return { projectId: null, ...extra, ...(route ? { agent: { kind: "pinned", ...route } as const } : {}) };
+}
+
 export async function createNewChat(projectId?: string | null): Promise<void> {
-  if (!chatRoute() && !projectId) {
+  if (!(activeSession() ? chatRoute() : composerRoute()) && !projectId) {
     showChat();
     follow(null);
     return;
   }
   await withErrorToast(async () => {
-    await openChat({ projectId: projectId ?? null });
+    await openChat(newChatOptions({ projectId: projectId ?? null }));
     if (projectId) expandedProjects.update(prev => ({ ...prev, [projectId]: true }));
   });
 }
@@ -941,7 +968,7 @@ export async function sendMessage(): Promise<void> {
   if (error) return showError(error);
   sending.set(true);
   try {
-    const session = activeSession() ?? await openChat();
+    const session = activeSession() ?? await openChat(newChatOptions());
     if (!session) return;
     await submit(session.head.id, { text, attachments });
     if (composerText().trim() === text) composerText.set("");
@@ -1030,10 +1057,17 @@ export async function forkFromTurn(turn: EnrichedTurn): Promise<void> {
   if (session && at !== null) await withErrorToast(() => openChat(undefined, { session, at }));
 }
 
-function openBranch(session: Session | null, agent: string, mode: Mode | undefined = session?.mode) {
+function agentOf({ head }: Session): Agent {
+  if (head.agent !== "builtin") return { kind: "external", profile: head.agent };
+  if (head.route?.binding !== "pinned") return { kind: "builtin" };
+  const { model, reasoningEffort } = head.route;
+  return { kind: "pinned", model, reasoningEffort };
+}
+
+function openBranch(session: Session | null, agent: Agent, mode: Mode | undefined = session?.mode) {
   return openChat({
     projectId: session?.head.projectId ?? null,
-    agent: agent === "builtin" ? { kind: "builtin" } : { kind: "external", profile: agent },
+    agent,
     mode: mode && { runtime: mode.runtime, interaction: mode.interaction },
   }, session ? { session: session.head.id, at: null } : undefined);
 }
@@ -1041,11 +1075,11 @@ function openBranch(session: Session | null, agent: string, mode: Mode | undefin
 export async function changeMode(mode: Partial<Mode>) {
   await withErrorToast(async () => {
     const session = activeSession();
-    if (!session) return openChat({ projectId: null, mode });
+    if (!session) return openChat(newChatOptions({ mode }));
     const generation = sessionGeneration;
     const result = await bridge.changeMode(session.head.id, mode);
     if (generation !== sessionGeneration) return;
-    if (result.kind === "needsBranch") return openBranch(session, session.head.agent, result.mode);
+    if (result.kind === "needsBranch") return openBranch(session, agentOf(session), result.mode);
     await refreshSessions();
   });
 }
@@ -1057,7 +1091,7 @@ export async function refreshCandidates() {
 export async function changeAgent(id: string) {
   const session = activeSession();
   if (session?.head.agent === id) return;
-  await withErrorToast(() => openBranch(session, id));
+  await withErrorToast(() => openBranch(session, id === "builtin" ? { kind: "builtin" } : { kind: "external", profile: id }));
 }
 
 export async function setModelAndEffort(
@@ -1065,13 +1099,15 @@ export async function setModelAndEffort(
   reasoningEffort: ReasoningEffort | null | undefined,
 ) {
   const session = activeSession();
-  const generation = sessionGeneration;
-  await withErrorToast(async () => {
-    const route = await bridge.setChatRoute({ model, reasoningEffort });
-    settingsRead++;
-    chatRoute.set(route);
-    if (generation === sessionGeneration && session) await openBranch(session, "builtin");
-  });
+  const route = { model, reasoningEffort: reasoningEffort ?? null };
+  if (!session) {
+    pendingRoute.set(route);
+    return;
+  }
+  if (session.head.agent !== "builtin") return;
+  const current = session.head.route;
+  if (current?.model === model && current.reasoningEffort === route.reasoningEffort) return;
+  await withErrorToast(() => openBranch(session, { kind: "pinned", ...route }));
 }
 
 export async function pickAttachments(): Promise<void> {

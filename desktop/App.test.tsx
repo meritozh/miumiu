@@ -39,7 +39,7 @@ const online = {
 
 const mode = { runtime: "approval-required", interaction: "default", fallback: false };
 const session = (id: string, title: string, lastActivityMs = 0) => ({
-  head: { ...fixture.snapshot.data.head, id }, title, mode: { ...mode },
+  head: { ...fixture.snapshot.data.head, id, route: { binding: "default", model: "gpt-4o", reasoningEffort: null } as { binding: string; model: string; reasoningEffort: string | null } | null }, title, mode: { ...mode },
   lastActivityMs, lastTurn: 0, expiredAtMs: null as number | null, pending: [] as string[], state: null as null | string,
 });
 const commandRequest = (id: string, root: string, description: string) => ({
@@ -84,12 +84,14 @@ function createNativeStubs(opts: StubOptions) {
   const authenticated = !opts.unconfigured;
   const route = opts.unconfigured || opts.onlineWithoutRoute ? null : { model: "gpt-4o" };
   const first = session("sess-1", "New Chat", 1);
+  const initial = opts.bootstrapChatRoute !== undefined ? opts.bootstrapChatRoute : route;
+  first.head.route = initial ? { binding: "default", model: initial.model, reasoningEffort: opts.bootstrapChatRoute?.reasoningEffort ?? null } : null;
   first.pending = opts.pending ?? [];
   const bootstrap = {
     ...fixture.bootstrap, features: Object.keys(opts.grants ?? { "knowledge/memory": {} }),
-    sessions: [first, ...(opts.extraSessions ?? [])],
+    sessions: [...(initial ? [first] : []), ...(opts.extraSessions ?? [])],
     magpie: authenticated ? online : { ...online, connection: "unreachable", models: [] },
-    chatRoute: opts.bootstrapChatRoute !== undefined ? opts.bootstrapChatRoute : route,
+    chatRoute: initial,
   };
   const settingsUpdates: Record<string, unknown>[] = [];
   const settings = {
@@ -196,7 +198,7 @@ function createNativeStubs(opts: StubOptions) {
         },
         "MiuMiuNative.watchSession": (id: string) => {
           loadedSessions.push(id);
-          return { ...fixture.snapshot, cursor: 0, data: { head: { ...fixture.snapshot.data.head, id }, entries: [], draft: null } };
+          return { ...fixture.snapshot, cursor: 0, data: { head: bootstrap.sessions.find(s => s.head.id === id)?.head, entries: [], draft: null } };
         },
         "MiuMiuNative.probeMagpie": () => JSON.stringify(online),
         "MiuMiuNative.refreshModels": () => {
@@ -212,8 +214,7 @@ function createNativeStubs(opts: StubOptions) {
         "MiuMiuNative.workspaceFiles": () => JSON.stringify({ files: ["README.md"] }),
         "MiuMiuNative.listProjects": () => "[]",
         "MiuMiuNative.setChatRoute": (raw: string) => {
-          bootstrap.chatRoute = JSON.parse(raw);
-          return raw;
+          throw new Error("Unexpected route change");
         },
         "MiuMiuNative.listMemories": (raw: string) => {
           const body = JSON.parse(raw);
@@ -257,6 +258,12 @@ function createNativeStubs(opts: StubOptions) {
           opened.push(request);
           const branch = session(`fork-${opened.length}`, "New branch", 4);
           branch.head.agent = request.options?.agent?.profile ?? "builtin";
+          const agent = request.options?.agent;
+          const selected = agent?.kind === "pinned" ? agent : bootstrap.chatRoute;
+          branch.head.route = branch.head.agent === "builtin" && selected ? {
+            binding: agent?.kind === "pinned" ? "pinned" : "default",
+            model: selected.model, reasoningEffort: selected.reasoningEffort ?? null,
+          } : null;
           Object.assign(branch.mode, request.options?.mode);
           bootstrap.sessions.push(branch);
           return JSON.stringify(branch.head.id);
@@ -278,7 +285,9 @@ function createNativeStubs(opts: StubOptions) {
         },
         "MiuMiuNative.withdrawInput": (_id: string, id: string) => {
           withdrawals.push(id);
-          first.pending = first.pending.filter(x => x !== id);
+          const initial = opts.bootstrapChatRoute !== undefined ? opts.bootstrapChatRoute : route;
+  first.head.route = initial ? { binding: "default", model: initial.model, reasoningEffort: opts.bootstrapChatRoute?.reasoningEffort ?? null } : null;
+  first.pending = first.pending.filter(x => x !== id);
           return "null";
         },
         "MiuMiuNative.stopTurn": (id: string) => { stopped.push(id); return "null"; },
@@ -337,7 +346,10 @@ test("onboarding submits setup and enters workspace", async () => {
 });
 
 test("the picker refreshes Magpie and offers only advertised reasoning levels", async () => {
-  const { app } = await openApp({ needsSetup: false, bootstrapChatRoute: { model: "gpt-4.1" } });
+  const { app, stubs } = await openApp({
+    needsSetup: false, bootstrapChatRoute: { model: "gpt-4.1" },
+    branchMode: { runtime: "full-access", interaction: "default" },
+  });
   await app.waitFor("id:model-picker-btn");
   await app.press("id:model-picker-btn");
   await app.press("id:model-refresh");
@@ -345,7 +357,24 @@ test("the picker refreshes Magpie and offers only advertised reasoning levels", 
   expect(app.shows("id:effort-low")).toBe(false);
   expect(app.shows("id:effort-max")).toBe(false);
   await app.press("id:effort-xhigh");
+  await app.waitFor("id:session-row-fork-1");
   await app.waitFor("Extra high");
+  const agent = { kind: "pinned", model: "gpt-4.1", reasoningEffort: "xhigh" };
+  expect(stubs.opened).toEqual([{
+    fork: { session: "sess-1", at: null },
+    options: { projectId: null, agent, mode: { runtime: "approval-required", interaction: "default" } },
+  }]);
+  await app.press("id:model-picker-btn");
+  await app.press("id:effort-xhigh");
+  expect(stubs.opened.length).toBe(1);
+  await app.press("id:mode-picker-btn");
+  await app.press("id:mode-option-full-access");
+  await app.waitFor("id:session-row-fork-2");
+  expect(stubs.opened[1]).toEqual({
+    fork: { session: "fork-1", at: null },
+    options: { projectId: null, agent, mode: { runtime: "full-access", interaction: "default" } },
+  });
+  expect(stubs.getSettingsUpdates()).toEqual([]);
 });
 
 test("refreshing unchanged gateway settings publishes models for the composer", async () => {
@@ -410,25 +439,31 @@ test("a profile without a memory grant has no Memories entry", async () => {
   expect(app.shows("id:memories-btn")).toBe(false);
 });
 
-test("initializes model selector from live bootstrap chatRoute and preserves it across settings saves", async () => {
-  const { app } = await openApp({
-    needsSetup: false,
-    bootstrapChatRoute: { model: "gpt-4.1", reasoningEffort: "high" },
-    settingsChatRoute: { model: "gpt-4o" },
+test("Settings saves effort alone and warns about matching default sessions", async () => {
+  const route = { model: "gpt-4.1", reasoningEffort: "high" };
+  const running = session("running", "Running");
+  running.state = "stopping";
+  running.head.route = { ...route, binding: "default" };
+  const pinned = session("pin", "Pinned");
+  pinned.head.route = { ...route, binding: "pinned" };
+  const expired = session("expired", "Expired");
+  expired.expiredAtMs = 1;
+  expired.head.route = running.head.route;
+  const { app, stubs } = await openApp({
+    needsSetup: false, bootstrapChatRoute: route, settingsChatRoute: route,
+    extraSessions: [running, pinned, expired, otherChat],
   });
-  await app.waitFor("id:model-picker-btn");
-  expect(app.texts()).toContain("GPT-4.1");
-  expect(app.texts()).not.toContain("GPT-4o");
-
   await app.press("id:settings-btn");
-  await app.waitFor("id:save-settings-btn");
+  await app.waitFor("id:settings-effort-xhigh");
+  expect(app.shows("id:settings-route-affected")).toBe(false);
+  await app.press("id:settings-effort-xhigh");
+  await app.waitFor("id:settings-route-affected");
+  expect(app.texts().join(" ")).toContain("2 open chats (1 running or stopping)");
   await app.press("id:save-settings-btn");
   await app.waitFor("Settings saved.");
-
+  expect(stubs.getSettingsUpdates()[0].chatRoute).toEqual({ model: "gpt-4.1", reasoningEffort: "xhigh" });
   await app.press("id:settings-back-btn");
-  await app.waitFor("id:model-picker-btn");
-  expect(app.texts()).toContain("GPT-4.1");
-  expect(app.texts()).not.toContain("GPT-4o");
+  await app.waitFor("High");
 });
 
 test("onboarding skip enters workspace and lets user connect Magpie in settings", async () => {
@@ -473,14 +508,20 @@ test("blocks message submission without clearing composer when Magpie is online 
   expect(stubs.getSentMessages().length).toBe(0);
 
   await app.press("id:model-picker-btn");
-  await app.waitFor("id:model-option-gpt-4o");
-  await app.press("id:model-option-gpt-4o");
-  await app.waitFor("GPT-4o");
+  await app.press("id:model-option-gpt-4.1");
+  await app.press("id:model-picker-btn");
+  await app.press("id:effort-high");
+  await app.waitFor("High");
+  expect(stubs.opened).toEqual([]);
+  expect(stubs.getSettingsUpdates()).toEqual([]);
   expect(app.shows("id:open-settings-cta")).toBe(false);
 
   await app.press("id:send-btn");
   expect(stubs.getSentMessages().length).toBe(1);
   expect(stubs.getSentMessages()[0].text).toBe("Hello before route");
+  expect(stubs.opened).toEqual([{
+    options: { projectId: null, agent: { kind: "pinned", model: "gpt-4.1", reasoningEffort: "high" } },
+  }]);
 });
 
 test("a message the daemon refuses before admission stays in the composer", async () => {
@@ -876,6 +917,7 @@ test("a mode edit stays in the chat and an agent selection starts a branch", asy
   await app.press("id:harness-picker-btn");
   await app.waitFor("id:harness-option-reviewer");
   await app.press("id:harness-option-reviewer");
+  await app.waitFor("id:model-picker-btn", { state: "gone" });
   await app.waitFor("id:session-row-fork-1");
   expect(stubs.opened[0]).toEqual({
     fork: { session: "sess-1", at: null },
@@ -935,7 +977,7 @@ test("switching models preserves the effective permissions of the selected chat"
   await app.waitFor("id:session-row-fork-1");
   expect(stubs.opened).toEqual([{
     fork: { session: "sess-1", at: null },
-    options: { projectId: null, agent: { kind: "builtin" }, mode: { runtime: "approval-required", interaction: "plan" } },
+    options: { projectId: null, agent: { kind: "pinned", model: "gpt-4.1", reasoningEffort: null }, mode: { runtime: "approval-required", interaction: "plan" } },
   }]);
 });
 

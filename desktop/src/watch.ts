@@ -1,11 +1,18 @@
-import type { ArtifactRef, ConversationItemRecord, EnrichedTurn, SessionImage } from "./types";
+import type { ArtifactRef, ConversationItemRecord, EnrichedTurn, ReasoningEffort, SessionImage } from "./types";
 
 export type RuntimeMode = "approval-required" | "auto" | "auto-accept-edits" | "full-access";
 export interface Mode {
   runtime: RuntimeMode;
   interaction: "plan" | "default";
 }
+export type RouteBinding = "default" | "pinned";
+export interface SessionRoute {
+  binding: RouteBinding;
+  model: string;
+  reasoningEffort: ReasoningEffort | null;
+}
 export interface Head {
+  route: SessionRoute | null;
   id: string;
   parent: string | null;
   projectId: string | null;

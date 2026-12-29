@@ -6,6 +6,7 @@ import { bridge } from "../bridge";
 import {
   appearance,
   chatRoute,
+  defaultFollowers,
   formatReasoningEffort,
   LANGUAGE_SETTINGS,
   language,
@@ -40,6 +41,17 @@ function draftOf<T>(fromSaved: (snap: SettingsSnapshot | null) => T) {
 export function SettingsView() {
   const wsDraft = draftOf((snap) => snap?.workspaceRoot ?? workspaceRoot());
   const draft = magpieDraft(settingsSnapshot);
+  const effort = draftOf(snap => snap?.chatRoute?.reasoningEffort ?? null);
+  const levels = () => draft.report()?.models.find(m => m.id === draft.model())?.reasoning ?? [];
+  const chosenEffort = () => {
+    const value = effort();
+    return value && levels().includes(value) ? value : null;
+  };
+  const routeDirty = () => {
+    const saved = settingsSnapshot()?.chatRoute;
+    return draft.model() !== (saved?.model ?? "") ||
+      (levels().length > 0 && effort() !== (saved?.reasoningEffort ?? null));
+  };
   const saving = signal(false);
   const saved = signal(false);
 
@@ -63,15 +75,8 @@ export function SettingsView() {
         ...(nextWs && nextWs !== (snap?.workspaceRoot ?? workspaceRoot())
           ? { workspaceRoot: nextWs }
           : {}),
-        ...(chosenModel && chosenModel !== snap?.chatRoute?.model
-          ? {
-              chatRoute: {
-                model: chosenModel,
-                ...(snap?.chatRoute?.reasoningEffort
-                  ? { reasoningEffort: snap.chatRoute.reasoningEffort }
-                  : {}),
-              },
-            }
+        ...(chosenModel && routeDirty()
+          ? { chatRoute: { model: chosenModel, reasoningEffort: chosenEffort() } }
           : {}),
       };
 
@@ -174,6 +179,24 @@ export function SettingsView() {
         <View class="rounded-2xl border border-border bg-card p-4 gap-3">
           <Text class="text-[14px] font-semibold text-foreground">{t("magpie.title")}</Text>
           <MagpieFields draft={draft} prefix="settings" />
+          <If when={levels().length > 0}>
+            <Text class="text-[12px] font-medium text-foreground">{t("settings.route.effort")}</Text>
+            <View class="flex-row items-center gap-2">
+              <PillOption testID="settings-effort-auto" label={formatReasoningEffort(null)}
+                active={chosenEffort() === null} onPress={() => effort.set(null)} />
+              <Each of={levels()} key={opt => opt}>
+                {opt => (
+                  <PillOption testID={`settings-effort-${opt()}`} label={formatReasoningEffort(opt())}
+                    active={chosenEffort() === opt()} onPress={() => effort.set(opt())} />
+                )}
+              </Each>
+            </View>
+          </If>
+          <If when={routeDirty() && defaultFollowers().count > 0}>
+            <Text testID="settings-route-affected" class="text-[12px] text-foreground">
+              {t("settings.route.affected", defaultFollowers())}
+            </Text>
+          </If>
           <If
             when={chatRoute()}
             else={<Text class="text-[12px] text-muted-foreground">{t("settings.route.none")}</Text>}
