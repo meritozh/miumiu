@@ -97,6 +97,16 @@ onboarding:
   submitA11y: "保存并继续"
 
 sidebar:
+  attention:
+    needsOwner: "等你处理"
+    working: "进行中"
+    failedUnseen: "失败"
+    finishedUnseen: "新回复"
+    rowA11y: "%{title}，%{status}"
+  status:
+    working: "运行中"
+    failed: "失败"
+    new: "新"
   hide: "隐藏侧边栏"
   quickNewChat: "快速新建对话"
   projects: "项目"

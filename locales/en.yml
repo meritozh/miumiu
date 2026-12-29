@@ -97,6 +97,16 @@ onboarding:
   submitA11y: "Save and Continue"
 
 sidebar:
+  attention:
+    needsOwner: "Needs you"
+    working: "Running"
+    failedUnseen: "Failed"
+    finishedUnseen: "New replies"
+    rowA11y: "%{title}, %{status}"
+  status:
+    working: "Running"
+    failed: "Failed"
+    new: "New"
   hide: "Hide sidebar"
   quickNewChat: "Quick new chat"
   projects: "Projects"

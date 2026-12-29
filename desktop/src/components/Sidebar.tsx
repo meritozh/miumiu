@@ -3,10 +3,11 @@ import { Scroll, Text, View } from "nsh";
 import { t } from "nsh/i18n";
 import {
   activeSessionId,
+  attentionSectionList,
   chatsExpanded,
   isProjectExpanded,
   openPendingSession,
-  pendingBySession,
+  sessionAttention,
   pendingGateCount,
   projectModal,
   projects,
@@ -31,19 +32,42 @@ import {
 } from "./Icons";
 import { IconButton } from "./ui";
 
-function SessionRow(props: { session: Session; indented?: boolean }) {
-  const isSelected = () => chatOpen() && activeSessionId() === props.session.head.id;
+function SessionRow(props: { session: Session; place: "attention" | "list"; indented?: boolean }) {
+  const id = () => props.session.head.id;
+  const prefix = props.place === "attention" ? "sidebar-attention" : "session";
+  const title = () => props.session.title || t("sidebar.untitledChatA11y");
+  const project = () => props.place === "attention" && props.session.head.projectId
+    ? projects().find(p => p.id === props.session.head.projectId) : undefined;
+  const isSelected = () => chatOpen() && activeSessionId() === id();
+  const badge = () => {
+    const state = sessionAttention()[id()];
+    switch (state?.kind) {
+      case "needsOwner":
+        return { key: "pending", label: t("sidebar.sessionPending", { count: state.gates }), color: "text-primary" };
+      case "working":
+        return { key: "status", label: t("sidebar.status.working"), color: "text-muted-foreground" };
+      case "failedUnseen":
+        return { key: "status", label: t("sidebar.status.failed"), color: "text-destructive" };
+      case "finishedUnseen":
+        return { key: "status", label: t("sidebar.status.new"), color: "text-primary" };
+      case "expired":
+        return { key: "expired", label: t("sidebar.expired"), color: "text-muted-foreground" };
+      default:
+        return null;
+    }
+  };
   return (
     <View
-      testID={`session-row-${props.session.head.id}`}
+      testID={`${prefix}-row-${id()}`}
       role="button"
-      accessibilityLabel={props.session.title || t("sidebar.untitledChatA11y")}
+      accessibilityLabel={props.place === "attention"
+        ? t("sidebar.attention.rowA11y", { title: title(), status: badge()?.label ?? "" }) : title()}
       class={`flex-row items-center rounded-lg px-2.5 py-1.5 ${
         props.indented ? "ml-4" : ""
       } ${
         isSelected() ? "bg-primary" : "hover:bg-sidebar-accent active:bg-sidebar-accent"
       }`}
-      onPress={() => void selectSession(props.session.head.id)}
+      onPress={() => void selectSession(id())}
     >
       <Text
         class={`line-clamp-1 text-[13px] flex-1 ${
@@ -52,23 +76,27 @@ function SessionRow(props: { session: Session; indented?: boolean }) {
       >
         {props.session.title || t("session.untitled")}
       </Text>
-      <If when={pendingBySession()[props.session.head.id]}>
-        {(count) => (
+      <If when={project()}>
+        {(p) => (
           <Text
-            testID={`session-pending-${props.session.head.id}`}
-            class={`text-[11px] font-semibold pl-2 ${isSelected() ? "text-white" : "text-primary"}`}
+            testID={`sidebar-attention-project-${id()}`}
+            class={`line-clamp-1 max-w-[78px] ml-1 rounded px-1 text-[10px] ${
+              isSelected() ? "bg-white/10 text-white/80" : "bg-sidebar-accent text-muted-foreground"
+            }`}
           >
-            {t("sidebar.sessionPending", { count: count() })}
+            {p().name}
           </Text>
         )}
       </If>
-      <If when={Boolean(props.session.expiredAtMs)}>
-        <Text
-          testID={`session-expired-${props.session.head.id}`}
-          class={`text-[11px] pl-2 ${isSelected() ? "text-white/80" : "text-muted-foreground"}`}
-        >
-          {t("sidebar.expired")}
-        </Text>
+      <If when={badge()}>
+        {(status) => (
+          <Text
+            testID={`${prefix}-${status().key}-${id()}`}
+            class={`text-[11px] font-medium pl-2 ${isSelected() ? "text-white" : status().color}`}
+          >
+            {status().label}
+          </Text>
+        )}
       </If>
     </View>
   );
@@ -112,7 +140,7 @@ function ProjectGroup(props: { project: ProjectRecord }) {
       <If when={isProjectExpanded(props.project.id)}>
         <View class="gap-0.5">
           <Each of={projectSessions()} key={(s) => s.head.id}>
-            {(sess) => <SessionRow session={sess()} indented />}
+            {(sess) => <SessionRow place="list" session={sess()} indented />}
           </Each>
         </View>
       </If>
@@ -147,6 +175,25 @@ export function Sidebar(props: { memoriesEnabled: boolean; toggleMemories: () =>
       </View>
 
       <Scroll class="flex-1 px-2.5 py-2" scrollbar={true}>
+        <If when={attentionSectionList().length > 0}>
+          <View testID="sidebar-attention">
+            <Each of={attentionSectionList()} key={(sec) => sec.kind}>
+              {(sec) => (
+                <View class="gap-0.5 mb-3">
+                  <Text
+                    testID={`sidebar-attention-${sec().kind}`}
+                    class="px-2 pb-1 text-[11px] font-medium text-muted-foreground"
+                  >
+                    {t(`sidebar.attention.${sec().kind}`)}
+                  </Text>
+                  <Each of={sec().sessions} key={(s) => s.head.id}>
+                    {(sess) => <SessionRow place="attention" session={sess()} />}
+                  </Each>
+                </View>
+              )}
+            </Each>
+          </View>
+        </If>
         <Text class="px-2 pb-1 text-[11px] font-medium text-muted-foreground">{t("sidebar.projects")}</Text>
         <View
           testID="new-project-btn"
@@ -190,7 +237,7 @@ export function Sidebar(props: { memoriesEnabled: boolean; toggleMemories: () =>
                 <Text class="text-[13px] text-sidebar-foreground">{t("sidebar.newChat")}</Text>
               </View>
               <Each of={ungroupedSessions()} key={(s) => s.head.id}>
-                {(sess) => <SessionRow session={sess()} />}
+                {(sess) => <SessionRow place="list" session={sess()} />}
               </Each>
             </View>
           </If>

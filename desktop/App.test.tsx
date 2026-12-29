@@ -15,6 +15,7 @@ interface StubOptions {
   settingsChatRoute?: { model: string; reasoningEffort?: string | null } | null;
   /** The daemon refuses the message before admitting it. */
   sendRejected?: boolean;
+  projects?: import("./src/types").ProjectRecord[];
   extraSessions?: ReturnType<typeof session>[];
   purgeBlockers?: string[];
   distillation?: "active" | "disabled" | "unrouted";
@@ -39,8 +40,8 @@ const online = {
 
 const mode = { runtime: "approval-required", interaction: "default", fallback: false };
 const session = (id: string, title: string, lastActivityMs = 0) => ({
-  head: { ...fixture.snapshot.data.head, id, route: { binding: "default", model: "gpt-4o", reasoningEffort: null } as { binding: string; model: string; reasoningEffort: string | null } | null }, title, mode: { ...mode },
-  lastActivityMs, lastTurn: 0, expiredAtMs: null as number | null, pending: [] as string[], state: null as null | string,
+  head: { ...fixture.snapshot.data.head, id, projectId: null as string | null, route: { binding: "default", model: "gpt-4o", reasoningEffort: null } as { binding: string; model: string; reasoningEffort: string | null } | null }, title, mode: { ...mode },
+  lastActivityMs, lastTurn: 0, expiredAtMs: null as number | null, pending: [] as string[], state: null as import("./src/watch").Session["state"],
 });
 const commandRequest = (id: string, root: string, description: string) => ({
   ...fixture.inbox.data.gates[0], id, root, session: root, ask: { kind: "approval", description },
@@ -89,6 +90,7 @@ function createNativeStubs(opts: StubOptions) {
   first.pending = opts.pending ?? [];
   const bootstrap = {
     ...fixture.bootstrap, features: Object.keys(opts.grants ?? { "knowledge/memory": {} }),
+    projects: opts.projects ?? [],
     sessions: [...(initial ? [first] : []), ...(opts.extraSessions ?? [])],
     magpie: authenticated ? online : { ...online, connection: "unreachable", models: [] },
     chatRoute: initial,
@@ -212,7 +214,7 @@ function createNativeStubs(opts: StubOptions) {
         "MiuMiuNative.deleteLayout": (raw: string) => layout("DELETE", raw),
         "MiuMiuNative.putLayout": (raw: string) => layout("PUT", raw),
         "MiuMiuNative.workspaceFiles": () => JSON.stringify({ files: ["README.md"] }),
-        "MiuMiuNative.listProjects": () => "[]",
+        "MiuMiuNative.listProjects": () => JSON.stringify(bootstrap.projects),
         "MiuMiuNative.listMemories": (raw: string) => {
           const body = JSON.parse(raw);
           memoryRequests.push({ method: "GET", id: "", body });
@@ -254,6 +256,11 @@ function createNativeStubs(opts: StubOptions) {
           const request = JSON.parse(raw);
           opened.push(request);
           const branch = session(`fork-${opened.length}`, "New branch", 4);
+          const source = bootstrap.sessions.find(s => s.head.id === request.fork?.session);
+          if (source) {
+            branch.lastTurn = source.lastTurn;
+            branch.state = source.state;
+          }
           branch.head.agent = request.options?.agent?.profile ?? "builtin";
           const agent = request.options?.agent;
           const selected = agent?.kind === "pinned" ? agent : bootstrap.chatRoute;
@@ -346,6 +353,8 @@ test("the picker refreshes Magpie and offers only advertised reasoning levels", 
     branchMode: { runtime: "full-access", interaction: "default" },
   });
   await app.waitFor("id:model-picker-btn");
+  stubs.first.lastTurn = 5;
+  stubs.first.state = { ended: "completed" };
   await app.press("id:model-picker-btn");
   await app.press("id:model-refresh");
   await app.waitFor("id:effort-xhigh");
@@ -353,6 +362,8 @@ test("the picker refreshes Magpie and offers only advertised reasoning levels", 
   expect(app.shows("id:effort-max")).toBe(false);
   await app.press("id:effort-xhigh");
   await app.waitFor("id:session-row-fork-1");
+  expect(app.shows("id:session-status-fork-1")).toBe(false);
+  expect(app.shows("id:sidebar-attention-row-fork-1")).toBe(false);
   await app.waitFor("Extra high");
   const agent = { kind: "pinned", model: "gpt-4.1", reasoningEffort: "xhigh" };
   expect(stubs.opened).toEqual([{
@@ -829,6 +840,78 @@ test("a language chosen in English stays English on a Chinese system", async () 
   expect(app.texts()).toContain("New Chat");
   expect(app.texts()).toContain("Settings");
   expect(app.texts()).not.toContain("设置");
+});
+
+test("completed background chats at bootstrap start quiet", async () => {
+  const past = session("past", "Previous chat");
+  past.lastTurn = 4;
+  past.state = { ended: "completed" };
+  const { app } = await openApp({ needsSetup: false, extraSessions: [past] });
+  await app.waitFor("id:session-row-past");
+  expect(app.shows("id:sidebar-attention")).toBe(false);
+  expect(app.shows("id:session-status-past")).toBe(false);
+});
+
+test("a background reply stays new until selected from the sidebar", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false, extraSessions: [otherChat] });
+  await app.waitFor("id:composer-input");
+  await app.type("id:composer-input", "Write a note");
+  await app.press("id:send-btn");
+  stubs.first.lastTurn = 1;
+  stubs.first.state = "running";
+  await app.host.send("inbox", inbox([], 1, 2));
+  await app.waitFor("id:sidebar-attention-working");
+  await app.press("id:session-row-sess-2");
+  stubs.first.state = { ended: "completed" };
+  await app.host.send("inbox", inbox([], 2, 3));
+  await app.waitFor("id:sidebar-attention-finishedUnseen");
+  expect(app.shows("id:session-status-sess-1")).toBe(true);
+  expect(app.texts()).toContain("New");
+  await app.press("id:sidebar-attention-row-sess-1");
+  await app.waitFor("id:sidebar-attention", { state: "gone" });
+  expect(app.shows("id:session-status-sess-1")).toBe(false);
+  expect(stubs.getLoadedSessions().at(-1)).toBe("sess-1");
+});
+
+test("visible results are read immediately and returning from Settings acknowledges the latest turn", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false });
+  await app.waitFor("id:composer-input");
+  stubs.first.lastTurn = 1;
+  stubs.first.state = "running";
+  await app.host.send("inbox", inbox([], 1, 2));
+  await app.waitFor("id:session-status-sess-1");
+  stubs.first.state = { ended: "completed" };
+  await app.host.send("inbox", inbox([], 2, 3));
+  await app.waitFor("id:sidebar-attention-working", { state: "gone" });
+  expect(app.shows("id:session-status-sess-1")).toBe(false);
+  await app.press("id:settings-btn");
+  await app.waitFor("id:settings-back-btn");
+  stubs.first.lastTurn = 2;
+  stubs.first.title = "Finished during Settings";
+  await app.host.send("inbox", inbox([], 3, 4));
+  await app.press("id:settings-back-btn");
+  await app.waitFor("Finished during Settings");
+  expect(app.shows("id:session-status-sess-1")).toBe(false);
+  expect(app.shows("id:sidebar-attention")).toBe(false);
+});
+
+test("a collapsed project's gate keeps its project and Chinese attention heading", async () => {
+  const chat = session("project-chat", "Packing");
+  chat.head.projectId = "trip";
+  const { app } = await openApp({
+    needsSetup: false, locale: "zh-CN", extraSessions: [chat],
+    projects: [{ id: "trip", name: "Kyoto", revision: 1, createdAtTs: 1, updatedAtTs: 1 }],
+    approvals: [commandRequest("ccccccccccc3", "project-chat", "shell · cargo test")],
+  });
+  await app.waitFor("id:session-row-project-chat");
+  await app.press("id:project-toggle-trip");
+  await app.waitFor("id:session-row-project-chat", { state: "gone" });
+  expect(app.shows("id:sidebar-attention-needsOwner")).toBe(true);
+  expect(app.texts()).toContain("等你处理");
+  expect(app.shows("id:sidebar-attention-project-project-chat")).toBe(true);
+  expect(app.shows("id:sidebar-attention-pending-project-chat")).toBe(true);
+  await app.press("id:sidebar-attention-row-project-chat");
+  await app.waitFor("id:approval-card-ccccccccccc3");
 });
 
 test("host approvals reach the waiting chat from Settings with the sidebar hidden", async () => {
