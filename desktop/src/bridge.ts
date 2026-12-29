@@ -19,7 +19,7 @@ export type CoreStatus = {
 
 type Revision = { revision: number };
 type ProjectEdit = { name?: string; workspaceRoot?: string | null; instructions?: string | null };
-type Fork = { session: string; at: number | null };
+type ForkRequest = { session: string; at: number | null };
 type ModeChange = { kind: "applied" } | { kind: "needsBranch"; mode: Mode };
 export type Agent = { kind: "builtin" } | { kind: "external"; profile: string } | ({ kind: "pinned" } & RouteConfig);
 export type Options = {
@@ -107,7 +107,7 @@ export const bridge = {
   watchSession: (id: string, callback: Listener<SessionFrame>) => api.watchSession(id, null, listen(callback)),
   watchInbox: (callback: Listener<InboxFrame>) => api.watchInbox(null, listen(callback)),
   listSessions: () => decode<Session[]>(api.listSessions()),
-  async openSession(options?: Options, fork?: Fork) {
+  async openSession(options?: Options, fork?: ForkRequest) {
     const id = await decode<string>(api.openSession(JSON.stringify({ fork, options })));
     return decode<Session>(api.session(id));
   },

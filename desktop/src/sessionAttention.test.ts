@@ -5,7 +5,7 @@ import type { Mode, Outcome, Session } from "./watch";
 function session(id: string, state: Session["state"], lastTurn = 3): Session {
   const ceiling: Mode = { runtime: "auto", interaction: "default" };
   return {
-    head: { id, parent: null, projectId: null, workspaceRoot: "/", agent: "test", route: null, ceiling, visibleFrom: 0 },
+    head: { id, parent: null, forkedFrom: null, projectId: null, workspaceRoot: "/", agent: "test", route: null, ceiling, visibleFrom: 0 },
     title: null, mode: { ...ceiling, fallback: false }, lastTurn, state, lastActivityMs: 0, expiredAtMs: null,
   };
 }

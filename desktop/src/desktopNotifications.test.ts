@@ -5,7 +5,7 @@ import type { Gate, Mode, Outcome, Session } from "./watch";
 const root = "sess-1";
 const ceiling: Mode = { runtime: "auto", interaction: "default" };
 const running: Session = {
-  head: { id: root, parent: null, projectId: null, workspaceRoot: "/", agent: "test", route: null, ceiling, visibleFrom: 0 },
+  head: { id: root, parent: null, forkedFrom: null, projectId: null, workspaceRoot: "/", agent: "test", route: null, ceiling, visibleFrom: 0 },
   title: null, mode: { ...ceiling, fallback: false }, lastTurn: 3, state: "running", lastActivityMs: 0, expiredAtMs: null,
 };
 const gate: Gate = {

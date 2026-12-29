@@ -16,7 +16,7 @@ const effect: Gate = {
 test("triage preserves arrival order within each group and identifies delegated work by its root", () => {
   const ceiling: Mode = { runtime: "auto", interaction: "default" };
   const root: Session = {
-    head: { id: "root", parent: null, projectId: "p", workspaceRoot: "/", agent: "test", route: null, ceiling, visibleFrom: 0 },
+    head: { id: "root", parent: null, forkedFrom: null, projectId: "p", workspaceRoot: "/", agent: "test", route: null, ceiling, visibleFrom: 0 },
     title: "Trip", mode: { ...ceiling, fallback: false }, lastTurn: 1, state: null, lastActivityMs: 0, expiredAtMs: null,
   };
   const project = { id: "p", name: "Travel", revision: 1, createdAtTs: 0, updatedAtTs: 0 };

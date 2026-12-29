@@ -11,7 +11,12 @@ export interface SessionRoute {
   model: string;
   reasoningEffort: ReasoningEffort | null;
 }
+export interface Fork {
+  session: string;
+  at: number;
+}
 export interface Head {
+  forkedFrom: Fork | null;
   route: SessionRoute | null;
   id: string;
   parent: string | null;
