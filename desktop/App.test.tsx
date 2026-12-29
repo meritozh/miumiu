@@ -2,6 +2,8 @@ import fixture from "../crates/miumiu-client/fixtures/desktop.json";
 import { expect, open, test } from "nsh/test";
 
 interface StubOptions {
+  notificationPermission?: import("nsh").NotificationPermission;
+  permissionResult?: import("nsh").NotificationPermission;
   recovery?: boolean;
   busy?: boolean;
   failShutdown?: boolean;
@@ -326,9 +328,23 @@ async function openApp(opts: StubOptions) {
   const app = await open("./WatchApp.tsx", {
     clock: opts.layoutRequest ? {} : undefined,
     width: 1280, height: 800, platform: "macos", locale: opts.locale,
-    modules: stubs.modules, host: {},
+    modules: stubs.modules,
+    host: { handlers: {
+      "notify.permission": opts.notificationPermission ?? "granted",
+      "notify.requestPermission": opts.permissionResult ?? "granted",
+      "notify.show": null,
+      "notify.close": null,
+      "notify.setBadge": null,
+    } },
   });
-  return { stubs, app };
+  const posts = (name: string) => app.host.posts().filter(p => p.name === name).map(p => p.data);
+  return {
+    stubs, app,
+    notifyShows: () => posts("notify.show"),
+    notifyCloses: () => posts("notify.close"),
+    notifyBadges: () => posts("notify.setBadge"),
+    permissionRequests: () => app.host.calls().filter(c => c.name === "notify.requestPermission").length,
+  };
 }
 
 test("onboarding submits setup and enters workspace", async () => {
@@ -1453,4 +1469,126 @@ test("stale inbox selections report the change without leaving the current chat"
     expect(app.shows("id:approval-card-a")).toBe(true);
     expect(app.shows("id:approval-card-b")).toBe(false);
   }
+});
+
+test("boot counts existing requests without showing or asking for permission", async () => {
+  const { app, notifyShows, notifyBadges, permissionRequests } = await openApp({
+    needsSetup: false, notificationPermission: "default",
+    approvals: [commandRequest("a", "sess-1", "First"), commandRequest("b", "sess-1", "Second")],
+  });
+  await app.waitFor("id:attention-inbox");
+  expect(notifyBadges().at(-1)).toEqual({ count: 2 });
+  expect(notifyShows()).toEqual([]);
+  expect(permissionRequests()).toBe(0);
+});
+
+test("background notices use fixed text and count only gates", async () => {
+  const { app, stubs, notifyShows, notifyBadges, notifyCloses, permissionRequests } = await openApp({ needsSetup: false });
+  await app.waitFor("id:composer-input");
+  await app.setLifecycle("background");
+  const gate = commandRequest("a", "sess-1", "Sensitive command");
+  await app.host.send("inbox", inbox([gate], 1));
+  const id = "session:sess-1";
+  expect(notifyShows()).toEqual([{ id, title: "New Chat", body: "Approval needed", silent: false }]);
+  expect(notifyBadges().at(-1)).toEqual({ count: 1 });
+  await app.host.send("inbox", inbox([{ ...gate, closed: true }], 2));
+  expect(notifyCloses()).toEqual([{ id }]);
+  expect(notifyBadges().at(-1)).toEqual({ count: 0 });
+  const badges = notifyBadges();
+  stubs.first.lastTurn = 1;
+  stubs.first.state = { ended: "completed" };
+  await app.host.send("inbox", inbox([], 3, 2));
+  expect(notifyShows().at(-1)).toEqual({ id, title: "New Chat", body: "Reply ready", silent: true });
+  expect(notifyBadges()).toEqual(badges);
+  expect(permissionRequests()).toBe(0);
+});
+
+test("reading a chat in the active app suppresses the finished turn", async () => {
+  const { app, stubs, notifyShows } = await openApp({ needsSetup: false });
+  await app.waitFor("id:composer-input");
+  await app.setLifecycle("active");
+  stubs.first.lastTurn = 1;
+  stubs.first.state = { ended: "completed" };
+  await app.host.send("inbox", inbox([], 1, 2));
+  await app.setLifecycle("background");
+  expect(notifyShows()).toEqual([]);
+});
+
+test("press opens the notified gate and a later press without a live notice selects its chat", async () => {
+  const { app, stubs, notifyShows } = await openApp({ needsSetup: false, extraSessions: [otherChat] });
+  await app.waitFor("id:composer-input");
+  const gate = commandRequest("remote", "sess-2", "Private");
+  await app.host.send("inbox", inbox([gate], 1));
+  const id = "session:sess-2";
+  expect(notifyShows()).toEqual([{ id, title: "Trip", body: "Approval needed", silent: false }]);
+  await app.host.send("notification-press", { id });
+  await app.waitFor("id:approval-card-remote");
+  await app.host.send("inbox", inbox([{ ...gate, closed: true }], 2));
+  await app.press("id:session-row-sess-1");
+  await app.host.send("notification-press", { id });
+  expect(stubs.getLoadedSessions().at(-1)).toBe("sess-2");
+});
+
+test("only the Settings button requests permission and displays the result", async () => {
+  const { app, permissionRequests } = await openApp({ needsSetup: false, notificationPermission: "default" });
+  await app.waitFor("id:settings-btn");
+  await app.press("id:settings-btn");
+  await app.waitFor("id:notifications-enable");
+  expect(permissionRequests()).toBe(0);
+  await app.press("id:notifications-enable");
+  await app.waitFor("id:notifications-status");
+  expect(permissionRequests()).toBe(1);
+  expect(app.texts()).toContain("System notifications are enabled.");
+});
+
+test("Settings explains denied and unavailable notifications without prompting", async () => {
+  for (const [permission, hint] of [
+    ["denied", "Notifications are turned off in macOS System Settings. Pending requests remain in the top bar."],
+    ["unavailable", "Notifications require a signed macOS app build and are unavailable here."],
+  ] as const) {
+    const { app, permissionRequests } = await openApp({ needsSetup: false, notificationPermission: permission });
+    await app.waitFor("id:settings-btn");
+    await app.press("id:settings-btn");
+    await app.waitFor("id:notifications-status");
+    expect(app.texts()).toContain(hint);
+    expect(app.shows("id:notifications-enable")).toBe(false);
+    expect(permissionRequests()).toBe(0);
+  }
+});
+
+test("Chinese Settings and notification bodies follow the app locale", async () => {
+  const { app, notifyShows } = await openApp({ needsSetup: false, locale: "zh-CN", notificationPermission: "default" });
+  await app.waitFor("id:settings-btn");
+  await app.press("id:settings-btn");
+  await app.waitFor("id:notifications-enable");
+  expect(app.texts()).toContain("系统通知");
+  expect(app.texts()).toContain("开启通知");
+  await app.press("id:notifications-enable");
+  await app.waitFor("id:notifications-status");
+  expect(app.texts()).toContain("已开启系统通知。");
+  await app.host.send("inbox", inbox([commandRequest("a", "sess-1", "Private")], 1));
+  expect(notifyShows()).toEqual([{ id: "session:sess-1", title: "New Chat", body: "需要批准", silent: false }]);
+});
+
+test("a launch press waits for the workspace before selecting its session", async () => {
+  const { app, stubs } = await openApp({ needsSetup: true, extraSessions: [otherChat] });
+  await app.waitFor("id:onboarding-skip-btn");
+  await app.host.send("notification-press", { id: "session:sess-2" });
+  expect(stubs.getLoadedSessions()).toEqual([]);
+  await app.press("id:onboarding-skip-btn");
+  await app.waitFor("id:composer-input");
+  expect(stubs.getLoadedSessions().at(-1)).toBe("sess-2");
+});
+
+test("a gate target captured before resolution reports a stale notification press", async () => {
+  const { app } = await openApp({ needsSetup: false, extraSessions: [otherChat] });
+  await app.waitFor("id:composer-input");
+  const gate = commandRequest("remote", "sess-2", "Private");
+  await app.host.send("inbox", inbox([gate], 1));
+  await app.host.send("inbox", inbox([{ ...gate, closed: true }], 2));
+  await app.host.send("captured-gate-press", {
+    era: fixture.inbox.era, root: gate.root, session: gate.session, gateId: gate.id, revision: gate.revision,
+  });
+  expect(app.texts()).toContain("This request has already changed.");
+  expect(app.shows("id:approval-card-remote")).toBe(false);
 });

@@ -15,6 +15,13 @@ common:
   open: "Open %{name}"
   save: "Save"
 
+notifications:
+  approval: "Approval needed"
+  question: "Question waiting"
+  confirmEffect: "Needs verification"
+  turnFailed: "Turn failed"
+  replyReady: "Reply ready"
+
 session:
   untitled: "New Chat"
 
@@ -254,6 +261,12 @@ inspector:
   activityRow: "%{tool}: %{summary}"
 
 settings:
+  notifications:
+    title: "Notifications"
+    enable: "Enable notifications"
+    granted: "System notifications are enabled."
+    denied: "Notifications are turned off in macOS System Settings. Pending requests remain in the top bar."
+    unavailable: "Notifications require a signed macOS app build and are unavailable here."
   title: "Settings"
   subtitle: "Appearance, language, workspace and Magpie"
   saved: "Settings saved."

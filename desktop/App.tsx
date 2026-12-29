@@ -1,4 +1,6 @@
 import { cleanup, ErrorBoundary, mount, Scroll, signal, Text, View } from "nsh";
+import { bridge } from "./src/bridge";
+import { startNotifications } from "./src/notificationHost";
 import { Application } from "nsh/desktop";
 import { dispatch, installCommands } from "./src/commands/registry";
 import { Palette } from "./src/commands/Palette";
@@ -192,15 +194,18 @@ export function App() {
     } catch (error) {
       console.warn(error);
     } finally {
+      await bridge.notifications.setBadge(0);
       Application.quit();
     }
   });
   Application.setQuitRequestOptions({ system: true });
   const stopCore = watchCore();
+  const stopNotifications = startNotifications();
   void initApp();
   cleanup(() => {
     stopQuit();
     stopCore();
+    stopNotifications();
     cleanupStore();
   });
 

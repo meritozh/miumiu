@@ -9,7 +9,15 @@
   "appearance": "system",
   "capabilities": {
     "application": true,
-    "clipboard": true
+    "clipboard": true,
+    "notifications": true,
+    "host": [
+      "notify.permission",
+      "notify.requestPermission",
+      "notify.show",
+      "notify.close",
+      "notify.setBadge"
+    ]
   },
   "application": {
     "quitMode": "platform"

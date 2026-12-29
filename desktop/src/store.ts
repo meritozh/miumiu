@@ -1,7 +1,8 @@
+import type { NotifySnapshot, PressTarget } from "./desktopNotifications";
 import { gateKey, nextRequest, resolveGate, triage, type GateLocator } from "./inboxTriage";
 import { layoutPersistence } from "./layout/persistence";
 import { defaultLayout, openPanel, togglePanel, visible, type LayoutDoc } from "./layout/doc";
-import { batch, computed, linkedSignal, locale, setColorScheme, signal } from "nsh";
+import { batch, computed, lifecycle as appLifecycle, linkedSignal, locale, setColorScheme, signal } from "nsh";
 import { setLocale, t } from "nsh/i18n";
 import { bridge, type Agent, type CoreStatus, type Options } from "./bridge";
 import {
@@ -173,6 +174,7 @@ export const copiedId = signal<string | null>(null);
 export const workspaceFiles = signal<string[]>([]);
 export const workspaceFileQuery = signal("");
 
+const inboxQuiet = signal(true);
 const inbox = signal<{ era: string | null; gates: Gate[] }>({ era: null, gates: [] });
 export const gateReveal = signal<{ key: string } | null>(null);
 export const inboxTriage = computed(() => triage(inbox().era, inbox().gates, sessions(), projects()));
@@ -265,7 +267,12 @@ export const pendingBySession = computed(() => {
 });
 
 const seenTurns = signal<SeenTurns>({});
-const readingId = () => !settingsOpen() && chatOpen() ? activeSessionId() : null;
+export const readingId = () => !settingsOpen() && chatOpen() ? activeSessionId() : null;
+export const notifySnapshot = computed<NotifySnapshot>(() => ({
+  era: inbox().era, quiet: inboxQuiet(), gates: inbox().gates, sessions: sessions(),
+  reading: readingId(), active: appLifecycle() === "active",
+}));
+export const badgeCount = computed(() => phase() === "ready" ? pendingGateCount() : 0);
 
 function markReading(): void {
   const id = readingId();
@@ -578,19 +585,40 @@ async function refreshHints(frame: InboxFrame, previous: Hints | undefined) {
 function watchInbox() {
   const generation = ++inboxGeneration;
   stopInbox?.();
+  let reset = 0;
   let previous: Hints | undefined;
   stopInbox = bridge.watchInbox(async frame => {
     if (generation !== inboxGeneration) return;
     if ("type" in frame) return showError(frame.message);
+    const baseline = frame.previous === null;
+    if (baseline) {
+      reset++;
+      inboxQuiet.set(true);
+    }
+    const epoch = reset;
     inbox.update(current => ({ era: frame.era, gates: openGates(current.gates, frame) }));
     try {
       await refreshHints(frame, previous);
-      previous = frame.data.hints;
+      if (epoch === reset) previous = frame.data.hints;
     } catch (err) {
+      if (epoch !== reset || generation !== inboxGeneration) return;
       previous = undefined;
-      if (generation === inboxGeneration) showError(err);
+      showError(err);
+    } finally {
+      if (baseline && generation === inboxGeneration && epoch === reset) inboxQuiet.set(false);
     }
   });
+}
+
+let pendingPress: PressTarget | null = null;
+
+export function routeNotificationPress(target: PressTarget): void {
+  if (phase() !== "ready") {
+    pendingPress = target;
+    return;
+  }
+  if (target.kind === "gate") openGate(target.locator);
+  else if (sessions().some(s => s.head.id === target.root)) void selectSession(target.root);
 }
 
 export function openGate(loc: GateLocator): boolean {
@@ -625,6 +653,7 @@ export async function submitGate(gate: Gate, command: GateCommand) {
     showError(t("inbox.changed"));
     // A different owner won. Ask for a new authoritative snapshot, never
     // retry the old choice against a new revision.
+    inboxQuiet.set(true);
     inbox.set({ era: null, gates: [] });
     gateReveal.set(null);
     watchInbox();
@@ -697,6 +726,7 @@ export function initApp() {
 async function start(open: () => Promise<CoreStatus>, progress: "loading" | "restarting") {
   const current = ++lifecycle;
   try {
+    inboxQuiet.set(true);
     phase.set(progress);
     bootError.set(null);
     const status = await open();
@@ -756,6 +786,11 @@ async function connectAndLoadWorkspace(current: number): Promise<void> {
   closeSettings();
   watchInbox();
   phase.set("ready");
+  if (pendingPress) {
+    const target = pendingPress;
+    pendingPress = null;
+    routeNotificationPress(target);
+  }
 }
 
 async function finishOnboarding(action: () => Promise<unknown>): Promise<void> {

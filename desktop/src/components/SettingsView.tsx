@@ -1,5 +1,5 @@
 import { dispatch } from "../commands/registry";
-import { linkedSignal, Scroll, signal, Text, View } from "nsh";
+import { linkedSignal, resource, Scroll, signal, Text, View } from "nsh";
 import { MagpieFields, magpieDraft } from "./MagpieFields";
 import { t } from "nsh/i18n";
 import { bridge } from "../bridge";
@@ -39,6 +39,11 @@ function draftOf<T>(fromSaved: (snap: SettingsSnapshot | null) => T) {
 }
 
 export function SettingsView() {
+  const notifPerm = resource(() => bridge.notifications.permission());
+  const enableNotifications = async () => {
+    const next = await bridge.notifications.requestPermission();
+    notifPerm.mutate(next);
+  };
   const wsDraft = draftOf((snap) => snap?.workspaceRoot ?? workspaceRoot());
   const draft = magpieDraft(settingsSnapshot);
   const effort = draftOf(snap => snap?.chatRoute?.reasoningEffort ?? null);
@@ -107,6 +112,22 @@ export function SettingsView() {
             textClass="text-[13px] font-medium text-foreground"
             onPress={() => dispatch("miumiu::CloseSettings")}
           />
+        </View>
+
+        <View class="rounded-2xl border border-border bg-card p-4 gap-3">
+          <Text class="text-[14px] font-semibold text-foreground">{t("settings.notifications.title")}</Text>
+          <If when={notifPerm() === "default"}>
+            <Button testID="notifications-enable" label={t("settings.notifications.enable")}
+              class="self-start rounded-lg bg-primary px-3 py-2" textClass="text-[13px] font-medium text-white"
+              onPress={enableNotifications} />
+          </If>
+          <If when={notifPerm() && notifPerm() !== "default"}>
+            <Text testID="notifications-status" class="text-[13px] text-muted-foreground">
+              {notifPerm() === "granted" ? t("settings.notifications.granted")
+                : notifPerm() === "denied" ? t("settings.notifications.denied")
+                : t("settings.notifications.unavailable")}
+            </Text>
+          </If>
         </View>
 
         <If when={saved() || restartRequired()}>

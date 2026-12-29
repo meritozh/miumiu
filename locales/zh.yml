@@ -15,6 +15,13 @@ common:
   open: "打开 %{name}"
   save: "保存"
 
+notifications:
+  approval: "需要批准"
+  question: "有问题等待回答"
+  confirmEffect: "需要核对结果"
+  turnFailed: "轮次失败"
+  replyReady: "已有新回复"
+
 session:
   untitled: "新对话"
 
@@ -254,6 +261,12 @@ inspector:
   activityRow: "%{tool}：%{summary}"
 
 settings:
+  notifications:
+    title: "系统通知"
+    enable: "开启通知"
+    granted: "已开启系统通知。"
+    denied: "通知已在 macOS 系统设置中关闭。待处理请求仍会显示在顶部栏。"
+    unavailable: "系统通知需要已签名的 macOS 应用包，当前构建不可用。"
   title: "设置"
   subtitle: "外观、语言、工作区与 Magpie"
   saved: "设置已保存。"

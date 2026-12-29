@@ -1,3 +1,4 @@
+import { Notifications, type NotificationPermission, type NotificationPress, type ShowNotificationOptions } from "nsh";
 import { t } from "nsh/i18n";
 import { MiuMiuNative as api } from "miumiu/native";
 import { LAYOUT_FORMAT, type LayoutDoc } from "./layout/doc";
@@ -44,7 +45,31 @@ function attachmentPart(item: AttachmentRef) {
   return { kind: "image", base64: item.imageBase64 };
 }
 
+async function notify<T>(run: () => Promise<T>, fallback: T): Promise<T> {
+  try {
+    return await run();
+  } catch (error) {
+    console.warn(error);
+    return fallback;
+  }
+}
+
 export const bridge = {
+  notifications: {
+    permission: () => notify<NotificationPermission>(() => Notifications.permission(), "unavailable"),
+    requestPermission: () => notify<NotificationPermission>(() => Notifications.requestPermission(), "unavailable"),
+    show: (options: ShowNotificationOptions) => notify(() => Notifications.show(options), false),
+    close: (id: string) => notify(() => Notifications.close(id), undefined),
+    setBadge: (count: number) => notify(() => Notifications.setBadge(count), undefined),
+    onPress(listener: (press: NotificationPress) => void): () => void {
+      try {
+        return Notifications.on("press", listener);
+      } catch (error) {
+        console.warn(error);
+        return () => {};
+      }
+    },
+  },
   coreStatus: () => decode<CoreStatus>(api.coreStatus()),
   watchCore: (listener: (status: CoreStatus) => void) => api.watchCore(raw => listener(JSON.parse(raw))),
   shutdownCore: () => api.shutdownCore(),
