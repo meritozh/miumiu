@@ -514,9 +514,11 @@ test("Inspector expands builtin grants and provider states and refreshes memory 
   const { app } = await openApp({ needsSetup: false, capabilities: () => JSON.stringify(view) });
   await app.press("id:inspector-toggle-btn");
   await app.waitFor(capabilityHint);
+  expect(app.shows("Workspace instructions")).toBe(false);
   await app.press("id:inspector-capabilities-details");
   await app.waitFor("read_file · Callable");
-  for (const line of ["Read workspace", "Guide · guide · Listed", "check.sh · Callable",
+  for (const line of ["Workspace instructions", "AGENTS.md · Loaded", "sub/AGENTS.md · Skipped (access denied)",
+    "Read workspace", "Guide · guide · Listed", "check.sh · Callable",
     "Rejected · duplicate · Duplicate skill name", "remote · Connected", "mcp__remote__echo · Next session",
     "lookup · Definition changed", "Memory reads · On / Learning · Off"]) {
     expect(app.texts()).toContain(line);
@@ -524,6 +526,24 @@ test("Inspector expands builtin grants and provider states and refreshes memory 
   view = { ...view, memory: { reads: false, learns: false } };
   await app.press("id:inspector-capabilities-refresh");
   await app.waitFor("Memory reads · Off / Learning · Off");
+});
+
+test("Inspector explains skipped workspace instructions in Chinese", async () => {
+  const { builtin } = fixture.capabilities.agent;
+  const agentsFiles = [
+    { path: "AGENTS.md", state: "tooLarge" },
+    { path: "sub/AGENTS.md", state: "unreadable" },
+  ];
+  const { app } = await openApp({
+    needsSetup: false, language: "zh",
+    capabilities: () => JSON.stringify({ ...fixture.capabilities, agent: { builtin: { ...builtin, agentsFiles } } }),
+  });
+  await app.press("id:inspector-toggle-btn");
+  await app.waitFor("id:inspector-capabilities-details");
+  await app.press("id:inspector-capabilities-details");
+  await app.waitFor("工作区指令");
+  expect(app.texts()).toContain("AGENTS.md · 已跳过（超出剩余额度）");
+  expect(app.texts()).toContain("sub/AGENTS.md · 已跳过（无法读取）");
 });
 
 test("external sessions show frozen grants and a stale profile hint without builtin tools", async () => {
@@ -538,6 +558,7 @@ test("external sessions show frozen grants and a stale profile hint without buil
   expect(app.texts()).toContain("Memory reads · Off / Learning · On");
   expect(app.shows("id:inspector-capabilities-details")).toBe(false);
   expect(app.shows("Core tools")).toBe(false);
+  expect(app.shows("Workspace instructions")).toBe(false);
 });
 
 test("mode and turn refreshes supersede an older read of the same session", async () => {

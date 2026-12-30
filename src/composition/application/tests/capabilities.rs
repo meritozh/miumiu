@@ -42,6 +42,45 @@ fn skill(paths: &RuntimePaths, folder: &str, name: &str, description: &str) -> s
 }
 
 #[tokio::test]
+async fn capabilities_report_frozen_instruction_paths_and_states_without_bodies() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = fixture(&dir, config());
+    let app = Composition::start_with(&paths, offline()).await.unwrap();
+    let root = app.workspace();
+    let cwd = root.join("sub");
+    let project = app
+        .create_project("Demo".into(), Some(root.display().to_string()), None)
+        .await
+        .unwrap();
+    fs::create_dir(&cwd).unwrap();
+    fs::write(root.join("AGENTS.md"), "private instructions").unwrap();
+    std::os::unix::fs::symlink(&paths.config, cwd.join("AGENTS.md")).unwrap();
+    let open = app
+        .prepare_session(SessionOptions {
+            project: Some(&project.record),
+            workspace: Some(&cwd),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let id = app.kernel().open(open).await.unwrap();
+    fs::remove_file(root.join("AGENTS.md")).unwrap();
+    fs::remove_file(cwd.join("AGENTS.md")).unwrap();
+    let view = builtin(&app, id).await;
+    assert_eq!(
+        json!(view)["agentsFiles"],
+        json!([
+            {"path": "AGENTS.md", "state": "loaded"},
+            {"path": "sub/AGENTS.md", "state": "refused"}
+        ])
+    );
+    assert!(!serde_json::to_string(&view)
+        .unwrap()
+        .contains("private instructions"));
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn runtime_profile_capabilities_plan_hides_writes() {
     let dir = tempfile::tempdir().unwrap();
     let server = echo_server().await;

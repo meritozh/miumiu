@@ -226,7 +226,7 @@ fn exercise(fake: Fake, script: &str, check: impl FnOnce(&mut Headless)) {
 }
 
 #[test]
-fn session_capabilities_preserve_both_agent_shapes() {
+fn session_capabilities_preserve_builtin_instruction_files_and_external_shape() {
     for key in ["capabilities", "externalCapabilities"] {
         let fake = Fake::commands(move |request| {
             let Request::SessionCapabilities { session_id } = request else {
@@ -239,11 +239,11 @@ fn session_capabilities_preserve_both_agent_shapes() {
         });
         exercise(
             fake,
-            r#"
+            &format!(r#"
             const view = JSON.parse(await api.sessionCapabilities(fixture.snapshot.data.head.id));
-            const expected = view.agent.builtin ? fixture.capabilities : fixture.externalCapabilities;
+            const expected = fixture.{key};
             result.set(JSON.stringify(view) === JSON.stringify(expected) ? "matched" : "different");
-            "#,
+            "#),
             |app| { app.wait_for("matched").unwrap(); },
         );
     }

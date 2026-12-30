@@ -222,6 +222,8 @@ export interface SessionPurgePreview {
 
 export type ToolState = "callable" | "refusedByMode" | "changed" | "unavailable" | "nextSession" | "hiddenByMode" | "ungranted";
 export interface ToolRow { name: string; state: ToolState }
+export type AgentsFileState = "loaded" | "tooLarge" | "refused" | "unreadable";
+export interface AgentsFile { path: string; state: AgentsFileState }
 export type CatalogListing = "listed" | "truncated" | "omitted";
 export type ScriptState = "notExecutable" | "unconfined" | { tool: ToolState };
 export interface ScriptRow { name: string; state: ScriptState }
@@ -241,6 +243,7 @@ export type OntologyCapability = "unconfigured" | "ungranted" | "connecting" | "
   | { disabled: OntologyFault } | { ready: ToolRow[] };
 export interface BuiltinCapabilities {
   bound: boolean;
+  agentsFiles: AgentsFile[];
   tools: ToolRow[];
   skills: SkillsCapability;
   mcp: McpServerRow[];

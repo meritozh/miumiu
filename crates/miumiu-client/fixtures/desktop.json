@@ -18,6 +18,10 @@
     "agent": {
       "builtin": {
         "bound": true,
+        "agentsFiles": [
+          { "path": "AGENTS.md", "state": "loaded" },
+          { "path": "sub/AGENTS.md", "state": "refused" }
+        ],
         "tools": [{ "name": "read_file", "state": "callable" }],
         "skills": {
           "instructions": "callable",

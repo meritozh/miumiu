@@ -1,6 +1,8 @@
 import { computed, linkedSignal, Text, View } from "nsh";
 import { t } from "nsh/i18n";
-import { catalogLabel, featureLabel, needsNewSession, ontologyLabel, scriptLabel, skillRejectLabel, toolLabel } from "../capabilityLabels";
+import {
+  agentsFileLabel, catalogLabel, featureLabel, needsNewSession, ontologyLabel, scriptLabel, skillRejectLabel, toolLabel,
+} from "../capabilityLabels";
 import { modeChipLabel } from "../harnessLabels";
 import { activeSessionId, activeSessionExpired, refreshCapabilities, sessionCapabilities, sessionCapabilitiesLoading } from "../store";
 import type { BuiltinCapabilities, SessionCapabilities as Snapshot, ToolRow } from "../types";
@@ -59,6 +61,10 @@ function sections(caps: Snapshot | null, expanded: boolean) {
   } else {
     if (!caps.agent.builtin.bound) rows.push(t("inspector.capabilities.unbound"));
     if (!expanded) return groups;
+    groups.push({
+      title: t("inspector.capabilities.workspaceInstructions"),
+      rows: caps.agent.builtin.agentsFiles.map(({ path, state }) => row(path, agentsFileLabel(state))),
+    });
   }
   const grants = caps.features.filter(f => f.granted).map(f => featureLabel(f.feature));
   groups.push({ title: t("inspector.capabilities.grants"), rows: grants });

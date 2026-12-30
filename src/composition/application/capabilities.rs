@@ -10,7 +10,7 @@ use miumiu_core::{
     },
     memory::DistillationState,
     profiles::{EXTENSION_MCP, EXTENSION_SKILLS, KNOWLEDGE_ONTOLOGY, KNOWN_FEATURES},
-    session::{AgentRef, SessionId},
+    session::{AgentRef, SessionId, SessionSpec},
     FeatureId, FeatureSnapshot,
 };
 use std::collections::BTreeSet;
@@ -22,7 +22,7 @@ impl Composition {
         let features = &spec.features;
         let agent = match &spec.agent {
             AgentRef::Builtin { .. } => {
-                AgentCapabilities::Builtin(self.builtin_capabilities(features, table).await)
+                AgentCapabilities::Builtin(self.builtin_capabilities(spec, table).await)
             }
             AgentRef::External { profile } => AgentCapabilities::External {
                 profile: profile.clone(),
@@ -53,9 +53,10 @@ impl Composition {
 
     async fn builtin_capabilities(
         &self,
-        features: &FeatureSnapshot,
+        spec: &SessionSpec,
         mut table: ToolTable,
     ) -> BuiltinCapabilities {
+        let features = &spec.features;
         let skills = self
             .skills
             .capabilities(&mut table, features.contains_feature_id(EXTENSION_SKILLS));
@@ -75,6 +76,7 @@ impl Composition {
         let ontology = self.ontology_capability(features, &mut table);
         BuiltinCapabilities {
             bound: table.bound(),
+            agents_files: spec.agents_files.clone(),
             tools: table.rest(),
             skills,
             mcp,

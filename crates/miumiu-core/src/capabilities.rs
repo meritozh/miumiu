@@ -1,7 +1,7 @@
 //! Read-only session capabilities. Only names and states cross the wire.
 use crate::{
     permission::{exposes, EffectiveMode, InteractionMode},
-    session::ToolDefinition,
+    session::{AgentsFile, ToolDefinition},
     tool::ToolEffectContract,
 };
 use serde::{Deserialize, Serialize};
@@ -136,6 +136,7 @@ pub enum AgentCapabilities {
 #[serde(rename_all = "camelCase")]
 pub struct BuiltinCapabilities {
     pub bound: bool,
+    pub agents_files: Vec<AgentsFile>,
     pub tools: Vec<ToolRow>,
     pub skills: SkillsCapability,
     pub mcp: Vec<McpServerRow>,

@@ -1,8 +1,17 @@
 import { t } from "nsh/i18n";
 import type {
-  CatalogListing, OntologyCapability, OntologyFault, ScriptState, SessionCapabilities,
+  AgentsFileState, CatalogListing, OntologyCapability, OntologyFault, ScriptState, SessionCapabilities,
   SkillRejectReason, ToolRow, ToolState,
 } from "./types";
+
+export function agentsFileLabel(value: AgentsFileState): string {
+  switch (value) {
+    case "loaded": return t("inspector.capabilities.agentsLoaded");
+    case "tooLarge": return t("inspector.capabilities.agentsTooLarge");
+    case "refused": return t("inspector.capabilities.agentsRefused");
+    case "unreadable": return t("inspector.capabilities.agentsUnreadable");
+  }
+}
 
 export function toolLabel(value: ToolState): string {
   switch (value) {

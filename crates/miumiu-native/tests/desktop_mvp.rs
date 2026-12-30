@@ -659,6 +659,9 @@ fn setup_create_project_change_model_and_filter_workspace_through_native_binding
             app.wait_press("id:inspector-toggle-btn");
             app.wait_for("notes.md").unwrap();
             app.wait_press("id:inspector-capabilities-details");
+            app.wait_for("Workspace instructions").unwrap();
+            app.wait_for("AGENTS.md · Loaded").unwrap();
+            app.wait_for("sub/AGENTS.md · Skipped (access denied)").unwrap();
             app.wait_for("read_file · Callable").unwrap();
             app.wait_type("id:inspector-file-search", "pdf");
             app.wait_for_gone("notes.md", Duration::from_secs(3))
