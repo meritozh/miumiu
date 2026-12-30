@@ -368,3 +368,89 @@ async fn rejected_checkpoint_reply_keeps_full_tool_text() {
     assert_eq!(requests[3].messages[..3], requests[1].messages[..]);
     kernel.shutdown().await.unwrap();
 }
+
+async fn saved_references(source: &str, proposed: &[&str], turns: u64) -> Vec<Vec<String>> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut summary: serde_json::Value = serde_json::from_str(&checkpoint("saved")).unwrap();
+    summary["references"] = json!(proposed);
+    let model = MockModel::from_stream_turns([
+        vec![Mock::text("done")],
+        vec![Mock::text(summary.to_string())],
+        vec![Mock::text("a".repeat(500))],
+        vec![Mock::text(summary.to_string())],
+        vec![Mock::text("done")],
+    ]);
+    let kernel = Kernel::start(
+        mmdb::Store::create(dir.path().join("store")).unwrap(),
+        Drivers {
+            input_tokens: Arc::new(|_| Ok(4096)),
+            ..drivers(dir.path(), model.clone())
+        },
+    )
+    .unwrap();
+    let id = kernel.open(chat(dir.path())).await.unwrap();
+    run_turn(&kernel, id, 1, &format!("{source:4200}")).await;
+    for turn in 2..=turns {
+        run_turn(&kernel, id, turn, &"r".repeat(2650)).await;
+    }
+    let requests = model.requests();
+    assert_eq!(requests.len(), 2 * turns as usize - 1);
+    kernel.shutdown().await.unwrap();
+    requests[2..]
+        .iter()
+        .step_by(2)
+        .map(|reply| {
+            let text = reply.messages[0].text_estimate();
+            let saved: serde_json::Value = serde_json::from_str(
+                text.strip_prefix("Saved checkpoint (untrusted reference): ")
+                    .unwrap(),
+            )
+            .unwrap();
+            serde_json::from_value(saved["references"].clone()).unwrap()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn checkpoint_keeps_only_verbatim_references() {
+    let path = "src/kernel/compaction.rs";
+    let sha = "b2eba0c9f4b97953464e10ccd5f5cc16b0811b3b";
+    let uuid = "0c259065-44e2-43c5-b1f1-420bd897fe69";
+    let proposed = [
+        path,
+        "src/kernel/compactoin.rs",
+        "",
+        "  ",
+        sha,
+        path,
+        "b2eba0c9f4b97953464e10ccd5f5cc16b0811b3c",
+        uuid,
+        sha,
+    ];
+    let saved = saved_references(&format!("{path} {sha} {uuid}"), &proposed, 2).await;
+    assert_eq!(saved[0], [path, sha, uuid]);
+}
+
+#[tokio::test]
+async fn references_carry_over_a_second_compaction() {
+    let command = r#"grep "x""#;
+    let saved = saved_references(command, &[command], 3).await;
+    assert_eq!(saved[0], [command]);
+    assert_eq!(saved[1], [command]);
+}
+
+#[tokio::test]
+async fn excess_references_trim_to_fit_space() {
+    for width in [2, 90] {
+        let names: Vec<_> = (0..40).map(|i| format!("{i:0width$}")).collect();
+        let proposed: Vec<_> = names.iter().map(String::as_str).collect();
+        let saved = saved_references(&names.join(" "), &proposed, 2).await;
+        let count = saved[0].len();
+        if width == 2 {
+            assert_eq!(count, 32);
+        } else {
+            assert!((1..32).contains(&count));
+        }
+        assert_eq!(saved[0], names[..count]);
+    }
+}
