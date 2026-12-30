@@ -7,4 +7,4 @@ mod lexical;
 pub mod store;
 pub mod store_format;
 
-pub use store::{CommitCursor, ReadView, Store, StoreError};
+pub use store::{CommitCursor, ReadView, SessionHit, SessionSearch, Store, StoreError};

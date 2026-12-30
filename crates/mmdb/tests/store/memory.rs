@@ -374,7 +374,7 @@ fn purging_any_source_withdraws_revised_and_owner_edited_facts_and_postings() {
 
 // Inspect every live key and value, including receipts and the append-only
 // journal. A stale payload could otherwise hide behind a missing index.
-fn assert_no_statement(path: &std::path::Path, marker: &[u8]) {
+pub(super) fn assert_no_statement(path: &std::path::Path, marker: &[u8]) {
     use fjall::{KeyspaceCreateOptions, Readable, SingleWriterTxDatabase};
     let engine = SingleWriterTxDatabase::builder(path).open().unwrap();
     let snapshot = engine.read_tx();

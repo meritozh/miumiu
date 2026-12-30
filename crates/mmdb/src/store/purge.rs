@@ -160,6 +160,7 @@ impl ReadView {
             refs.entry(&record.entry, -1);
             tx.remove(&spaces.log, numbered(id, record.seq));
         })?;
+        spaces.remove_text(tx, id)?;
         for item in self.snapshot.prefix(&spaces.turns, id.0.as_bytes()) {
             tx.remove(&spaces.turns, item.key()?);
         }
@@ -198,6 +199,7 @@ impl Spaces {
                 })
             }
             Retirement::Purge => {
+                self.retitle(tx, id, None)?;
                 tx.remove(&self.meta, settings::title_key(id));
                 // A null tombstone prevents a stale open from recreating the ID.
                 None

@@ -201,6 +201,7 @@ impl Storage {
             change,
             &mut refs,
         )?;
+        spaces.index_entries(tx, change.session, &change.entries);
         spaces.receipts(tx, change)?;
         let old_turn = self.turn(tx, old.as_ref(), change)?;
         self.gates(tx, change, session.root, next)?;

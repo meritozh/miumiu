@@ -5,6 +5,7 @@ mod commit;
 pub mod memory;
 mod purge;
 mod read;
+mod search;
 mod settings;
 
 use crate::store_format::{
@@ -23,6 +24,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{fs, io, path::Path, sync::Arc};
 
 pub use read::ReadView;
+pub use search::{SessionHit, SessionSearch};
 pub use settings::{Setting, SettingKey};
 
 pub const STORE_FORMAT_ID: &str = "mmdb-v10";

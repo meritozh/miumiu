@@ -689,3 +689,5 @@ fn staged_claims_use_stable_order_and_reject_unknown_or_overlapping_ranges_atomi
 
 #[path = "store/memory.rs"]
 mod memory;
+#[path = "store/search.rs"]
+mod search;

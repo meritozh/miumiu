@@ -30,6 +30,7 @@ impl Store {
             Some(label) => tx.insert(&spaces.meta, title_key(id), serde_json::to_vec(label)?),
             None => tx.remove(&spaces.meta, title_key(id)),
         }
+        spaces.retitle(&mut tx, id, title)?;
         let next = spaces.reserve_cursor(&mut tx)?;
         spaces.update_hints(&mut tx, |h| h.sessions = next)?;
         tx.commit()?;

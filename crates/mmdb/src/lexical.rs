@@ -1,10 +1,11 @@
+pub(crate) fn is_cjk(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff | 0x20000..=0x2fa1f
+    )
+}
+
 pub(crate) fn tokenize(input: &str) -> Vec<String> {
-    let is_cjk = |c: char| {
-        matches!(
-            c as u32,
-            0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff | 0x20000..=0x2fa1f
-        )
-    };
     let mut tokens = Vec::new();
     let mut word = String::new();
     let mut cjk = Vec::new();
