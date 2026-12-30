@@ -12,7 +12,7 @@
 
 ## 内置轮次
 
-`src/kernel/builtin.rs` 在有披露资格的轮次先请求记忆增量，再请求生成。`crates/miumiu-core/src/render.rs` 根据冻结头与已提交窗口生成请求，`src/kernel/compaction.rs` 管理窗口预算。Responses 用网关端点和密钥的摘要、会话作用域、模型、指令、工具及推理配置计算提示缓存键，Messages 在请求中设置缓存断点。编码与跨轮回归见 `src/llm/providers/openai_responses.rs`、`src/llm/providers/anthropic.rs`、`src/composition/application/tests/wire.rs`。
+`src/kernel/builtin.rs` 在有披露资格的轮次先请求记忆增量，再请求生成。`crates/miumiu-core/src/render.rs` 根据冻结头与已提交窗口生成请求，`src/kernel/compaction.rs` 管理窗口预算。压缩时仅在摘要模型的输入中缩短过长的历史工具输出，检查点的 `references` 列表只保留在该输入中逐字核对过的标识符。Responses 用网关端点和密钥的摘要、会话作用域、模型、指令、工具及推理配置计算提示缓存键，Messages 在请求中设置缓存断点。编码与跨轮回归见 `src/llm/providers/openai_responses.rs`、`src/llm/providers/anthropic.rs`、`src/composition/application/tests/wire.rs`。
 
 派发工具时仍检查当前模式。审批、派发记录和停止由 `src/kernel/tree/control.rs` 处理，权限规则见 `crates/miumiu-core/src/permission.rs`。`delegate` 走 `src/kernel/tree/children.rs`，子级移除再次委派的授权，不能提高运行模式。记忆工具另走 `src/kernel/tree/memory.rs`。
 
