@@ -80,6 +80,14 @@ async fn fork_owns_the_same_prefix_and_purge_retires_only_confirmed_sources() {
     ));
     let initial = kernel.purge(id, None).await.unwrap();
     let branch = kernel.fork(id, at).await.unwrap();
+    let copied = kernel.search_sessions("source".into(), 10).await.unwrap();
+    assert_eq!(copied.hits.len(), 2);
+    for root in [id, branch] {
+        assert!(copied
+            .hits
+            .iter()
+            .any(|hit| hit.root == root && hit.excerpt.as_deref() == Some("source")));
+    }
     assert!(matches!(
         kernel.purge(id, Some(initial.digest)).await,
         Err(Error::Rejected(Rejection::Stale))
@@ -139,6 +147,10 @@ async fn fork_owns_the_same_prefix_and_purge_retires_only_confirmed_sources() {
         Err(Error::NotFound)
     ));
     let kernel = kernel.reopen(path.clone()).await.unwrap();
+    let remaining = kernel.search_sessions("source".into(), 10).await.unwrap();
+    assert_eq!(remaining.hits.len(), 1);
+    assert_eq!(remaining.hits[0].root, branch);
+    assert_eq!(remaining.hits[0].excerpt.as_deref(), Some("source"));
     assert_eq!(
         kernel.visibility_epoch().await.unwrap(),
         purged.visibility_epoch

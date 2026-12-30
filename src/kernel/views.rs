@@ -7,7 +7,7 @@ use miumiu_core::{
     entry::Record,
     session::{AgentRef, BlobRef, GateId, HeadRecord, ReceiptId, Seq, SessionId, Turn},
 };
-use mmdb::{store::GateProjection, ReadView, StoreError};
+use mmdb::{store::GateProjection, ReadView, SessionSearch, StoreError};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct SessionSummary {
@@ -46,6 +46,13 @@ impl Kernel {
                 rows.sort_by_key(|row| std::cmp::Reverse((row.last_activity_ms, row.head.spec.id)));
                 Ok(rows)
             })
+            .await
+    }
+
+    /// Local Owner search includes incognito roots and their child answers.
+    pub async fn search_sessions(&self, query: String, limit: usize) -> Result<SessionSearch> {
+        self.reader
+            .read(move |db| db.search_sessions(&query, limit).map_err(Error::request))
             .await
     }
 

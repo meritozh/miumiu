@@ -47,7 +47,7 @@ fn spent() -> Mock {
 }
 
 #[tokio::test]
-async fn child_of_an_incognito_root_has_no_memory() {
+async fn incognito_root_is_searchable_by_its_owner_while_its_child_has_no_memory() {
     let dir = tempfile::tempdir().unwrap();
     let model = MockModel::from_stream_turns([
         vec![delegate()],
@@ -80,6 +80,66 @@ async fn child_of_an_incognito_root_has_no_memory() {
     let spec = kernel.head(child).await.unwrap().head.spec;
     assert!(!spec.features.contains_feature_id(KNOWLEDGE_MEMORY));
     assert!(!spec.disclose_memory);
+    assert!(matches!(
+        kernel.search_sessions(" ".into(), 1).await,
+        Err(Error::Rejected(Rejection::InvalidInput))
+    ));
+    let found = kernel.search_sessions("go".into(), 1).await.unwrap();
+    assert_eq!(found.hits.len(), 1);
+    assert_eq!(found.hits[0].root, root);
+    assert_eq!(found.hits[0].excerpt.as_deref(), Some("go"));
+    kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn child_decline_matches_its_root_once_and_disappears_with_the_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = MockModel::from_stream_turns([
+        vec![delegate()],
+        vec![echo("proposed")],
+        vec![Mock::text("child done")],
+        vec![Mock::text("done")],
+    ]);
+    let kernel = Kernel::start(
+        mmdb::Store::create(dir.path().join("store")).unwrap(),
+        Drivers {
+            tools: Arc::new(Family::default()),
+            ..drivers(dir.path(), model)
+        },
+    )
+    .unwrap();
+    let root = kernel.open(required(dir.path())).await.unwrap();
+    kernel
+        .submit(root, input("shared", WhenBusy::Reject))
+        .await
+        .unwrap();
+    let (gate, row) = approval(&mut kernel.inbox(None)).await;
+    assert_eq!(row.root, root);
+    assert_ne!(row.session, root);
+    let reason = "shared confidential";
+    kernel
+        .answer(
+            gate,
+            row.gate.revision,
+            Answer::DeclineWithReason(reason.into()),
+        )
+        .await
+        .unwrap();
+    through_turn(&mut kernel.watch(root, None), 1).await;
+    for query in ["confidential", "shared"] {
+        let found = kernel.search_sessions(query.into(), 10).await.unwrap();
+        assert_eq!(found.hits.len(), 1);
+        assert_eq!(found.hits[0].root, root);
+        assert_eq!(found.hits[0].excerpt.as_deref(), Some(reason));
+    }
+    let preview = kernel.purge(root, None).await.unwrap();
+    assert!(preview.sessions.contains(&row.session));
+    kernel.purge(root, Some(preview.digest)).await.unwrap();
+    let found = kernel
+        .search_sessions("confidential".into(), 10)
+        .await
+        .unwrap();
+    assert!(found.hits.is_empty());
     kernel.shutdown().await.unwrap();
 }
 
