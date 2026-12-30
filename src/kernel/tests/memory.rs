@@ -697,3 +697,125 @@ async fn duplicate_model_remember_succeeds_without_a_cursor() {
     through_turn(&mut kernel.watch(id, None), 1).await;
     kernel.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn merge_confirmation_and_undo_publish_opposite_card_deltas_and_stale_basis_conflicts() {
+    use crate::kernel::memory::{delta, MergeBasis};
+    use miumiu_core::alignment::{AlignmentProvider, CardChange, CardFact, CardScope};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct Changes(Mutex<Vec<CardChange>>);
+
+    impl AlignmentProvider for Changes {
+        fn card(&self, _: &[CardFact], _: &CardScope) -> Vec<String> {
+            vec![]
+        }
+
+        fn delta(&self, changes: &[CardChange]) -> Vec<String> {
+            self.0.lock().unwrap().extend_from_slice(changes);
+            vec![]
+        }
+    }
+
+    async fn changes(kernel: &Kernel, after: u64) -> Vec<CardChange> {
+        kernel
+            .reader
+            .read(move |db| {
+                let provider = Changes::default();
+                delta(db, &CardScope::default(), after, &provider)?;
+                Ok(provider.0.into_inner().unwrap())
+            })
+            .await
+            .unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let model = MockModel::from_stream_turns([vec![Mock::text("ok")]]);
+    let kernel = Kernel::start(
+        mmdb::Store::create(dir.path().join("store")).unwrap(),
+        drivers(dir.path(), model),
+    )
+    .unwrap();
+    let id = kernel.open(chat(dir.path())).await.unwrap();
+    let through = results::submit(&kernel, id, "owner", 1)
+        .await
+        .last()
+        .unwrap()
+        .seq;
+    let a = kernel
+        .remember(Uuid::now_v7(), Personal, Scope::Global, "one".into())
+        .await
+        .unwrap();
+    let b = kernel
+        .remember(Uuid::now_v7(), Personal, Scope::Global, "two".into())
+        .await
+        .unwrap();
+    let c = kernel
+        .remember(
+            Uuid::now_v7(),
+            Personal,
+            Scope::Global,
+            "independent".into(),
+        )
+        .await
+        .unwrap();
+    let proposal = |ids: &[Uuid], text: &str| DistilledChange::Merge {
+        merges: ids
+            .iter()
+            .map(|&id| MergeBasis { id, revision: 1 })
+            .collect(),
+        text: text.into(),
+        sources: vec![],
+    };
+    let proposed = kernel
+        .distill(Distillation {
+            session: id,
+            from: 0,
+            through,
+            changes: vec![
+                proposal(&[a.id, b.id], "combined"),
+                proposal(&[c.id], "changed"),
+            ],
+        })
+        .await
+        .unwrap();
+    let m = proposed.changed[0];
+    kernel
+        .revise(Uuid::now_v7(), c.id, Some(1), "edited".into())
+        .await
+        .unwrap();
+    assert!(matches!(
+        kernel
+            .confirm(Uuid::now_v7(), proposed.changed[1], 1, None)
+            .await,
+        Err(Error::Rejected(Rejection::Conflict))
+    ));
+    let (originals, before) = kernel.card_facts(CardScope::default()).await.unwrap();
+    let confirmed = kernel.confirm(Uuid::now_v7(), m, 1, None).await.unwrap();
+    let (merged, after) = kernel.card_facts(CardScope::default()).await.unwrap();
+    let combined = merged.iter().find(|f| f.id == m).unwrap();
+    assert_eq!(
+        changes(&kernel, before).await,
+        [
+            CardChange::Withdrawn(a.id),
+            CardChange::Withdrawn(b.id),
+            CardChange::Upsert(combined.clone()),
+        ]
+    );
+    let undone = kernel
+        .undo_merge(Uuid::now_v7(), m, confirmed.revision)
+        .await
+        .unwrap();
+    assert!(undone.forgotten);
+    let upsert = |id| CardChange::Upsert(originals.iter().find(|f| f.id == id).unwrap().clone());
+    assert_eq!(
+        changes(&kernel, after).await,
+        [CardChange::Withdrawn(m), upsert(a.id), upsert(b.id),]
+    );
+    assert_eq!(
+        kernel.card_facts(CardScope::default()).await.unwrap().0,
+        originals
+    );
+    kernel.shutdown().await.unwrap();
+}

@@ -70,7 +70,7 @@ impl Error {
         match error {
             StoreError::Invalid(_) => Rejection::InvalidInput.into(),
             StoreError::MemoryConflict { current } => Self::MemoryConflict { current },
-            StoreError::ReceiptConflict => Rejection::Conflict.into(),
+            StoreError::ReceiptConflict | StoreError::MergeOutdated => Rejection::Conflict.into(),
             StoreError::SettingConflict { current } => Self::SettingConflict { current },
             StoreError::Stale => Rejection::Stale.into(),
             StoreError::Gone => Self::NotFound,

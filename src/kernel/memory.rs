@@ -12,8 +12,8 @@ use mmdb::store::memory::{Applied, Mutation, OwnerEdit};
 use uuid::Uuid;
 
 pub use mmdb::store::memory::{
-    Distillation, DistilledChange, EventBatch, Memory, MemoryCursor, MemoryPage, ProposalResult,
-    Source, MAX_MEMORY_SOURCES, MAX_MEMORY_TEXT_BYTES,
+    Distillation, DistilledChange, EventBatch, Memory, MemoryCursor, MemoryPage, MergeBasis,
+    ProposalResult, Source, MAX_MEMORY_SOURCES, MAX_MEMORY_TEXT_BYTES, MAX_MERGED_MEMORIES,
 };
 
 #[derive(Debug)]
@@ -149,6 +149,11 @@ impl Kernel {
             .await
     }
 
+    pub async fn undo_merge(&self, operation: Uuid, id: Uuid, expected: u64) -> Result<Memory> {
+        self.owner_edit(operation, OwnerEdit::Unmerge { id, expected })
+            .await
+    }
+
     async fn owner_edit(&self, operation: Uuid, edit: OwnerEdit) -> Result<Memory> {
         match self
             .writer
@@ -249,32 +254,45 @@ pub(super) fn delta(
     for batch in db.events_after(mmdb::CommitCursor(after)) {
         let batch = batch?;
         through = batch.cursor.0;
-        for event in batch.events {
-            latest.insert(event.fact(), (through, event));
+        for (position, event) in batch.events.into_iter().enumerate() {
+            latest.insert(event.fact(), (through, position, event));
         }
     }
     let mut ordered: Vec<_> = latest.into_values().collect();
-    ordered.sort_by_key(|(cursor, _)| *cursor);
+    // Withdraw the old statements before presenting their replacements,
+    // preserving member order within the transaction.
+    ordered.sort_by_key(|(cursor, position, event)| {
+        (
+            *cursor,
+            !matches!(event, MemoryEvent::Invalidated { .. }),
+            *position,
+        )
+    });
     let mut changes = Vec::new();
-    for (_, event) in ordered {
-        if let MemoryEvent::Invalidated {
-            fact,
-            class,
-            tier,
-            scope: origin,
-            ..
-        } = event
-        {
-            if tier.owner().is_some() && scope.includes(class, &origin) {
-                changes.push(CardChange::Withdrawn(fact));
+    for (_, _, event) in ordered {
+        match event {
+            MemoryEvent::Invalidated {
+                fact,
+                class,
+                tier,
+                scope: origin,
+                ..
+            } => {
+                if tier.owner().is_some() && scope.includes(class, &origin) {
+                    changes.push(CardChange::Withdrawn(fact));
+                }
             }
-            continue;
-        }
-        let item = db
-            .memory(event.fact())?
-            .ok_or(mmdb::StoreError::Corrupt("missing asserted fact"))?;
-        if let Some(fact) = card_fact(item, scope) {
-            changes.push(CardChange::Upsert(fact));
+            MemoryEvent::Asserted { fact, .. }
+            | MemoryEvent::Confirmed { fact }
+            | MemoryEvent::Revised { fact, .. }
+            | MemoryEvent::Restored { fact, .. } => {
+                let item = db
+                    .memory(fact)?
+                    .ok_or(mmdb::StoreError::Corrupt("missing active fact"))?;
+                if let Some(fact) = card_fact(item, scope) {
+                    changes.push(CardChange::Upsert(fact));
+                }
+            }
         }
     }
     Ok((!changes.is_empty()).then(|| MemoryDelta::encode(through, provider.delta(&changes))))

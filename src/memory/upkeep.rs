@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     kernel::{
-        memory::{Distillation, DistilledChange, Memory},
+        memory::{Distillation, DistilledChange, Memory, MergeBasis},
         ports::{Clock, SystemClock},
         Error as KernelError, Kernel, SessionSummary,
     },
@@ -321,12 +321,18 @@ impl MemoryUpkeep {
         if !query.trim().is_empty() {
             targets.extend(kernel.match_knowledge(query, CLASS_BYTES).await?);
         }
+        let positions: HashMap<_, _> = targets.iter().enumerate().map(|(i, m)| (m.id, i)).collect();
         let memories = targets
             .iter()
             .map(|item| KnownMemory {
                 class: item.class,
                 tier: item.tier,
                 text: item.text.clone(),
+                merges: item
+                    .merges
+                    .iter()
+                    .filter_map(|m| positions.get(&m.id).copied())
+                    .collect(),
             })
             .collect();
         let input = DistillInput {
@@ -381,6 +387,21 @@ async fn known(
 fn resolve(change: Change, pins: &[Seq], targets: &[Memory]) -> DistilledChange {
     let cite = |sources: Vec<usize>| sources.into_iter().map(|i| pins[i]).collect();
     match change {
+        Change::Merge {
+            memories,
+            text,
+            sources,
+        } => DistilledChange::Merge {
+            merges: memories
+                .into_iter()
+                .map(|i| MergeBasis {
+                    id: targets[i].id,
+                    revision: targets[i].revision,
+                })
+                .collect(),
+            text,
+            sources: cite(sources),
+        },
         Change::Add {
             class,
             text,

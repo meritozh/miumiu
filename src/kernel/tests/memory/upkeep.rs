@@ -462,3 +462,64 @@ async fn partial_multi_round_commit_preserves_last_success_ms() {
     assert_eq!(failure.sessions, 1);
     kernel.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn a_scripted_merge_pins_review_members_and_renders_only_shown_memory_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let chat_model = MockModel::from_stream_turns((0..2).map(|_| vec![Mock::text("answer")]));
+    let kernel = Kernel::start(
+        mmdb::Store::create(dir.path().join("store")).unwrap(),
+        drivers(dir.path(), chat_model),
+    )
+    .unwrap();
+    let id = kernel.open(chat(dir.path())).await.unwrap();
+    let a = kernel
+        .remember(Uuid::now_v7(), Personal, Scope::Global, "tea".into())
+        .await
+        .unwrap();
+    let b = kernel
+        .remember(Uuid::now_v7(), Personal, Scope::Global, "green".into())
+        .await
+        .unwrap();
+    let b = kernel
+        .revise(Uuid::now_v7(), b.id, Some(1), "green only".into())
+        .await
+        .unwrap();
+    let model = MockModel::from_stream_turns([
+        vec![Mock::text(
+            r#"{"changes":[{"op":"merge","memories":["m2","m1"],"text":"green tea","sources":[1]}]}"#,
+        )],
+        vec![Mock::text(EMPTY)],
+    ]);
+    let mut worker = MemoryUpkeep::new(
+        router(model.clone(), "openai"),
+        Arc::new(ToolRegistry::new()),
+        MemoryConfig::default(),
+    );
+    turn(&kernel, id, "combine the tea notes").await;
+    worker.run_once(&kernel, IDLE).await.unwrap();
+    let first = shown(&model, 0);
+    assert_eq!(first["memories"][0]["text"], b.text);
+    assert!(first["memories"][0].get("merges").is_none());
+    let review = kernel.memory_page(None, true, None, 10).await.unwrap();
+    assert_eq!(review.memories.len(), 1);
+    let proposal = &review.memories[0];
+    assert_eq!(proposal.tier, Tier::Inferred);
+    assert_eq!(proposal.text, "green tea");
+    assert_eq!(
+        proposal.sources,
+        [crate::kernel::memory::Source {
+            session: id,
+            seq: 1
+        }]
+    );
+    assert_eq!(proposal.merges.len(), 2);
+    assert!(proposal.merges[0].holds(&a));
+    assert!(proposal.merges[1].holds(&b));
+    turn(&kernel, id, "next").await;
+    worker.run_once(&kernel, IDLE).await.unwrap();
+    let second = shown(&model, 1);
+    assert_eq!(second["memories"][0]["merges"], json!(["m3", "m2"]));
+    assert!(!second.to_string().contains(&a.id.to_string()));
+    kernel.shutdown().await.unwrap();
+}
