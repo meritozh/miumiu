@@ -4,7 +4,9 @@
 mod index;
 use super::*;
 use miumiu_core::{
-    alignment::{assign_tier, FactClass, MemoryEvent, Provenance, Scope, Tier, Why},
+    alignment::{
+        assign_tier, normalize_statement, FactClass, MemoryEvent, Provenance, Scope, Tier, Why,
+    },
     decide::{TurnRecord, TurnState},
     entry::{Actor, Answer, Author, Entry, Record, ToolResult},
     session::{Seq, SessionSpec},
@@ -151,18 +153,11 @@ pub struct MemoryPage {
     pub next: Option<MemoryCursor>,
 }
 
-fn normalized_statement(text: &str) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
-}
-
 impl Storage {
     fn fence_key(&self, text: &str) -> Vec<u8> {
         let digest = blake3::keyed_hash(
             &self.identity.digest_key,
-            normalized_statement(text).as_bytes(),
+            normalize_statement(text).as_bytes(),
         );
         [b"fence/".as_slice(), digest.as_bytes()].concat()
     }

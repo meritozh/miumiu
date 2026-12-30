@@ -7,6 +7,14 @@ use uuid::Uuid;
 
 pub type FactId = Uuid;
 
+/// Shared identity for automated proposals, exact phrase postings and Owner fences.
+pub fn normalize_statement(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 /// Ascending trust order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
