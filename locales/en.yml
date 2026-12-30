@@ -55,6 +55,7 @@ panel:
   reset: "Reset panel"
 
 app:
+  keepAwakeReason: "MiuMiu is running a turn"
   stopping: "Stopping the service…"
   restarting: "Restarting the service…"
   restart: "Restart Service"

@@ -55,6 +55,7 @@ panel:
   reset: "重置面板"
 
 app:
+  keepAwakeReason: "MiuMiu 正在执行会话任务"
   stopping: "正在停止服务…"
   restarting: "正在重启服务…"
   restart: "重启服务"

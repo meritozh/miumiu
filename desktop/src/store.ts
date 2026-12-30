@@ -298,6 +298,7 @@ export async function refreshModels() {
   });
 }
 
+export const anyTurnActive = signal(false);
 export const isStreamingActive = computed(() => {
   const state = activeSession()?.state;
   return state === "running" || state === "stopping";
@@ -592,6 +593,7 @@ function adoptSessions(rows: Session[], initial = false) {
   const current = activeSessionId();
   const wasExpired = activeSessionExpired();
   batch(() => {
+    anyTurnActive.set(rows.some(row => row.state === "running" || row.state === "stopping"));
     const next = roots(rows);
     sessions.set(next);
     seenTurns.update(prev => reconcileSeen(prev, next, readingId()));
@@ -763,6 +765,7 @@ export const service = signal<CoreStatus | null>(null);
 export const restartRequired = signal(false);
 
 export function cleanupStore(): void {
+  anyTurnActive.set(false);
   lifecycle++;
   persistence.dispose();
   stopElapsedTicker();

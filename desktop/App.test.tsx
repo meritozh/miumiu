@@ -79,6 +79,7 @@ function createNativeStubs(opts: StubOptions) {
   let needsSetup = opts.needsSetup;
   let generation = 1;
   const lifecycle: string[] = [];
+  const power: string[] = [];
   const status = () => JSON.stringify({ generation, phase: needsSetup ? "setup" : "ready" });
   let skippedSetup = false;
   let submittedSetup: Record<string, unknown> | null = null;
@@ -181,6 +182,7 @@ function createNativeStubs(opts: StubOptions) {
   return {
     modules: {
       "miumiu/native": {
+        "MiuMiuNative.keepAwake": (reason: string) => { power.push(reason || "release"); },
         "MiuMiuNative.coreStatus": () => {
           if (opts.busy) return JSON.stringify({ generation, phase: "failed", failureKind: "busy", reason: "lease held", logPath: "/fixture/run/daemon.log" });
           return opts.recovery ? JSON.stringify({ generation, phase: "recovery" }) : status();
@@ -357,7 +359,7 @@ function createNativeStubs(opts: StubOptions) {
         },
       },
     },
-    first, stopped, answers, opened, modes, withdrawals,
+    power, first, stopped, answers, opened, modes, withdrawals,
     inboxReads: () => inboxReads,
     getSubmittedSetup: () => submittedSetup,
     lifecycle,
@@ -2212,4 +2214,52 @@ test("Inspector shows the completed turn's cache hits and keeps missing counts u
   await show(null);
   expect(app.texts()).toContain("—");
   expect(app.texts().join(" ").includes("0%")).toBe(false);
+});
+
+const hold = "MiuMiu is running a turn";
+
+async function runningApp() {
+  const { app, stubs } = await openApp({ needsSetup: false });
+  await app.waitFor("id:composer-input");
+  expect(stubs.power).toEqual([]);
+  stubs.first.state = "running";
+  await app.host.send("inbox", inbox([], 1, 2));
+  await app.waitFor("id:stop-btn");
+  expect(stubs.power).toEqual([hold]);
+  return { app, stubs };
+}
+
+test("idle sleep stays blocked through stopping until the last turn ends", async () => {
+  const { app, stubs } = await runningApp();
+  stubs.first.state = "stopping";
+  await app.host.send("inbox", inbox([], 2, 3));
+  expect(stubs.power).toEqual([hold]);
+  stubs.first.state = { ended: "completed" };
+  await app.host.send("inbox", inbox([], 3, 4));
+  expect(stubs.power).toEqual([hold, "release"]);
+});
+
+test("core failure releases the idle sleep assertion", async () => {
+  const { app, stubs } = await runningApp();
+  await app.host.send("core", { phase: "failed", generation: 1, failureKind: "exit", reason: "exit", logPath: null });
+  await app.waitFor("id:restart-core-btn");
+  expect(stubs.power).toEqual([hold, "release"]);
+});
+
+test("shutdown releases the idle sleep assertion", async () => {
+  const { app, stubs } = await runningApp();
+  await app.quitRequest();
+  expect(stubs.power).toEqual([hold, "release"]);
+});
+
+test("a child session keeps the system awake even when its root is idle", async () => {
+  const child = session("child", "Worker");
+  Object.assign(child.head, { parent: "sess-1" });
+  child.state = "running";
+  const { app, stubs } = await openApp({ needsSetup: false, extraSessions: [child] });
+  await app.waitFor("id:composer-input");
+  expect(stubs.power).toEqual([hold]);
+  child.state = { ended: "completed" };
+  await app.host.send("inbox", inbox([], 1, 2));
+  expect(stubs.power).toEqual([hold, "release"]);
 });

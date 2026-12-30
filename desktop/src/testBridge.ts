@@ -21,6 +21,12 @@ function subscription<T>(name: string, listener: Listener<T>, session?: string) 
   };
 }
 
+bridge.keepAwake = reason => {
+  // The JSON stand-in cannot return a Stop. An empty reason records release.
+  void api.keepAwake(reason);
+  return () => { void api.keepAwake(""); };
+};
+
 bridge.notifications = {
   ...bridge.notifications,
   onPress: listener => host.on("notification-press", listener),

@@ -431,6 +431,13 @@ fn run(configure: impl FnOnce(&mut Peer), check: impl FnOnce(&mut Headless, Shar
         ui_sets: vec![nsh_base::registry(), miumiu_native::registry()],
         ..EngineConfig::new(compiled_desktop_bundle().clone())
     };
+    // The peer starts with a running turn. Keep system power changes in the
+    // native guard test and let the headless effect have no cleanup.
+    config.host.fake_module_export(
+        "miumiu/native",
+        "MiuMiuNative.keepAwake",
+        nsh_core::host_channel::ModuleFake::Value(Value::Null),
+    );
     let mut app = Headless::start(config).unwrap();
     check(&mut app, peer.unwrap());
     drop(app);

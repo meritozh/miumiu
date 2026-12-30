@@ -58,6 +58,14 @@ async function notify<T>(run: () => Promise<T>, fallback: T): Promise<T> {
 }
 
 export const bridge = {
+  keepAwake(reason: string): () => void {
+    try {
+      return api.keepAwake(reason);
+    } catch (error) {
+      console.warn(error);
+      return () => {};
+    }
+  },
   notifications: {
     permission: () => notify<NotificationPermission>(() => Notifications.permission(), "unavailable"),
     requestPermission: () => notify<NotificationPermission>(() => Notifications.requestPermission(), "unavailable"),

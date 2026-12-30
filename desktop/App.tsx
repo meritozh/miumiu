@@ -1,4 +1,4 @@
-import { cleanup, ErrorBoundary, mount, Scroll, signal, Text, View } from "nsh";
+import { cleanup, effect, ErrorBoundary, mount, Scroll, signal, Text, untracked, View } from "nsh";
 import { bridge } from "./src/bridge";
 import { startNotifications } from "./src/notificationHost";
 import { Application } from "nsh/desktop";
@@ -22,6 +22,7 @@ import {
   ErrorBanner,
 } from "./src/components/ui";
 import {
+  anyTurnActive,
   bootError,
   cleanupStore,
   grantedFeatures,
@@ -202,6 +203,9 @@ export function App() {
     }
   });
   Application.setQuitRequestOptions({ system: true });
+  effect(() => {
+    if (phase() === "ready" && anyTurnActive()) return bridge.keepAwake(untracked(() => t("app.keepAwakeReason")));
+  });
   const stopCore = watchCore();
   const stopNotifications = startNotifications();
   void initApp();
