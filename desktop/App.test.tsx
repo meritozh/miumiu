@@ -2193,3 +2193,23 @@ test("a gate target captured before resolution reports a stale notification pres
   expect(app.texts()).toContain("This request has already changed.");
   expect(app.shows("id:approval-card-remote")).toBe(false);
 });
+
+test("Inspector shows the completed turn's cache hits and keeps missing counts unknown", async () => {
+  const { app } = await openApp({ needsSetup: false });
+  await app.waitFor("id:inspector-toggle-btn");
+  await app.press("id:inspector-toggle-btn");
+  await app.waitFor("No token usage recorded yet.");
+  const show = async (cachedInputTokens: number | null) => {
+    const entries = fixture.delta.data.entries.map(entry => entry.kind === "turnEnd"
+      ? { ...entry, usage: { ...entry.usage, cachedInputTokens, cacheWriteTokens: 4, reasoningTokens: 1 } }
+      : entry);
+    await app.host.send("watch-sess-1", { ...fixture.snapshot, data: {
+      ...fixture.snapshot.data, entries: [...fixture.snapshot.data.entries, ...entries],
+    } });
+  };
+  await show(12);
+  expect(app.texts()).toContain("12 (50%)");
+  await show(null);
+  expect(app.texts()).toContain("—");
+  expect(app.texts().join(" ").includes("0%")).toBe(false);
+});

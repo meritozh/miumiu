@@ -12,6 +12,7 @@ import { bridge, type Agent, type CoreStatus, type Options, type SessionMemory }
 import {
   attentionOf, attentionSections, markSeen, reconcileSeen, type SeenTurns, type SessionAttention,
 } from "./sessionAttention";
+import { liveUsage, turnUsage } from "./usage";
 import { branchOrigin } from "./sessionLineage";
 import { rpcCode } from "./daemonError";
 import {
@@ -388,7 +389,12 @@ let searchRead = 0;
 let projectRead = 0;
 let memoryRead = 0;
 let settingsRead = 0;
-let history: Entry[] = [];
+const history = signal<Entry[]>([]);
+export const sessionUsage = computed(() => {
+  const entries = history();
+  const live = isStreamingActive() && liveUsage(entries);
+  return live ? { ...live, live: true } : turnUsage(entries);
+});
 let historyGeneration = 0;
 let tickerSession: string | null = null;
 let elapsedTimer: number | null = null;
@@ -506,7 +512,7 @@ function ensureImageDataUrlsForTurns(turnList: EnrichedTurn[], wsRoot: string): 
 }
 
 function renderHistory() {
-  const next = displayTurns(history);
+  const next = displayTurns(history());
   turns.set(next);
   ensureImageDataUrlsForTurns(next, activeWorkspaceRoot());
 }
@@ -519,7 +525,7 @@ export async function loadOlder(): Promise<void> {
   await withErrorToast(async () => {
     const page = await bridge.history(id, before);
     if (generation !== historyGeneration || before !== olderBefore()) return;
-    history = [...page.entries, ...history];
+    history.set([...page.entries, ...history()]);
     olderBefore.set(page.before);
     renderHistory();
   });
@@ -529,11 +535,11 @@ function applyFrame(frame: SessionFrame) {
   const { entries, draft, head } = frame.data;
   if (frame.previous === null) {
     historyGeneration++;
-    history = entries;
+    history.set(entries);
     const first = entries[0]?.seq;
     olderBefore.set(first && head && first > head.visibleFrom ? first : null);
-  } else {
-    history.push(...entries);
+  } else if (entries.length) {
+    history.update(previous => previous.concat(entries));
   }
   batch(() => {
     if (frame.previous === null || entries.length) renderHistory();
@@ -547,7 +553,7 @@ function follow(id: string | null) {
   stopSession?.();
   stopSession = undefined;
   historyGeneration++;
-  history = [];
+  history.set([]);
   imageLoadingPaths.clear();
   batch(() => {
     activeSessionId.set(id);

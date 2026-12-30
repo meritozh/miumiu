@@ -1,4 +1,4 @@
-import { type JSX, Scroll, Text, View } from "nsh";
+import { type JSX, locale, Scroll, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import {
@@ -11,11 +11,13 @@ import {
   refreshWorkspaceFiles,
   type RunActivityRow,
   sessionArtifacts,
+  sessionUsage,
   sessionRunActivity,
   streamingElapsedSec,
   workspaceFileQuery,
   workspaceFiles,
 } from "../store";
+import { cacheHitRate } from "../usage";
 import { FileDocIcon } from "./Icons";
 import { SessionCapabilities } from "./SessionCapabilities";
 import { accentBlue } from "./ui";
@@ -39,6 +41,25 @@ function Section(props: { title: string; class?: string; children?: JSX.Element 
   );
 }
 
+function usageRows() {
+  const current = sessionUsage();
+  if (!current) return [];
+  const { usage } = current;
+  const numbers = new Intl.NumberFormat(locale());
+  const count = (value: number | null) => value === null ? t("inspector.usage.unknown") : numbers.format(value);
+  const rate = cacheHitRate(usage);
+  const cached = count(usage.cachedInputTokens);
+  return [
+    [t("inspector.usage.input"), count(usage.inputTokens)],
+    [t("inspector.usage.cached"), rate === null ? cached : t("inspector.usage.hits", {
+      count: cached, rate: new Intl.NumberFormat(locale(), { style: "percent", maximumFractionDigits: 1 }).format(rate),
+    })],
+    [t("inspector.usage.write"), count(usage.cacheWriteTokens)],
+    [t("inspector.usage.output"), count(usage.outputTokens)],
+    [t("inspector.usage.reasoning"), count(usage.reasoningTokens)],
+  ];
+}
+
 export function InspectorDrawer() {
   return (
     <If when={inspectorOpen()}>
@@ -55,6 +76,27 @@ export function InspectorDrawer() {
 
         <Scroll class="flex-1 px-3.5 py-3" scrollbar={true}>
           <View class="gap-5">
+            <Section title={t("inspector.usage.title")}>
+              <If when={sessionUsage()} else={<Text class="text-[12px] text-muted-foreground">{t("inspector.usage.empty")}</Text>}>
+                {current => (
+                  <View class="gap-1">
+                    <Text class="text-[12px] text-muted-foreground">
+                      {"live" in current() ? t("inspector.usage.live", { turn: current().turn })
+                        : t("inspector.usage.turn", { turn: current().turn })}
+                    </Text>
+                    <Each of={usageRows()} key={row => row[0]}>
+                      {row => (
+                        <View class="flex-row justify-between">
+                          <Text class="text-[12px] text-muted-foreground">{row()[0]}</Text>
+                          <Text class="text-[12px] text-foreground">{row()[1]}</Text>
+                        </View>
+                      )}
+                    </Each>
+                  </View>
+                )}
+              </If>
+            </Section>
+
             <Section title={t("inspector.artifacts")}>
               <If
                 when={sessionArtifacts().length > 0}

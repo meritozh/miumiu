@@ -281,6 +281,18 @@ composer:
   configureInSettings: "在设置中配置"
 
 inspector:
+  usage:
+    title: "用量"
+    empty: "暂无用量记录。"
+    live: "第 %{turn} 轮 · 进行中"
+    turn: "第 %{turn} 轮"
+    input: "输入"
+    cached: "缓存命中"
+    write: "缓存写入"
+    output: "输出"
+    reasoning: "推理"
+    hits: "%{count}（%{rate}）"
+    unknown: "—"
   title: "检查器"
   project: "项目：%{name}"
   artifacts: "会话产物"

@@ -281,6 +281,18 @@ composer:
   configureInSettings: "Configure in Settings"
 
 inspector:
+  usage:
+    title: "Usage"
+    empty: "No token usage recorded yet."
+    live: "Turn %{turn} · Live"
+    turn: "Turn %{turn}"
+    input: "Input"
+    cached: "Cached"
+    write: "Cache write"
+    output: "Output"
+    reasoning: "Reasoning"
+    hits: "%{count} (%{rate})"
+    unknown: "—"
   title: "Inspector"
   project: "Project: %{name}"
   artifacts: "Session Artifacts"
