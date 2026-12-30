@@ -102,13 +102,3 @@ pub struct McpToolInfo {
     pub description: String,
     pub input_schema: Value,
 }
-
-/// Connection status of a single MCP server.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct McpConnectionStatus {
-    pub server_name: String,
-    pub connected: bool,
-    pub error: Option<String>,
-    pub tool_count: usize,
-}

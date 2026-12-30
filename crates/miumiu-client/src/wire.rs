@@ -22,10 +22,6 @@ pub struct Bootstrap {
     pub projects: Vec<Project>,
     pub sessions: Vec<Session>,
     pub magpie: Gateway,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub mcp: Vec<miumiu_core::mcp::McpConnectionStatus>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub skills: Vec<miumiu_core::extensions::SkillPackage>,
     pub chat_route: Option<RouteConfig>,
 }
 

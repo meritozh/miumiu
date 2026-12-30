@@ -185,14 +185,6 @@ impl Composition {
         DistillationState::Active(self.distillation_health.borrow().clone())
     }
 
-    pub fn skills(&self) -> &[crate::skills::SkillPackage] {
-        &self.skills.packages
-    }
-
-    pub async fn mcp_status(&self) -> Vec<crate::mcp::client::McpConnectionStatus> {
-        self.mcp.manager.get_statuses().await
-    }
-
     pub fn workspace(&self) -> &Path {
         self.sandbox.root()
     }

@@ -31,7 +31,6 @@ struct ConnectionState {
     config: McpServerConfig,
     service: Option<rmcp::service::RunningService<RoleClient, ()>>,
     tools: Vec<McpToolInfo>,
-    error: Option<String>,
     reconnect_attempts: u32,
     last_reconnect: Option<Instant>,
 }
@@ -257,7 +256,6 @@ impl McpClientManager {
                     config: config.clone(),
                     service: None,
                     tools: Vec::new(),
-                    error: None,
                     reconnect_attempts: 0,
                     last_reconnect: None,
                 },
@@ -301,14 +299,14 @@ impl McpClientManager {
         let (service, tools) = match attempt {
             Ok(Ok(connected)) => connected,
             Ok(Err(error)) => {
-                self.record_error(name, generation, error.to_string()).await;
+                self.record_error(name, generation).await;
                 return Err(error);
             }
             Err(_) => {
                 let error = anyhow::anyhow!(
                     "MCP server '{name}' did not finish {verb} within {MCP_CONNECT_TIMEOUT_SECS}s"
                 );
-                self.record_error(name, generation, error.to_string()).await;
+                self.record_error(name, generation).await;
                 return Err(error);
             }
         };
@@ -322,7 +320,6 @@ impl McpClientManager {
         };
         state.service = Some(service);
         state.tools = tools.clone();
-        state.error = None;
         state.reconnect_attempts = 0;
         state.last_reconnect = None;
         Ok(tools)
@@ -363,7 +360,7 @@ impl McpClientManager {
         }
     }
 
-    async fn record_error(&self, name: &str, generation: u64, error: String) {
+    async fn record_error(&self, name: &str, generation: u64) {
         let service = {
             let mut states = self.states.lock().await;
             let Some(state) = states
@@ -373,7 +370,6 @@ impl McpClientManager {
                 return;
             };
             state.tools.clear();
-            state.error = Some(error);
             state.service.take()
         };
         if let Some(service) = service {
@@ -531,12 +527,12 @@ impl McpClientManager {
             Ok(Ok(result)) => Ok(serde_json::to_value(&result)?),
             Ok(Err(error)) => {
                 let msg = error.to_string();
-                self.record_error(server_name, generation, msg.clone()).await;
+                self.record_error(server_name, generation).await;
                 anyhow::bail!("tool call '{server_name}:{tool_name}' failed (server disconnected): {msg}");
             }
             Err(_) => {
                 let error = anyhow::anyhow!("MCP tool call '{server_name}:{tool_name}' timed out");
-                self.record_error(server_name, generation, error.to_string()).await;
+                self.record_error(server_name, generation).await;
                 Err(error)
             }
         }
@@ -560,20 +556,6 @@ impl McpClientManager {
             names.sort();
         }
         servers
-    }
-
-    /// Get connection statuses for all servers.
-    pub async fn get_statuses(&self) -> Vec<McpConnectionStatus> {
-        let states = self.states.lock().await;
-        states
-            .iter()
-            .map(|(name, state)| McpConnectionStatus {
-                server_name: name.clone(),
-                connected: state.service.is_some(),
-                error: state.error.clone(),
-                tool_count: state.tools.len(),
-            })
-            .collect()
     }
 
     /// List all discovered tools across every connected server.
@@ -701,7 +683,7 @@ mod tests {
         manager.connect("remote", &config).await.unwrap();
         let tools = manager.list_tools().await;
         assert_eq!(tools.iter().map(|t| t.qualified_name.as_str()).collect::<Vec<_>>(), ["mcp__remote__echo"]);
-        assert!(manager.get_statuses().await.iter().all(|s| s.connected));
+        assert!(manager.inventory().await.iter().all(|s| s.1));
         manager.disconnect("remote").await.unwrap();
 
         // initialize, the initialized notification, and tools/list all carry the header.
@@ -722,21 +704,21 @@ mod tests {
         let manager = McpClientManager::new();
         assert!(manager.connect("late-server", &config).await.unwrap_err().to_string().contains("failed to spawn"));
         assert!(manager.reconnect("late-server").await.unwrap_err().to_string().contains("failed to spawn"));
-        let statuses = manager.get_statuses().await;
+        let statuses = manager.inventory().await;
         assert_eq!(statuses.len(), 1);
-        assert!(!statuses[0].connected && statuses[0].error.as_deref().is_some_and(|e| e.contains("failed to spawn")));
+        assert_eq!(statuses[0], ("late-server".into(), false, vec![]));
         manager.disconnect("late-server").await.unwrap();
-        assert!(manager.get_statuses().await.is_empty());
+        assert!(manager.inventory().await.is_empty());
         assert!(manager.reconnect("late-server").await.unwrap_err().to_string().contains("not found"));
 
         manager.states.lock().await.insert("server".into(), ConnectionState {
             generation: 2, config: McpServerConfig::Stdio(McpStdioConfig::default()),
             service: None, tools: vec![McpToolInfo { server_name: "server".into(), tool_name: "current".into(), qualified_name: "mcp__server__current".into(), description: String::new(), input_schema: serde_json::json!({}) }],
-            error: None, reconnect_attempts: 0, last_reconnect: None,
+            reconnect_attempts: 0, last_reconnect: None,
         });
-        manager.record_error("server", 1, "stale failure".into()).await;
+        manager.record_error("server", 1).await;
         let states = manager.states.lock().await;
         let state = states.get("server").unwrap();
-        assert_eq!((state.generation, state.tools.len(), state.error.is_none()), (2, 1, true));
+        assert_eq!((state.generation, state.tools.len()), (2, 1));
     }
 }

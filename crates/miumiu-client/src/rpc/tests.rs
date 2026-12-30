@@ -350,8 +350,6 @@ fn all_response_payloads() {
             projects: vec![],
             sessions: vec![session()],
             magpie: gateway(),
-            mcp: vec![],
-            skills: vec![],
             chat_route: None,
         })),
         Response::Settings(settings()),
@@ -576,7 +574,7 @@ async fn pair() -> (RpcClient, DuplexStream) {
 
 #[tokio::test]
 async fn rejects_wrong_version_and_data_root() {
-    for (version, root) in [(7, "root"), (PROTOCOL_VERSION, "foreign")] {
+    for (version, root) in [(PROTOCOL_VERSION - 1, "root"), (PROTOCOL_VERSION, "foreign")] {
         let (stream, mut server) = duplex(64);
         let (client, _) = tokio::join!(
             RpcClient::connect(stream, "root"),

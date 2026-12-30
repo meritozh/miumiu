@@ -36,8 +36,6 @@ pub(super) fn bootstrap(b: Bootstrap) -> view::Bootstrap {
         magpie: b.magpie,
         projects: b.projects.into_iter().map(project).collect(),
         sessions: b.sessions.into_iter().map(session).collect(),
-        mcp: b.mcp,
-        skills: b.skills,
         chat_route: b.chat_route.map(route),
     }
 }

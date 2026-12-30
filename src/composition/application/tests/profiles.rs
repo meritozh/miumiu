@@ -29,7 +29,7 @@ async fn check_runtime_profile(id: &str, grants: &[&str], expected: &[&str]) {
 
     let model = MockModel::from_stream_turns([vec![Mock::text("done")]]);
     let app = start(&paths, &model).await;
-    assert_eq!(app.skills().len(), 1);
+    assert_eq!(app.skills.packages.len(), 1);
     assert_eq!(app.mcp.manager.list_tools().await.len(), 1);
     let open = app.prepare_session(Default::default()).await.unwrap();
     assert_eq!(

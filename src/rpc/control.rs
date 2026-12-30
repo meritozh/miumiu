@@ -36,8 +36,6 @@ pub(crate) async fn bootstrap(app: &Composition) -> Reply<wire::Bootstrap> {
         sessions: sessions::all(app).await?,
         projects: projects::all(app).await?,
         magpie: gateway(app.registry().status()),
-        mcp: app.mcp_status().await,
-        skills: app.skills().to_vec(),
         chat_route: app.registry().route_for(TaskType::Chat),
     })
 }

@@ -39,8 +39,6 @@ pub fn bootstrap(data: wire::Bootstrap) -> Bootstrap {
         projects: data.projects.into_iter().map(project).collect(),
         sessions: data.sessions.into_iter().map(session).collect(),
         magpie: data.magpie,
-        mcp: data.mcp,
-        skills: data.skills,
         chat_route: data.chat_route.map(route),
     }
 }

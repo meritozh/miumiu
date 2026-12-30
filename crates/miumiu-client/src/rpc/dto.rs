@@ -1,9 +1,7 @@
 //! Data with a stable binary representation. Reuse domain types only where
 //! their serialization is positional and independent of the JSON view.
 use miumiu_core::{
-    extensions::SkillPackage,
     llm::ReasoningEffort,
-    mcp::McpConnectionStatus,
     permission::{EffectiveMode, RuntimeMode},
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -51,8 +49,6 @@ pub struct Bootstrap {
     pub projects: Vec<Project>,
     pub sessions: Vec<Session>,
     pub magpie: crate::Gateway,
-    pub mcp: Vec<McpConnectionStatus>,
-    pub skills: Vec<SkillPackage>,
     pub chat_route: Option<ModelRoute>,
 }
 

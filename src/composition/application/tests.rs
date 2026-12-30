@@ -111,7 +111,7 @@ async fn tracked_writers_drain_before_the_kernel_and_mcp_disconnect() {
     writer.await.unwrap();
     assert!(root.is_cancelled());
     assert!(dormant.next().await.is_err());
-    assert!(manager.get_statuses().await.is_empty());
+    assert!(manager.inventory().await.is_empty());
     let reopened = Composition::start_with(&paths, offline()).await.unwrap();
     assert_eq!(reopened.kernel().era(), &era);
     assert_eq!(reopened.kernel().sessions().await.unwrap().len(), 1);
