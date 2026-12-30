@@ -1,4 +1,3 @@
-import type { MemoryQuery } from "./memoryPages";
 import { Notifications, type NotificationPermission, type NotificationPress, type ShowNotificationOptions } from "nsh";
 import { t } from "nsh/i18n";
 import { MiuMiuNative as api } from "miumiu/native";
@@ -6,8 +5,9 @@ import { LAYOUT_FORMAT, type LayoutDoc } from "./layout/doc";
 import { excerpt, type Entry, type GateCommand, type InboxFrame, type Mode, type Session, type SessionFrame } from "./watch";
 import type {
   AttachmentRef, DaemonBootstrap, LaunchState, MemoryClass, MemoryDetail, MemoryPage,
-  MemoryView, ProjectRecord, RouteConfig, SessionImage, SessionPurgePreview, SettingsSnapshot,
-  Gateway, MagpieOverride, SubmitSetupRequest, UpdateSettingsRequest, UpdateSettingsResponse,
+  MemoryQuery, MemoryView, ProjectRecord, RouteConfig, SessionImage, SessionPurgePreview,
+  SettingsSnapshot, Gateway, MagpieOverride, SubmitSetupRequest, UpdateSettingsRequest,
+  UpdateSettingsResponse,
 } from "./types";
 
 export type CoreStatus = {

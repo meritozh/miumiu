@@ -995,7 +995,9 @@ export async function loadMemories(): Promise<void> {
     if (read !== memoryRead) return;
     const previous = { ...memorySections() };
     for (const key of MEMORY_SECTIONS) {
-      if (previous[key].loading) previous[key] = { ...previous[key], loading: false };
+      if (previous[key].loading || previous[key].error !== null) {
+        previous[key] = { ...previous[key], loading: false, error: null };
+      }
     }
     memorySections.set(previous);
     memoryListError.set(
@@ -1020,12 +1022,16 @@ export async function loadMoreMemories(key: MemorySectionKey): Promise<void> {
     const next = appendPage(key, memorySections()[key], page, t("errors.memoryPageRepeated"));
     batch(() => {
       memorySections.set({ ...memorySections(), [key]: next });
+      memoryListError.set(null);
       if (page.distillation != null) memoryDistillation.set(page.distillation);
     });
   } catch (err) {
     if (read !== memoryRead) return;
-    const error = err instanceof Error ? err.message : String(err);
-    memorySections.set({ ...memorySections(), [key]: { ...slice, loading: false, error } });
+    const error = rpcCode(err) === "Unavailable"
+      ? t("errors.memoryNotEnabled")
+      : (err instanceof Error ? err.message : String(err));
+    const current = memorySections()[key];
+    memorySections.set({ ...memorySections(), [key]: { ...current, loading: false, error } });
   }
 }
 

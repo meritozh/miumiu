@@ -1,4 +1,4 @@
-import type { MemoryClass, MemoryPage, MemoryView } from "./types";
+import type { MemoryClass, MemoryPage, MemoryQuery, MemoryView } from "./types";
 
 export type MemorySectionKey = "review" | MemoryClass;
 export const MEMORY_SECTIONS: readonly MemorySectionKey[] = [
@@ -7,13 +7,6 @@ export const MEMORY_SECTIONS: readonly MemorySectionKey[] = [
 export const MEMORY_PAGE_SIZE = 50;
 export const pending = (m: MemoryView): boolean =>
   m.tier === "observed" || m.tier === "inferred";
-
-export interface MemoryQuery {
-  review: boolean;
-  class: MemoryClass | null;
-  after: string | null;
-  limit: number;
-}
 
 export interface MemorySlice {
   items: MemoryView[];

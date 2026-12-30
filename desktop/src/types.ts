@@ -164,6 +164,13 @@ export interface DistillationHealth {
 /** Whether the daemon distills new memories from conversations right now. */
 export type DistillationState = "disabled" | "unrouted" | { active: DistillationHealth };
 
+export interface MemoryQuery {
+  review: boolean;
+  class: MemoryClass | null;
+  after: string | null;
+  limit: number;
+}
+
 export interface MemoryPage {
   memories: MemoryView[];
   /** The cursor of the next page, when there is one. */
