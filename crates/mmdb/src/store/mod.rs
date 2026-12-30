@@ -80,6 +80,8 @@ pub enum StoreError {
     MissingBlob,
     #[error("memory revision changed to {current}")]
     MemoryConflict { current: u64 },
+    #[error("a proposed merge member is no longer current")]
+    MergeOutdated,
     #[error("setting revision changed to {current}")]
     SettingConflict { current: u64 },
 }

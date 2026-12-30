@@ -27,11 +27,36 @@ fn order(tag: u8, cursor: CommitCursor, id: Uuid) -> Vec<u8> {
     [ORDER, &[tag], &(!cursor.0).to_be_bytes(), id.as_bytes()].concat()
 }
 
+fn ordered_id(key: &[u8]) -> Result<Uuid> {
+    Ok(Uuid::from_bytes(fixed(
+        key.get(ORDER.len() + 9..)
+            .ok_or(StoreError::Corrupt("short memory key"))?,
+    )?))
+}
+
 fn partition(class: FactClass, scope: &Scope) -> Vec<u8> {
     serde_json::to_vec(&(class, scope)).expect("typed memory partition")
 }
 
 impl Storage {
+    pub(super) fn named_by_merge(
+        &self,
+        tx: &Tx<'_>,
+        class: FactClass,
+        ids: &[Uuid],
+    ) -> Result<bool> {
+        let prefix = [ORDER, &[review_tag(Some(class))]].concat();
+        for row in tx.prefix(&self.spaces.meta, prefix) {
+            let id = ordered_id(&row.key()?)?;
+            let fact: Fact = get(tx, &self.spaces.facts, id.as_bytes())?
+                .ok_or(StoreError::Corrupt("missing review memory"))?;
+            if fact.item.merges.iter().any(|basis| ids.contains(&basis.id)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     // Keys are scope digest || term digest || fact UUID. Tag phrase and
     // token streams separately even when the query is one word.
     fn term_prefix(&self, partition: &[u8]) -> impl Fn(u8, &str) -> [u8; 64] + '_ {
@@ -95,11 +120,21 @@ impl Storage {
                 );
             }
         };
-        if item.class == FactClass::Knowledge && item.scope == Scope::Global {
+        let global_knowledge = item.class == FactClass::Knowledge && item.scope == Scope::Global;
+        if global_knowledge {
             post(KNOWLEDGE);
         }
         if fact.recallable() {
             post(&partition(item.class, &item.scope));
+        } else if !global_knowledge {
+            // A project-scoped knowledge merge may cite a tool too. Retain
+            // only its exact posting for deduplication and withhold it below.
+            let stream = partition(item.class, &item.scope);
+            let phrase = self.term_prefix(&stream)(1, &normalize_statement(&item.text));
+            visit(
+                &self.spaces.postings,
+                [phrase.as_slice(), item.id.as_bytes()].concat(),
+            );
         }
     }
 
@@ -160,10 +195,7 @@ impl ReadView {
         let mut next = None;
         for row in rows.by_ref().take(limit) {
             let key = row.key()?;
-            let id = Uuid::from_bytes(fixed(
-                key.get(ORDER.len() + 9..)
-                    .ok_or(StoreError::Corrupt("short memory key"))?,
-            )?);
+            let id = ordered_id(&key)?;
             let fact = self.indexed_fact(id)?;
             let class = fact.item.class;
             if order(tag(class), fact.cursor, id) != key.as_ref()
@@ -266,11 +298,11 @@ impl ReadView {
         for (id, score) in self.hits(terms)? {
             let fact = self.indexed_fact(id)?;
             let item = &fact.item;
-            if !fact.recallable()
-                || !item.scope.visible_in(project)
-                || only.is_some_and(|c| c != item.class)
-            {
+            if !item.scope.visible_in(project) || only.is_some_and(|c| c != item.class) {
                 return Err(StoreError::Corrupt("invalid model memory posting"));
+            }
+            if !fact.recallable() {
+                continue;
             }
             ranked.push((
                 item.tier,

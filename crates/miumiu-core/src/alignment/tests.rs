@@ -15,6 +15,12 @@ fn only_explicit_owner_actions_can_assign_owner_tiers() {
     assert_eq!(observed, Tier::Observed);
     assert_eq!(tool, Tier::Inferred);
     assert_eq!(assign_tier(Provenance::Remember), tool);
+    for includes_tool in [true, false] {
+        assert_eq!(
+            assign_tier(Provenance::Merged { includes_tool }),
+            Tier::Inferred
+        );
+    }
     assert!(tool.owner().is_none() && observed.owner().is_none());
     assert!(stated > confirmed && confirmed > observed && observed > tool);
 }

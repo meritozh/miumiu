@@ -2,6 +2,7 @@
 //! an Owner rewrite clears the current citations. A session purge must still
 //! withdraw every fact that ever depended on it.
 mod index;
+mod merge;
 use super::*;
 use miumiu_core::{
     alignment::{
@@ -16,6 +17,19 @@ use uuid::Uuid;
 
 pub const MAX_MEMORY_TEXT_BYTES: usize = 1024;
 pub const MAX_MEMORY_SOURCES: usize = 8;
+pub const MAX_MERGED_MEMORIES: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeBasis {
+    pub id: Uuid,
+    pub revision: u64,
+}
+
+impl MergeBasis {
+    pub fn holds(&self, memory: &Memory) -> bool {
+        !memory.forgotten && self.id == memory.id && self.revision == memory.revision
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {
@@ -32,6 +46,8 @@ pub struct Memory {
     pub scope: Scope,
     pub text: String,
     pub sources: Vec<Source>,
+    #[serde(default)]
+    pub merges: Vec<MergeBasis>,
     pub forgotten: bool,
     pub revised_at_ms: u64,
 }
@@ -55,6 +71,9 @@ struct Fact {
     lineage: BTreeSet<SessionId>,
     /// Retained through expiry, when the evidence itself is unavailable.
     tool_evidence: bool,
+    /// Only archived members can point at a confirmed replacement.
+    #[serde(default)]
+    superseded_by: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -82,6 +101,11 @@ pub enum OwnerEdit {
 
 #[derive(Debug, Clone)]
 pub enum DistilledChange {
+    Merge {
+        merges: Vec<MergeBasis>,
+        text: String,
+        sources: Vec<Seq>,
+    },
     Add {
         class: FactClass,
         text: String,
@@ -273,6 +297,16 @@ impl ReadView {
             }
         }
         let mut events = Vec::with_capacity(ids.len());
+        // Follow active replacements before deleting any intermediate link.
+        for &id in &ids {
+            let item = self
+                .memory(id)?
+                .ok_or(StoreError::Corrupt("missing sourced fact"))?;
+            if !item.forgotten && !item.merges.is_empty() {
+                self.storage
+                    .restore_members(tx, &item, cursor, &ids, &mut events)?;
+            }
+        }
         for &id in &ids {
             let fact: Fact = get(tx, &spaces.facts, id.as_bytes())?
                 .ok_or(StoreError::Corrupt("missing sourced fact"))?;
@@ -413,6 +447,9 @@ impl Writer<'_> {
             }
             OwnerEdit::Revise { id, expected, text } => {
                 let fact = self.current(tx, *id, *expected)?;
+                if fact.pending_merge() {
+                    return Err(StoreError::Invalid("confirm or reject the pending merge"));
+                }
                 self.save(
                     tx,
                     Target::Revise(fact),
@@ -426,13 +463,18 @@ impl Writer<'_> {
                 if fact.item.tier.owner().is_some() {
                     return Err(StoreError::Invalid("only a proposal can be confirmed"));
                 }
+                let members = self.confirm_members(tx, &fact.item)?;
                 self.storage.unindex(tx, &fact);
                 if let Some(text) = text {
                     fact.item.text = statement(text)?;
                 }
                 fact.item.tier = assign_tier(Provenance::Confirm);
                 self.events.push(MemoryEvent::Confirmed { fact: *id });
-                self.persist(tx, fact)
+                let item = self.persist(tx, fact)?;
+                for member in members {
+                    self.forget(tx, member, Why::Superseded(item.id))?;
+                }
+                Ok(item)
             }
             OwnerEdit::Forget { id, expected } => {
                 let fact = self.current(tx, *id, *expected)?;
@@ -473,37 +515,51 @@ impl Writer<'_> {
         change: &DistilledChange,
     ) -> Result<()> {
         let project = spec.project.as_deref();
-        let target = |id, expected| {
-            let fact = self.current(tx, id, Some(expected))?;
-            if fact.item.tier.owner().is_some()
-                || fact.cursor == self.cursor
-                || !fact.item.scope.visible_in(project)
-            {
-                return Err(StoreError::Invalid(
-                    "distillation cannot change this memory",
-                ));
-            }
-            Ok(fact)
-        };
         let (target, text, seqs) = match change {
             DistilledChange::Add {
                 class,
                 text,
                 sources,
             } => (Target::proposed(*class, project)?, text, sources),
-            DistilledChange::Revise {
-                id,
-                expected,
+            DistilledChange::Merge {
+                merges,
                 text,
                 sources,
-            } => (Target::Revise(target(*id, *expected)?), text, sources),
-            DistilledChange::Forget { id, expected } => {
-                let fact = target(*id, *expected)?;
-                return self.forget(tx, fact, Why::Retracted).map(drop);
+            } => {
+                let Some(target) = self.merge_target(tx, round.session, project, merges)? else {
+                    self.redundant += 1;
+                    return Ok(());
+                };
+                (target, text, sources)
+            }
+            DistilledChange::Revise { id, expected, .. }
+            | DistilledChange::Forget { id, expected } => {
+                let fact = self.current(tx, *id, Some(*expected))?;
+                if fact.cursor == self.cursor || !fact.item.scope.visible_in(project) {
+                    return Err(StoreError::Invalid(
+                        "distillation cannot change this memory",
+                    ));
+                }
+                if self.storage.named_by_merge(tx, fact.item.class, &[*id])? {
+                    self.redundant += 1;
+                    return Ok(());
+                }
+                if fact.item.tier.owner().is_some() {
+                    return Err(StoreError::Invalid(
+                        "distillation cannot change Owner memory",
+                    ));
+                }
+                let DistilledChange::Revise { text, sources, .. } = change else {
+                    return self.forget(tx, fact, Why::Retracted).map(drop);
+                };
+                if fact.pending_merge() {
+                    self.redundant += 1;
+                    return Ok(());
+                }
+                (Target::Revise(fact), text, sources)
             }
         };
-        let (sources, provenance) =
-            self.citations(tx, round, spec.visible_from, target.class(), seqs)?;
+        let (sources, provenance) = self.citations(tx, round, spec.visible_from, &target, seqs)?;
         self.propose(tx, target, text, sources, provenance)
     }
 
@@ -512,10 +568,12 @@ impl Writer<'_> {
         tx: &Tx<'_>,
         round: &Distillation,
         floor: Seq,
-        class: FactClass,
+        target: &Target,
         seqs: &[Seq],
     ) -> Result<(Vec<Source>, Provenance)> {
-        if !(1..=MAX_MEMORY_SOURCES).contains(&seqs.len()) {
+        if seqs.len() > MAX_MEMORY_SOURCES
+            || (seqs.is_empty() && !matches!(target, Target::Merge { .. }))
+        {
             return Err(StoreError::Invalid("invalid source count"));
         }
         let mut sources = vec![];
@@ -544,14 +602,20 @@ impl Writer<'_> {
                 Entry::Outcome {
                     result: ToolResult::Ok(_),
                     ..
-                } if class == FactClass::Knowledge => {
+                } if target.class() == FactClass::Knowledge => {
                     includes_tool = true;
                 }
                 _ => return Err(StoreError::Invalid("ineligible memory source")),
             }
             sources.push(source);
         }
-        Ok((sources, Provenance::Distilled { includes_tool }))
+        let provenance = match target {
+            Target::Merge { tool_evidence, .. } => Provenance::Merged {
+                includes_tool: includes_tool || *tool_evidence,
+            },
+            _ => Provenance::Distilled { includes_tool },
+        };
+        Ok((sources, provenance))
     }
 
     fn remember(
@@ -608,11 +672,19 @@ impl Writer<'_> {
             self.fenced += 1;
             return Ok(());
         }
+        let mut except = Vec::new();
+        if let Target::Merge { merges, class, .. } = &target {
+            except.extend(merges.iter().map(|basis| basis.id));
+            if self.storage.named_by_merge(tx, *class, &except)? {
+                self.redundant += 1;
+                return Ok(());
+            }
+        }
         // Include a revision's own posting: rewriting it to the same
         // statement must not change its evidence, tier or revision.
         if self
             .storage
-            .same_statement(tx, target.class(), target.scope(), &text, &[])?
+            .same_statement(tx, target.class(), target.scope(), &text, &except)?
         {
             self.redundant += 1;
             return Ok(());
@@ -631,27 +703,37 @@ impl Writer<'_> {
         let tier = assign_tier(provenance);
         let mut fact = match target {
             Target::Add(class, scope) => Fact::new(class, scope, tier),
+            Target::Merge {
+                merges,
+                class,
+                scope,
+                lineage,
+                ..
+            } => {
+                let mut fact = Fact::new(class, scope, tier);
+                fact.item.merges = merges;
+                for session in lineage {
+                    fact.link(tx, &self.storage.spaces, session);
+                }
+                fact
+            }
             Target::Revise(mut fact) => {
                 self.storage.unindex(tx, &fact);
                 fact.item.tier = tier;
                 fact
             }
         };
-        fact.tool_evidence = matches!(
-            provenance,
-            Provenance::Distilled {
-                includes_tool: true
+        fact.tool_evidence = match provenance {
+            Provenance::Distilled { includes_tool } | Provenance::Merged { includes_tool } => {
+                includes_tool
             }
-        );
+            Provenance::OwnerEdit | Provenance::Confirm | Provenance::Remember => {
+                fact.tool_evidence
+            }
+        };
         fact.item.text = text;
         for source in &sources {
-            if fact.lineage.insert(source.session) {
-                tx.insert(
-                    &self.storage.spaces.meta,
-                    source_key(source.session, fact.item.id),
-                    [],
-                );
-            }
+            fact.link(tx, &self.storage.spaces, source.session);
         }
         fact.item.sources = sources;
         let item = self.persist(tx, fact)?;
@@ -682,22 +764,33 @@ impl Writer<'_> {
         }
         fact.item.forgotten = true;
         self.events.push(fact.item.invalidation(why));
+        if let Why::Superseded(id) = why {
+            fact.superseded_by = Some(id);
+            return self.storage.persist(tx, fact, self.cursor);
+        }
         self.persist(tx, fact)
     }
 
     fn persist(&self, tx: &mut Tx<'_>, mut fact: Fact) -> Result<Memory> {
-        fact.cursor = self.cursor;
         fact.item.revised_at_ms = self.now_ms;
+        self.storage.persist(tx, fact, self.cursor)
+    }
+}
+
+impl Storage {
+    // Archive and restore change visibility without redating the statement.
+    fn persist(&self, tx: &mut Tx<'_>, mut fact: Fact, cursor: CommitCursor) -> Result<Memory> {
+        fact.cursor = cursor;
         fact.item.revision = fact
             .item
             .revision
             .checked_add(1)
             .ok_or(StoreError::Invalid("memory revision exhausted"))?;
         if !fact.item.forgotten {
-            self.storage.index(tx, &fact);
+            self.index(tx, &fact);
         }
         tx.insert(
-            &self.storage.spaces.facts,
+            &self.spaces.facts,
             fact.item.id.as_bytes(),
             serde_json::to_vec(&fact)?,
         );
@@ -715,6 +808,13 @@ fn statement(text: &str) -> Result<String> {
 enum Target {
     Add(FactClass, Scope),
     Revise(Fact),
+    Merge {
+        merges: Vec<MergeBasis>,
+        class: FactClass,
+        scope: Scope,
+        lineage: BTreeSet<SessionId>,
+        tool_evidence: bool,
+    },
 }
 
 impl Target {
@@ -726,20 +826,30 @@ impl Target {
 
     fn class(&self) -> FactClass {
         match self {
-            Self::Add(class, _) => *class,
+            Self::Add(class, _) | Self::Merge { class, .. } => *class,
             Self::Revise(fact) => fact.item.class,
         }
     }
 
     fn scope(&self) -> &Scope {
         match self {
-            Self::Add(_, scope) => scope,
+            Self::Add(_, scope) | Self::Merge { scope, .. } => scope,
             Self::Revise(fact) => &fact.item.scope,
         }
     }
 }
 
 impl Fact {
+    fn link(&mut self, tx: &mut Tx<'_>, spaces: &Spaces, session: SessionId) {
+        if self.lineage.insert(session) {
+            tx.insert(&spaces.meta, source_key(session, self.item.id), []);
+        }
+    }
+
+    fn pending_merge(&self) -> bool {
+        !self.item.forgotten && self.item.tier.owner().is_none() && !self.item.merges.is_empty()
+    }
+
     fn recallable(&self) -> bool {
         !self.item.forgotten && (!self.tool_evidence || self.item.tier.owner().is_some())
     }
@@ -754,12 +864,14 @@ impl Fact {
                 tier,
                 text: String::new(),
                 sources: vec![],
+                merges: vec![],
                 forgotten: false,
                 revised_at_ms: 0,
             },
             cursor: CommitCursor::default(),
             lineage: BTreeSet::new(),
             tool_evidence: false,
+            superseded_by: None,
         }
     }
 }

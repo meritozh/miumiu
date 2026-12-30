@@ -52,6 +52,7 @@ pub enum Provenance {
     OwnerEdit,
     Confirm,
     Distilled { includes_tool: bool },
+    Merged { includes_tool: bool },
     Remember,
 }
 
@@ -65,6 +66,7 @@ pub fn assign_tier(source: Provenance) -> Tier {
         Provenance::Distilled {
             includes_tool: true,
         }
+        | Provenance::Merged { .. }
         | Provenance::Remember => ProposedTier::Inferred,
     };
     match proposal {
@@ -139,6 +141,10 @@ pub enum MemoryEvent {
         fact: FactId,
         revision: u64,
     },
+    Restored {
+        fact: FactId,
+        revision: u64,
+    },
     Invalidated {
         fact: FactId,
         // A purge deletes the row. Retain just enough provenance to
@@ -156,6 +162,7 @@ impl MemoryEvent {
             Self::Asserted { fact, .. }
             | Self::Confirmed { fact }
             | Self::Revised { fact, .. }
+            | Self::Restored { fact, .. }
             | Self::Invalidated { fact, .. } => fact,
         }
     }

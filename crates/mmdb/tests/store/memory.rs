@@ -946,3 +946,6 @@ fn exact_proposals_share_a_partition_only_with_live_facts_of_the_same_class_and_
     );
     assert_eq!(edited.revision, 2);
 }
+
+#[path = "memory/merge.rs"]
+mod merge;
