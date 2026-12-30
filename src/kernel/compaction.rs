@@ -15,8 +15,8 @@ Some tool outputs are shortened. Never guess omitted content. Preserve exact ide
 file paths, symbol/function/type names, commands and flags, commit SHAs, UUIDs, URLs, error codes, \
 versions and numeric limits. Never shorten, paraphrase or reformat them. Carry forward references \
 from earlier saved checkpoints that still matter. Return only JSON with goal (string), constraints \
-(string array), progress (string array), \"references\" (array of at most 32 verbatim identifier strings, \
-most important first), next_step (string).";
+(string array), progress (string array), next_step (string), and \"references\" (array of at most 32 \
+verbatim identifier strings, most important first).";
 const SAVE: &str = "Write the continuation checkpoint now.";
 
 const TOOL_EDGE: usize = 512;
@@ -60,15 +60,34 @@ pub(super) struct Anchor {
     source: String,
 }
 
+fn deserialize_references<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let values = <Option<Vec<serde_json::Value>> as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(values
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| match v {
+            serde_json::Value::String(s) => Some(s),
+            _ => None,
+        })
+        .collect())
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Summary {
     goal: String,
     constraints: Vec<String>,
     progress: Vec<String>,
-    #[serde(default)]
-    references: Vec<String>,
     next_step: String,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_references",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    references: Vec<String>,
 }
 
 fn appears_verbatim(source: &str, item: &str) -> bool {
