@@ -22,7 +22,7 @@ pub use miumiu_core::session::SessionId;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 pub const EXIT_LEASE_BUSY: i32 = 75;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +171,11 @@ pub enum Request {
     ChangeMode {
         session_id: Uuid,
         mode: crate::Mode,
+    },
+    SetAgentOption {
+        session_id: Uuid,
+        option: String,
+        value: Option<miumiu_core::AgentOptionValue>,
     },
     PreviewPurge {
         session_id: Uuid,

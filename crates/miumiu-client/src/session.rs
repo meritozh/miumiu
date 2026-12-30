@@ -1,7 +1,7 @@
 use miumiu_core::llm::ReasoningEffort;
 use miumiu_core::permission::{EffectiveMode, InteractionMode, RuntimeMode};
 pub use miumiu_core::profiles::SessionMemory;
-use miumiu_core::AgentOption;
+use miumiu_core::{AgentOption, AgentOptionValue};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -147,6 +147,15 @@ pub struct Session {
     pub last_activity_ms: u64,
     pub expired_at_ms: Option<u64>,
     pub recovery_blocked: bool,
+    #[serde(default)]
+    pub agent_options: std::collections::BTreeMap<String, AgentOptionValue>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentOptionChange {
+    pub option: String,
+    pub value: Option<AgentOptionValue>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

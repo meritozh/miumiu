@@ -39,6 +39,15 @@
       }
     }
   },
+  "configOptions": {
+    "seq": 8, "turn": 2, "atMs": 200, "kind": "external",
+    "call": "01940101-0000-7000-8000-000000000001",
+    "update": { "configOptions": { "options": [
+      { "id": "model", "name": "Model", "category": "model", "value": { "choice": "small" },
+        "choices": [{ "value": "small", "name": "Small" }, { "value": "large", "name": "Large" }] },
+      { "id": "fast", "name": "Fast", "category": "other", "value": { "toggle": false }, "choices": [] }
+    ] } }
+  },
   "externalCapabilities": {
     "profile": { "id": "standard", "revision": 4, "current": true },
     "features": [

@@ -78,6 +78,7 @@ pub(super) fn session(row: SessionSummary) -> wire::Session {
         last_activity_ms: row.last_activity_ms,
         expired_at_ms: row.expired_at_ms,
         recovery_blocked: row.recovery_blocked,
+        agent_options: row.agent_options,
     }
 }
 

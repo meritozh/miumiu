@@ -187,6 +187,7 @@ pub struct Session {
     pub last_activity_ms: u64,
     pub expired_at_ms: Option<u64>,
     pub recovery_blocked: bool,
+    pub agent_options: std::collections::BTreeMap<String, miumiu_core::AgentOptionValue>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

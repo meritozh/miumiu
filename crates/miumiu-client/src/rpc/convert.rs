@@ -249,6 +249,7 @@ pub fn session(data: wire::Session) -> Session {
         last_activity_ms: data.last_activity_ms,
         expired_at_ms: data.expired_at_ms,
         recovery_blocked: data.recovery_blocked,
+        agent_options: data.agent_options,
     }
 }
 

@@ -162,6 +162,18 @@ pub(crate) async fn change_mode(
     }
 }
 
+pub(crate) async fn set_agent_option(
+    app: &Composition,
+    id: Uuid,
+    option: String,
+    value: Option<miumiu_core::AgentOptionValue>,
+) -> Reply<()> {
+    Ok(app
+        .kernel()
+        .set_agent_option(SessionId(id), option, value)
+        .await?)
+}
+
 pub(crate) async fn preview(app: &Composition, id: Uuid) -> Reply<wire::Purge> {
     Ok(view::purge(app.kernel().purge(SessionId(id), None).await?))
 }

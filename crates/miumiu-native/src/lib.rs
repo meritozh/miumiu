@@ -360,6 +360,13 @@ impl MiuMiuNative {
         })
     }
 
+    /// Set or clear an external agent preference for subsequent turns.
+    pub fn set_agent_option(session_id: String, change_json: String) -> Later<String> {
+        rpc::request_by_id(session_id, change_json, |client, id, change| async move {
+            client.set_agent_option(id, &change).await
+        })
+    }
+
     /// Read the Purge preview and confirmation digest for the session tree.
     pub fn preview_purge(session_id: String) -> Later<String> {
         rpc::command(move |client| async move {

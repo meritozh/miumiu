@@ -176,6 +176,11 @@ fn all_client_frames_and_commands() {
             session_id: id,
             mode: Default::default(),
         },
+        SetAgentOption {
+            session_id: id,
+            option: "fast".into(),
+            value: Some(miumiu_core::AgentOptionValue::Toggle(false)),
+        },
         PreviewPurge { session_id: id },
         PurgeSession {
             session_id: id,
@@ -308,6 +313,7 @@ fn session() -> Session {
         pending: vec![],
         last_activity_ms: 0,
         expired_at_ms: None,
+        agent_options: Default::default(),
         recovery_blocked: false,
     }
 }

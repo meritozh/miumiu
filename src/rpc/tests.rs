@@ -84,6 +84,53 @@ impl Server {
 }
 
 #[tokio::test]
+async fn agent_options_are_scoped_to_external_sessions() {
+    let server = Server::configured([], |config| {
+        config["harnesses"] = json!({
+            "review":{"kind":"acp","command":"unused","modes":{"plan":"plan"}}
+        });
+    })
+    .await;
+    let client = &server.a;
+    let builtin = client.open(&wire::Open::default()).await.unwrap();
+    let mut change = wire::AgentOptionChange {
+        option: "model".into(),
+        value: Some(miumiu_core::AgentOptionValue::Choice("large".into())),
+    };
+    assert!(matches!(
+        client.set_agent_option(builtin, &change).await,
+        Err(RpcError::InvalidInput(_))
+    ));
+    let id = client
+        .open(&wire::Open {
+            options: Some(wire::Options {
+                agent: wire::Agent::External {
+                    profile: "review".into(),
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    client.set_agent_option(id, &change).await.unwrap();
+    assert_eq!(
+        server
+            .b
+            .session(id)
+            .await
+            .unwrap()
+            .agent_options
+            .get("model"),
+        change.value.as_ref()
+    );
+    change.value = None;
+    client.set_agent_option(id, &change).await.unwrap();
+    assert!(server.b.session(id).await.unwrap().agent_options.is_empty());
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn session_capabilities_report_the_open_builtin_session() {
     let server = Server::start([]).await;
     let id = server.a.open(&wire::Open::default()).await.unwrap();

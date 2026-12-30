@@ -258,6 +258,17 @@ impl Peer {
                 self.record("mode", json!(mode));
                 Response::ModeChange(ModeChange::Applied)
             }
+            Request::SetAgentOption {
+                session_id,
+                option,
+                value,
+            } => {
+                self.record(
+                    "agentOption",
+                    json!({"sessionId":session_id,"option":option,"value":value}),
+                );
+                Response::Unit
+            }
             Request::StopTurn { session_id } => {
                 self.record("stop", json!(session_id));
                 self.stopped();

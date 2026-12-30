@@ -169,6 +169,14 @@ pub(super) async fn ready(app: &Composition, request: Request) -> Reply<Response
                 wire::ModeChange::NeedsBranch { mode } => ModeChange::NeedsBranch { mode },
             })
         }
+        SetAgentOption {
+            session_id,
+            option,
+            value,
+        } => {
+            sessions::set_agent_option(app, session_id, option, value).await?;
+            Response::Unit
+        }
         PreviewPurge { session_id } => Response::Purge(sessions::preview(app, session_id).await?),
         PurgeSession { session_id, digest } => {
             Response::Purge(sessions::purge(app, session_id, wire::Confirm { digest }).await?)

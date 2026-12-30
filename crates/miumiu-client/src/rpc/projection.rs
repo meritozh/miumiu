@@ -143,6 +143,7 @@ pub(super) fn session(s: Session) -> view::Session {
         last_activity_ms: s.last_activity_ms,
         expired_at_ms: s.expired_at_ms,
         recovery_blocked: s.recovery_blocked,
+        agent_options: s.agent_options,
     }
 }
 

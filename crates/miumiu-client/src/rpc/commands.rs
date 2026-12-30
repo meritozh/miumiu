@@ -299,6 +299,20 @@ impl RpcClient {
         })
     }
 
+    pub async fn set_agent_option(&self, id: Uuid, body: &AgentOptionChange) -> Reply<()> {
+        let Response::Unit = self
+            .request(Request::SetAgentOption {
+                session_id: id,
+                option: body.option.clone(),
+                value: body.value.clone(),
+            })
+            .await?
+        else {
+            return Err(unexpected());
+        };
+        Ok(())
+    }
+
     pub async fn preview_purge(&self, id: Uuid) -> Reply<Purge> {
         let Response::Purge(v) = self
             .request(Request::PreviewPurge { session_id: id })
