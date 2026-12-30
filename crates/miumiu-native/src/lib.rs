@@ -2,6 +2,8 @@
 
 mod files;
 mod host;
+#[cfg(target_os = "macos")]
+mod power;
 mod rpc;
 
 use files::{attachments_from_paths, read_image_data_url, resolve_confined_open_path};
@@ -56,6 +58,13 @@ pub struct MiuMiuNative;
 
 #[module]
 impl MiuMiuNative {
+    /// Hold a single idle-sleep assertion until stopped or disposed.
+    #[cfg(target_os = "macos")]
+    pub fn keep_awake(reason: String) -> Result<Stop, String> {
+        let guard = power::Awake::new(&reason)?;
+        Ok(Stop::new(move || drop(guard)))
+    }
+
     /// Start once and return the current generation and phase.
     pub fn core_status() -> Later<String> {
         rpc::json(async { current_host().start(false).await })
