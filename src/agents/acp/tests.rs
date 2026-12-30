@@ -70,6 +70,7 @@ const ALL: Reach = Reach {
 /// How the test runs one attempt.
 struct Run {
     mode: EffectiveMode,
+    options: BTreeMap<String, AgentOptionValue>,
     reach: Reach,
     resume: Option<NativeBinding>,
     stopping: Stopping,
@@ -81,6 +82,7 @@ impl Run {
     fn at(mode: EffectiveMode) -> Self {
         Self {
             mode,
+            options: BTreeMap::new(),
             reach: ALL,
             resume: None,
             stopping: Stopping::Never,
@@ -156,7 +158,7 @@ impl Rig {
     async fn run(&self, run: Run) -> (ExternalEnd, Vec<String>) {
         let spec = ExternalSpec {
             target: ExternalTarget {profile: "scripted".into(), cwd: self.workspace(), mode: run.mode},
-            options: BTreeMap::new(),
+            options: run.options,
             probe: self.probe().await,
             key: EffectKey(uuid::Uuid::from_u128(1)),
             reach: run.reach,
@@ -430,6 +432,152 @@ async fn an_agent_offering_its_modes_as_options_is_held_to_plan_and_given_its_mo
             ("model".to_owned(), "fast".to_owned())
         ]
     );
+}
+
+#[tokio::test]
+async fn session_options_set_select_and_boolean_and_are_recorded_after_acceptance() {
+    use AgentOptionValue::{Choice, Toggle};
+    let group = |id: &'static str| {
+        v2::SessionConfigSelectGroup::new(id, id, vec![v2::SessionConfigSelectOption::new(id, id)])
+    };
+    let script = Script {
+        options: vec![
+            v2::SessionConfigOption::select(
+                "effort",
+                "Effort",
+                "low",
+                vec![group("low"), group("high")],
+            )
+            .category(v2::SessionConfigOptionCategory::ThoughtLevel),
+            v2::SessionConfigOption::boolean("ultracode", "Ultracode", false),
+            v2::SessionConfigOption::boolean("fast", "Fast", false),
+            v2::SessionConfigOption::select(
+                "z-model",
+                "Model",
+                "small",
+                vec![
+                    v2::SessionConfigSelectOption::new("small", "Small"),
+                    v2::SessionConfigSelectOption::new("large", "Large"),
+                ],
+            )
+            .category(v2::SessionConfigOptionCategory::Model),
+        ],
+        ..Script::answering([answer(vec!["done"])])
+    };
+    let rig = Rig::new(script, entry(None));
+    let (end, reported) = rig
+        .run(Run {
+            options: BTreeMap::from([
+                ("ultracode".into(), Toggle(true)),
+                ("fast".into(), Toggle(false)),
+                ("effort".into(), Choice("high".into())),
+                ("z-model".into(), Choice("large".into())),
+            ]),
+            ..Run::plan()
+        })
+        .await;
+    assert!(matches!(end, ExternalEnd::Answered { .. }), "{end:?}");
+    assert_eq!(
+        rig.agent.seen.lock().unwrap().options_set,
+        [
+            ("mode".into(), "plan".into()),
+            ("z-model".into(), "large".into()),
+            ("effort".into(), "high".into()),
+            ("ultracode".into(), "true".into()),
+        ]
+    );
+    assert_eq!(
+        reported,
+        [
+            "accepted session-1 as 00000000-0000-0000-0000-000000000001",
+            "options effort=high ultracode=true fast=false z-model=large",
+            "draft done",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_stale_or_mode_session_option_does_not_start() {
+    use AgentOptionValue::{Choice, Toggle};
+    let script = Script {
+        modes: Modes::None,
+        options: vec![
+            v2::SessionConfigOption::select(
+                "access",
+                "Access",
+                "plan",
+                vec![
+                    v2::SessionConfigSelectOption::new("plan", "Plan"),
+                    v2::SessionConfigSelectOption::new("auto", "Auto"),
+                ],
+            )
+            .category(v2::SessionConfigOptionCategory::Mode),
+            v2::SessionConfigOption::boolean("mode", "Mode", false),
+            v2::SessionConfigOption::boolean("flag", "Flag", false),
+        ],
+        ..Script::answering([])
+    };
+    let rig = Rig::new(script, entry(None));
+    for (id, value, expected) in [
+        (
+            "gone",
+            Toggle(true),
+            "the agent no longer offers its option `gone`",
+        ),
+        (
+            "access",
+            Choice("auto".into()),
+            "the agent's option `access` is its session mode, which MiuMiu's mode governs",
+        ),
+        (
+            "mode",
+            Toggle(true),
+            "the agent's option `mode` is its session mode, which MiuMiu's mode governs",
+        ),
+        (
+            "flag",
+            Choice("true".into()),
+            "the agent's option `flag` offers no values to choose from",
+        ),
+    ] {
+        let (end, reported) = rig
+            .run(Run {
+                options: BTreeMap::from([(id.into(), value)]),
+                ..Run::plan()
+            })
+            .await;
+        assert!(matches!(end, ExternalEnd::NotStarted { .. }), "{end:?}");
+        assert_eq!(reason(&end), expected);
+        assert!(reported.is_empty());
+    }
+    let seen = rig.agent.seen.lock().unwrap();
+    assert!(seen.options_set.is_empty() && seen.prompts.is_empty());
+}
+
+#[tokio::test]
+async fn a_session_choice_overrides_the_entry_model() {
+    let script = Script {
+        modes: Modes::Options {
+            mode: "plan".into(),
+            modes: vec!["plan"],
+            model: "base".into(),
+            models: vec!["base", "slow", "fast"],
+        },
+        ..Script::answering([answer(vec!["done"])])
+    };
+    let rig = Rig::new(script, entry(Some("slow")));
+    let (end, reported) = rig
+        .run(Run {
+            options: BTreeMap::from([("model".into(), AgentOptionValue::Choice("fast".into()))]),
+            ..Run::plan()
+        })
+        .await;
+    assert!(matches!(end, ExternalEnd::Answered { .. }), "{end:?}");
+    assert_eq!(
+        rig.agent.seen.lock().unwrap().options_set,
+        [("model".into(), "fast".into())]
+    );
+    assert_eq!(reported[1], "options model=fast");
 }
 
 /// An agent that cannot be held to plan, or given the entry's model, runs

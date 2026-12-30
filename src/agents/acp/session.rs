@@ -14,9 +14,11 @@ use anyhow::{bail, ensure, Context, Result};
 use miumiu_core::{
     agents::NativeBinding,
     permission::{EffectiveMode, Jail, ModeRow, Reach, RuntimeMode},
+    is_option_choice, AgentOption, AgentOptionCategory, AgentOptionChoice, AgentOptionValue,
+    MAX_CHOICES, MAX_OPTIONS, MAX_OPTION_TEXT,
 };
 use plugin_config::AcpModes;
-use std::{path::Path, time::Duration};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 use tokio::{
     sync::mpsc,
     time::{sleep_until, Instant},
@@ -44,8 +46,9 @@ pub(super) struct Attempt<'a> {
     pub reach: Reach,
     /// Where an edit runs without asking at auto-accept-edits.
     pub jail: Jail<'a>,
-    /// The value of the agent's model option, if the entry sets one.
-    pub model: Option<&'a str>,
+    /// Session choices take precedence over the entry's model.
+    pub default_model: Option<&'a str>,
+    pub options: &'a BTreeMap<String, AgentOptionValue>,
     /// The session this prompt continues. A delta cannot start a new session.
     pub resume: Option<&'a str>,
     /// The disclosed package, sent as one text block.
@@ -100,7 +103,7 @@ pub(super) async fn run(
     let mut progress = Progress::default();
     let state = &mut progress;
     let result = client::connect(agent, |cx, mut inbox| async move {
-        let held = tokio::select! {
+        let mut held = tokio::select! {
             biased;
             _ = stop.cancelled() => return Ok(ExternalEnd::Cancelled),
             opened = open(&cx, &mut inbox, attempt, state) => opened?,
@@ -133,6 +136,11 @@ pub(super) async fn run(
             .send(Observed::Accepted { binding, message_id: response.message_id.0.to_string() })
             .await
             .context("the host stopped listening")?;
+        if !held.recorded.is_empty() {
+            emit(events, Observed::Options {
+                options: std::mem::take(&mut held.recorded),
+            }).await?;
+        }
         drain(&cx, &mut inbox, &held, attempt, stop, events, state).await
     })
     .await;
@@ -162,6 +170,7 @@ async fn open<'a>(
         id,
         mode: None,
         judged: attempt.mode,
+        recorded: Vec::new(),
     };
     if let Some(modes) = attempt.modes {
         let option =
@@ -173,23 +182,54 @@ async fn open<'a>(
             modes,
         });
         held.judged = judged;
-        if let Some(changed) = select(cx, &held.id, option, target).await? {
+        if let Some(changed) = set(cx, &held.id, option, &AgentOptionValue::Choice(target.into())).await? {
             options = changed;
         }
         held.check_pending(inbox)?;
     }
-    if let Some(model) = attempt.model {
-        let option =
-            option_of(&options, v2::SessionConfigOptionCategory::Model, "model").context("the agent offers no model option")?;
-        if let Some(changed) = select(cx, &held.id, option, model).await? {
-            ensure!(
-                held.widened(&changed).is_none(),
-                "the agent left its mode while selecting a model"
-            );
+    for (id, value) in wanted(attempt, &options)? {
+        let Some(option) = options.iter().find(|option| &*option.config_id.0 == id) else {
+            bail!("the agent no longer offers its option `{id}`");
+        };
+        if governs_mode(option) {
+            bail!("the agent's option `{id}` is its session mode, which MiuMiu's mode governs");
         }
+        let Some(changed) = set(cx, &held.id, option, &value).await? else {
+            continue;
+        };
+        if let Some(reason) = held.widened(&changed) {
+            if option.category == Some(v2::SessionConfigOptionCategory::Model) || id == "model" {
+                bail!("the agent left its mode while selecting a model");
+            }
+            bail!("{reason} while setting option `{id}`");
+        }
+        options = changed;
     }
     held.check_pending(inbox)?;
+    held.recorded = record(&options);
     Ok(held)
+}
+
+/// Selecting the model may replace the other choices. Resolve each of them
+/// against the latest reply, in id order.
+fn wanted(
+    attempt: &Attempt<'_>,
+    options: &[v2::SessionConfigOption],
+) -> Result<impl Iterator<Item = (String, AgentOptionValue)>> {
+    let mut wanted = attempt.options.clone();
+    let model = option_of(options, v2::SessionConfigOptionCategory::Model, "model");
+    if let Some(default) = attempt.default_model {
+        let option = model.context("the agent offers no model option")?;
+        wanted
+            .entry(option.config_id.to_string())
+            .or_insert_with(|| AgentOptionValue::Choice(default.into()));
+    }
+    let first = model.and_then(|option| wanted.remove_entry(&*option.config_id.0));
+    Ok(first.into_iter().chain(wanted))
+}
+
+fn governs_mode(option: &v2::SessionConfigOption) -> bool {
+    option.category == Some(v2::SessionConfigOptionCategory::Mode) || &*option.config_id.0 == "mode"
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -223,6 +263,7 @@ struct HeldSession<'a> {
     id: v2::SessionId,
     mode: Option<Mode<'a>>,
     judged: EffectiveMode,
+    recorded: Vec<AgentOption>,
 }
 
 struct Mode<'a> {
@@ -234,7 +275,7 @@ struct Mode<'a> {
 fn choose<'a>(modes: &'a AcpModes, mode: EffectiveMode, option: &v2::SessionConfigOption) -> Result<(&'a str, EffectiveMode)> {
     let row = ModeRow::of(&mode);
     let wanted = session_mode(modes, row).context("no session mode mapped")?;
-    let offers = |id: &str| matches!(&option.kind, v2::SessionConfigKind::Select(select) if values(select).any(|s| s == id));
+    let offers = |id: &str| matches!(&option.kind, v2::SessionConfigKind::Select(select) if offers_value(select, id));
     if offers(wanted) {
         return Ok((wanted, mode));
     }
@@ -258,12 +299,14 @@ fn choose<'a>(modes: &'a AcpModes, mode: EffectiveMode, option: &v2::SessionConf
 impl HeldSession<'_> {
     fn widened(&self, options: &[v2::SessionConfigOption]) -> Option<String> {
         let Mode { id, target, modes } = self.mode.as_ref()?;
-        let Some(reported) = options.iter().find(|option| &option.config_id == id).and_then(current) else {
+        let Some(AgentOptionValue::Choice(reported)) =
+            options.iter().find(|option| &option.config_id == id).and_then(value_of)
+        else {
             return Some(format!(
                 "the agent left its mode `{target}` by no longer reporting its option `{id}`"
             ));
         };
-        if reported == *target || narrowest_row(modes, reported).is_some_and(|row| row <= ModeRow::of(&self.judged)) {
+        if reported == *target || narrowest_row(modes, &reported).is_some_and(|row| row <= ModeRow::of(&self.judged)) {
             return None;
         }
         Some(format!("the agent left its mode `{target}` for the wider mode `{reported}`"))
@@ -286,43 +329,65 @@ impl HeldSession<'_> {
     }
 }
 
-async fn select(
+async fn set(
     cx: &Connection,
     session: &v2::SessionId,
     option: &v2::SessionConfigOption,
-    value: &str,
+    value: &AgentOptionValue,
 ) -> Result<Option<Vec<v2::SessionConfigOption>>> {
     let id = &option.config_id;
-    let v2::SessionConfigKind::Select(select) = &option.kind else {
-        bail!("the agent's option `{id}` offers no values to choose from");
+    let target = match (&option.kind, value) {
+        (v2::SessionConfigKind::Select(select), AgentOptionValue::Choice(v)) => {
+            ensure!(
+                offers_value(select, v),
+                "the agent's option `{id}` offers no value `{v}`"
+            );
+            v2::SessionConfigOptionValue::id(v.clone())
+        }
+        (v2::SessionConfigKind::Boolean(_), AgentOptionValue::Toggle(v)) => {
+            v2::SessionConfigOptionValue::boolean(*v)
+        }
+        (_, AgentOptionValue::Choice(_)) => {
+            bail!("the agent's option `{id}` offers no values to choose from")
+        }
+        (_, AgentOptionValue::Toggle(_)) => bail!("the agent's option `{id}` is not a toggle"),
     };
-    ensure!(
-        values(select).any(|offered| offered == value),
-        "the agent's option `{id}` offers no value `{value}`"
-    );
-    if &*select.current_value.0 == value {
+    if value_of(option).as_ref() == Some(value) {
         return Ok(None);
     }
-    let set = v2::SetSessionConfigOptionRequest::new(
-        session.clone(),
-        id.clone(),
-        v2::SessionConfigOptionValue::id(value.to_owned()),
-    );
-    let set = client::timed("session/set_config_option", cx.send_request(set).block_task()).await??;
+    let set = v2::SetSessionConfigOptionRequest::new(session.clone(), id.clone(), target);
+    let set = client::timed(
+        "session/set_config_option",
+        cx.send_request(set).block_task(),
+    )
+    .await??;
     let now = set
         .config_options
         .iter()
         .find(|option| option.config_id == *id)
-        .and_then(current);
-    ensure!(
-        now == Some(value),
-        "the agent kept its option `{id}` at {now:?}, not `{value}`"
-    );
+        .and_then(value_of);
+    if now.as_ref() != Some(value) {
+        let display = |value: &AgentOptionValue| match value {
+            AgentOptionValue::Choice(v) => v.clone(),
+            AgentOptionValue::Toggle(v) => v.to_string(),
+        };
+        bail!(
+            "the agent kept its option `{id}` at {:?}, not `{}`",
+            now.as_ref().map(display),
+            display(value)
+        );
+    }
     Ok(Some(set.config_options))
 }
-fn current(option: &v2::SessionConfigOption) -> Option<&str> {
+
+fn value_of(option: &v2::SessionConfigOption) -> Option<AgentOptionValue> {
     match &option.kind {
-        v2::SessionConfigKind::Select(select) => Some(&*select.current_value.0),
+        v2::SessionConfigKind::Select(select) => {
+            Some(AgentOptionValue::Choice(select.current_value.to_string()))
+        }
+        v2::SessionConfigKind::Boolean(toggle) => {
+            Some(AgentOptionValue::Toggle(toggle.current_value))
+        }
         _ => None,
     }
 }
@@ -339,13 +404,66 @@ fn option_of<'a>(
         .or_else(|| options.iter().find(|option| &*option.config_id.0 == id))
 }
 
-fn values(select: &v2::SessionConfigSelect) -> impl Iterator<Item = &str> {
-    let offered: Vec<&v2::SessionConfigSelectOption> = match &select.options {
-        v2::SessionConfigSelectOptions::Ungrouped(options) => options.iter().collect(),
-        v2::SessionConfigSelectOptions::Grouped(groups) => groups.iter().flat_map(|group| group.options.iter()).collect(),
+fn offers_value(select: &v2::SessionConfigSelect, value: &str) -> bool {
+    choices(select).any(|choice| &*choice.value.0 == value)
+}
+
+fn choices(
+    select: &v2::SessionConfigSelect,
+) -> impl Iterator<Item = &v2::SessionConfigSelectOption> {
+    let (flat, groups): (&[_], &[_]) = match &select.options {
+        v2::SessionConfigSelectOptions::Ungrouped(options) => (options, &[]),
+        v2::SessionConfigSelectOptions::Grouped(groups) => (&[], groups),
+        _ => (&[], &[]),
+    };
+    flat.iter()
+        .chain(groups.iter().flat_map(|group| &group.options))
+}
+
+fn record(options: &[v2::SessionConfigOption]) -> Vec<AgentOption> {
+    options
+        .iter()
+        .filter_map(record_option)
+        .take(MAX_OPTIONS)
+        .collect()
+}
+
+fn record_option(option: &v2::SessionConfigOption) -> Option<AgentOption> {
+    let id = &*option.config_id.0;
+    if governs_mode(option) {
+        return None;
+    }
+    let value = value_of(option)?;
+    // Never truncate an opaque id into a different selectable value.
+    if !is_option_choice(id, Some(&value)) {
+        return None;
+    }
+    let text = |s: &str| s[..s.floor_char_boundary(MAX_OPTION_TEXT)].to_owned();
+    let category = match option.category {
+        Some(v2::SessionConfigOptionCategory::Model) => AgentOptionCategory::Model,
+        Some(v2::SessionConfigOptionCategory::ThoughtLevel) => AgentOptionCategory::ThoughtLevel,
+        _ => AgentOptionCategory::Other,
+    };
+    let choices = match &option.kind {
+        v2::SessionConfigKind::Select(select) => choices(select)
+            .filter_map(|choice| {
+                let value = AgentOptionValue::Choice(choice.value.to_string());
+                is_option_choice(id, Some(&value)).then(|| AgentOptionChoice {
+                    value: choice.value.to_string(),
+                    name: text(&choice.name),
+                })
+            })
+            .take(MAX_CHOICES)
+            .collect(),
         _ => Vec::new(),
     };
-    offered.into_iter().map(|option| &*option.value.0)
+    Some(AgentOption {
+        id: id.into(),
+        name: text(&option.name),
+        category,
+        value,
+        choices,
+    })
 }
 
 #[derive(PartialEq)]

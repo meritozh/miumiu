@@ -4,7 +4,10 @@ use crate::agents::acp::{
     AcpDriver,
 };
 use acp_core::schema as v2;
-use miumiu_core::entry::{ExternalUpdate, Outcome, ToolResult};
+use miumiu_core::{
+    entry::{ExternalUpdate, Outcome, ToolResult},
+    AgentOption, AgentOptionCategory,
+};
 use plugin_config::{AcpModes, CustomAgent};
 use tokio::time::{timeout, Duration};
 
@@ -395,6 +398,132 @@ async fn an_external_child_sends_only_the_committed_source_pinned_brief() {
             .unwrap(),
         0
     );
+    kernel.shutdown().await.unwrap();
+}
+
+fn recorded_options(records: &[Record]) -> &[AgentOption] {
+    let mut updates = records.iter().filter_map(|r| match &r.entry {
+        Entry::External {
+            update: ExternalUpdate::ConfigOptions { options },
+            ..
+        } => Some(options),
+        _ => None,
+    });
+    let options = updates.next().expect("confirmed options for this turn");
+    assert!(updates.next().is_none());
+    options
+}
+
+#[tokio::test]
+async fn an_agent_option_applies_next_turn_without_breaking_continuation() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = Script {
+        options: vec![v2::SessionConfigOption::boolean(
+            "ultracode",
+            "Ultracode",
+            false,
+        )],
+        ..Script::answering([answer("first"), answer("second")])
+    };
+    let (drivers, agent) = peer(dir.path(), script);
+    let kernel = Kernel::start(
+        mmdb::Store::create(dir.path().join("store")).unwrap(),
+        drivers,
+    )
+    .unwrap();
+    let id = kernel.open(expert(dir.path())).await.unwrap();
+    let mut watch = kernel.watch(id, None);
+    kernel
+        .submit(id, input("start", WhenBusy::Reject))
+        .await
+        .unwrap();
+    let first = through_turn(&mut watch, 1).await;
+    kernel
+        .set_agent_option(id, "ultracode".into(), Some(AgentOptionValue::Toggle(true)))
+        .await
+        .unwrap();
+    kernel
+        .submit(id, input("continue", WhenBusy::Reject))
+        .await
+        .unwrap();
+    let second = through_turn(&mut watch, 2).await;
+    for (records, enabled) in [(&first, false), (&second, true)] {
+        assert_eq!(
+            recorded_options(records),
+            [AgentOption {
+                id: "ultracode".into(),
+                name: "Ultracode".into(),
+                category: AgentOptionCategory::Other,
+                value: AgentOptionValue::Toggle(enabled),
+                choices: vec![],
+            }]
+        );
+        assert!(matches!(
+            records.last().unwrap().entry,
+            Entry::TurnEnd {
+                outcome: Outcome::Completed,
+                ..
+            }
+        ));
+    }
+    assert_eq!(kernel.sessions().await.unwrap().len(), 1);
+    {
+        let seen = agent.seen.lock().unwrap();
+        assert_eq!(seen.loaded, ["session-1"]);
+        assert_eq!(seen.new_sessions.len(), 1);
+        assert_eq!(seen.options_set, [("ultracode".into(), "true".into())]);
+    }
+    kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn confirmed_options_flatten_groups_and_bound_agent_supplied_text() {
+    use miumiu_core::{MAX_CHOICES, MAX_OPTIONS, MAX_OPTION_ID, MAX_OPTION_TEXT};
+    let dir = tempfile::tempdir().unwrap();
+    let long = "界".repeat(MAX_OPTION_TEXT);
+    let choices = (1..=MAX_CHOICES)
+        .map(|i| v2::SessionConfigSelectOption::new(i.to_string(), long.clone()))
+        .collect::<Vec<_>>();
+    let groups = vec![
+        v2::SessionConfigSelectGroup::new(
+            "a",
+            "A",
+            vec![v2::SessionConfigSelectOption::new("0", "Zero")],
+        ),
+        v2::SessionConfigSelectGroup::new("b", "B", choices),
+    ];
+    let mut script = Script::answering([answer("done")]);
+    script.options = vec![
+        v2::SessionConfigOption::boolean("x".repeat(MAX_OPTION_ID + 1), "Invalid", true),
+        v2::SessionConfigOption::select("effort", long, "1", groups)
+            .category(v2::SessionConfigOptionCategory::ThoughtLevel),
+    ];
+    script.options.extend(
+        (0..MAX_OPTIONS)
+            .map(|i| v2::SessionConfigOption::boolean(format!("flag-{i}"), "Flag", true)),
+    );
+    let (drivers, _) = peer(dir.path(), script);
+    let kernel = Kernel::start(
+        mmdb::Store::create(dir.path().join("store")).unwrap(),
+        drivers,
+    )
+    .unwrap();
+    let id = kernel.open(expert(dir.path())).await.unwrap();
+    kernel
+        .submit(id, input("inspect", WhenBusy::Reject))
+        .await
+        .unwrap();
+    let rows = through_turn(&mut kernel.watch(id, None), 1).await;
+    let options = recorded_options(&rows);
+    assert_eq!(options.len(), MAX_OPTIONS);
+    let effort = &options[0];
+    assert_eq!(effort.category, AgentOptionCategory::ThoughtLevel);
+    assert_eq!(effort.value, AgentOptionValue::Choice("1".into()));
+    assert_eq!(effort.choices.len(), MAX_CHOICES);
+    assert_eq!(effort.choices[0].value, "0");
+    assert_eq!(effort.choices[1].value, "1");
+    assert_eq!(effort.name, "界".repeat(MAX_OPTION_TEXT / "界".len()));
+    assert_eq!(effort.choices[1].name, effort.name);
     kernel.shutdown().await.unwrap();
 }
 

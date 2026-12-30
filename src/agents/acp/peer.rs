@@ -118,6 +118,7 @@ pub(crate) struct Script {
     pub refuses_load: bool,
     pub refuses_prompt: bool,
     pub modes: Modes,
+    pub options: Vec<v2::SessionConfigOption>,
     /// What a loaded session replays as the agent's messages before `session/resume` answers.
     pub replay: Vec<&'static str>,
     /// What each prompt does, in order, across connections.
@@ -136,6 +137,7 @@ impl Script {
                 current: "default",
                 offered: vec!["default", "plan", "auto"],
             },
+            options: Vec::new(),
             replay: Vec::new(),
             prompts: prompts.into_iter().collect(),
         }
@@ -198,10 +200,13 @@ impl Connect for ScriptedConnector {
         Ok(&self.file)
     }
     fn connect(&self, _: &Path, _: ModeRow, _: acp_core::PermissionMode) -> Result<DynConnectTo<Client>> {
+        let script = self.script.lock().unwrap();
+        let mut options = offered(&script.modes);
+        options.extend_from_slice(&script.options);
         Ok(DynConnectTo::new(BackendAgent::new(ScriptedBackend {
             agent: self.clone(),
             cancelled: Notify::new(),
-            options: Mutex::new(offered(&self.script.lock().unwrap().modes)),
+            options: Mutex::new(options),
         })))
     }
 }
@@ -234,13 +239,18 @@ pub(super) fn offered(modes: &Modes) -> Vec<v2::SessionConfigOption> {
 }
 
 impl ScriptedBackend {
-    fn change(&self, id: &str, value: &str) -> Vec<v2::SessionConfigOption> {
+    fn change(&self, id: &str, value: v2::SessionConfigOptionValue) -> Vec<v2::SessionConfigOption> {
         let mut options = self.options.lock().unwrap();
         let option = options.iter_mut().find(|o| &*o.config_id.0 == id).unwrap();
-        let v2::SessionConfigKind::Select(select) = &mut option.kind else {
-            unreachable!()
-        };
-        select.current_value = value.to_owned().into();
+        match (&mut option.kind, value) {
+            (v2::SessionConfigKind::Select(select), v2::SessionConfigOptionValue::Id { value }) => {
+                select.current_value = value;
+            }
+            (v2::SessionConfigKind::Boolean(toggle), v2::SessionConfigOptionValue::Boolean { value }) => {
+                toggle.current_value = value;
+            }
+            _ => panic!("wrong value for option {id}"),
+        }
         options.clone()
     }
 
@@ -302,13 +312,17 @@ impl AgentBackend for ScriptedBackend {
         req: v2::SetSessionConfigOptionRequest,
         cx: SessionContext,
     ) -> acp::Result<v2::SetSessionConfigOptionResponse> {
-        let value = req.value.as_id().unwrap().to_string();
+        let value = match &req.value {
+            v2::SessionConfigOptionValue::Id { value } => value.to_string(),
+            v2::SessionConfigOptionValue::Boolean { value } => value.to_string(),
+            _ => panic!("unexpected option value"),
+        };
         let mut seen = self.agent.seen.lock().unwrap();
         if &*req.config_id.0 == "mode" {
             seen.modes_set.push(value.clone());
         }
-        seen.options_set.push((req.config_id.to_string(), value.clone()));
-        let options = self.change(&req.config_id.0, &value);
+        seen.options_set.push((req.config_id.to_string(), value));
+        let options = self.change(&req.config_id.0, req.value);
         cx.send_config_options(&req.session_id, options.clone())?;
         Ok(v2::SetSessionConfigOptionResponse::new(options))
     }
@@ -382,7 +396,7 @@ impl AgentBackend for ScriptedBackend {
                 cx.send_text_chunk(&session, "reported")?;
             }
             Prompted::Widen(mode) => {
-                cx.send_config_options(&session, self.change("mode", mode))?;
+                cx.send_config_options(&session, self.change("mode", v2::SessionConfigOptionValue::id(mode)))?;
                 self.cancelled.notified().await;
             }
             Prompted::UntilCancelled { chunk } => {
