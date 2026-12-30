@@ -20,4 +20,8 @@
 
 `ExternalAgent` 端口见 `src/kernel/ports.rs`，适配器见 `src/agents/acp/mod.rs`。`src/kernel/external.rs` 构造首次披露和子任务简报，按原生绑定判断续接，发送前经过宿主许可。`src/agents/acp/session.rs` 执行打开、恢复和模式选择。恢复依赖原生会话身份，不能假定每次请求都是全新对话。
 
+每轮打开或恢复原生会话后，适配器从 `config_options` 读取可选项。权限模式（`Mode`）由宿主单独管理，排除在通用选项之外。适配器先应用模型选择，再按 ID 顺序用最新返回的选项核对其余选择。若选项消失、值失效或智能体未确认所选值，本轮以 `NotStarted` 结束，不发送 `session/prompt`。
+
+智能体接受提示后，若有可记录的选项，内核在该轮写入 `ExternalUpdate::ConfigOptions`，包含已确认的值和候选项。分叉不继承保存的选择。桌面端只读取序号大于 `forkedFrom.at` 的最近一条选项记录，避免将父会话的确认值用于新分支。
+
 外部结果未明时，恢复判断由 `src/kernel/recovery.rs` 和 `crates/miumiu-core/src/restart.rs` 作出。客户端通过[收件箱](../features/clients-and-daemon.md)提供核对证据。
