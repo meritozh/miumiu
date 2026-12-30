@@ -47,6 +47,30 @@ async fn composed(
 }
 
 #[tokio::test]
+async fn incognito_external_root_is_excluded_from_memory_upkeep() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = fixture(&dir, config());
+    let peer = ScriptedConnector::new(Script::answering([Prompted::Answer {
+        chunks: vec!["reviewed"],
+        stop: acp_core::schema::StopReason::EndTurn,
+    }]));
+    let distiller = MockModel::default();
+    let (app, _) = composed(&paths, &distiller, Some(peer)).await;
+    let open = app
+        .prepare_session(SessionOptions {
+            agent: SessionAgent::External("review"),
+            memory: SessionMemory::Off,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let id = app.kernel().open(open).await.unwrap();
+    turn(app.kernel(), id, 0, "review").await;
+    memory::assert_no_memory_upkeep(&app, id, &distiller).await;
+    app.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn standard_without_configuration_offers_no_ontology() {
     let dir = tempfile::tempdir().unwrap();
     let paths = fixture(&dir, config());

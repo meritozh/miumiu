@@ -1,5 +1,7 @@
 //! Feature profiles are the sole source of agent capability scope.
 
+use serde::{Deserialize, Serialize};
+
 pub use crate::{
     FeatureId, FeatureProfile, FeatureProfileError, FeatureScopeId, FeatureSnapshot,
     ProfileFeature,
@@ -27,6 +29,26 @@ pub const KNOWN_FEATURES: &[&str] = &[
     ORCHESTRATION_DELEGATE,
 ];
 
+/// A session can opt out of its profile's memory grant, never add one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SessionMemory {
+    #[default]
+    Profile,
+    Off,
+}
+
+impl SessionMemory {
+    pub fn features(self, profile: &FeatureSnapshot) -> Result<FeatureSnapshot, FeatureProfileError> {
+        match self {
+            Self::Off if profile.contains_feature_id(KNOWLEDGE_MEMORY) => {
+                profile.without(profile.profile_id.clone(), KNOWLEDGE_MEMORY)
+            }
+            _ => Ok(profile.clone()),
+        }
+    }
+}
+
 pub fn standard_profile() -> FeatureProfile {
     FeatureProfile {
         id: "standard".into(),
@@ -45,4 +67,39 @@ pub fn standard_snapshot() -> FeatureSnapshot {
     standard_profile()
         .snapshot()
         .expect("the standard feature profile is valid")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profile_is_identity() {
+        let profile = standard_snapshot();
+        assert_eq!(SessionMemory::default().features(&profile).unwrap(), profile);
+    }
+
+    #[test]
+    fn off_only_subtracts_memory() {
+        let profile = standard_snapshot();
+        let off = SessionMemory::Off.features(&profile).unwrap();
+        off.ensure_attenuates(&profile).unwrap();
+        assert_eq!(off.profile_id, profile.profile_id);
+        assert_eq!(off.profile_revision, profile.profile_revision);
+        assert_ne!(off.digest, profile.digest);
+        assert!(!off.contains_feature_id(KNOWLEDGE_MEMORY));
+        assert_eq!(off.grants.len() + 1, profile.grants.len());
+    }
+
+    #[test]
+    fn both_choices_preserve_a_profile_without_memory() {
+        let mut reader = standard_profile();
+        reader.features.retain(|entry| entry.feature.as_str() == WORKSPACE_READ);
+        let profile = reader.snapshot().unwrap();
+        for choice in [SessionMemory::Off, SessionMemory::Profile] {
+            let features = choice.features(&profile).unwrap();
+            features.ensure_attenuates(&profile).unwrap();
+            assert_eq!(features, profile);
+        }
+    }
 }

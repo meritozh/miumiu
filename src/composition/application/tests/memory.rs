@@ -166,30 +166,66 @@ async fn remember_is_only_inferred_and_hidden_in_plan_at_open_and_live_dispatch(
     app.shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn untrusted_pinned_chat_has_no_disclosure_but_trusted_upkeep_still_distills() {
-    let dir = tempfile::tempdir().unwrap();
-    let paths = fixture(&dir, config());
-    let chat = MockModel::from_stream_turns([
+pub(super) async fn assert_no_memory_upkeep(
+    app: &Composition,
+    id: SessionId,
+    distiller: &MockModel,
+) {
+    let kernel = app.kernel();
+    let summary = kernel.head(id).await.unwrap();
+    assert!(!summary
+        .head
+        .spec
+        .features
+        .contains_feature_id(KNOWLEDGE_MEMORY));
+    assert!(!summary.head.spec.disclose_memory && summary.head.owner_card.is_none());
+    assert!(summary.head.card_facts.is_empty());
+    let config = app.config.memory.clone();
+    let past_decay = (u64::from(config.decay_after_days) + 1) * 86_400_000;
+    let mut upkeep = MemoryUpkeep::new(app.router.clone(), Arc::new(ToolRegistry::new()), config);
+    for idle in [11 * 60_000, past_decay] {
+        upkeep
+            .run_once(kernel, summary.last_activity_ms + idle)
+            .await
+            .unwrap();
+        assert_eq!(distiller.request_count(), 0);
+        assert_eq!(kernel.distilled_through(id).await.unwrap(), 0);
+        assert!(kernel.head(id).await.unwrap().expired_at_ms.is_none());
+    }
+}
+
+fn recall_attempt() -> MockModel {
+    MockModel::from_stream_turns([
         vec![Mock::tool_call("try", "recall", json!({"query":"private"}))],
         vec![Mock::text("ok")],
-    ]);
-    let distiller = MockModel::from_stream_turns([vec![Mock::text(
-        r#"{"changes":[{"op":"add","class":"personal","text":"tea","sources":[1]}]}"#,
-    )]]);
-    let (a, b) = (distiller.clone(), chat.clone());
-    let app = Composition::start_with(
-        &paths,
+    ])
+}
+
+async fn start_with_routes(
+    paths: &RuntimePaths,
+    primary: &MockModel,
+    other: &MockModel,
+) -> Composition {
+    let (primary, other) = (primary.clone(), other.clone());
+    Composition::start_with(
+        paths,
         fixed(Arc::new(move |route| {
             Ok(Arc::new(if route.model.id == "fixture" {
-                a.clone()
+                primary.clone()
             } else {
-                b.clone()
+                other.clone()
             }))
         })),
     )
     .await
-    .unwrap();
+    .unwrap()
+}
+
+async fn chat_without_disclosure(
+    app: &Composition,
+    chat: &MockModel,
+    options: SessionOptions<'_>,
+) -> (SessionId, u64) {
     let kernel = app.kernel();
     let fact = kernel
         .remember(
@@ -200,40 +236,26 @@ async fn untrusted_pinned_chat_has_no_disclosure_but_trusted_upkeep_still_distil
         )
         .await
         .unwrap();
-    let open = app
-        .prepare_session(SessionOptions {
-            agent: SessionAgent::Pinned {
-                reasoning_effort: None,
-                model: "other/fixture",
-            },
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let open = app.prepare_session(options).await.unwrap();
+    assert!(!open.disclose_memory);
     let id = kernel.open(open).await.unwrap();
     kernel
         .revise(
             Uuid::now_v7(),
             fact.id,
-            Some(1),
+            Some(fact.revision),
             "private-marker-edited".into(),
         )
         .await
         .unwrap();
     let through = turn(kernel, id, 0, "I like tea.").await;
-    let summary = kernel.head(id).await.unwrap();
-    assert!(summary
-        .head
-        .spec
-        .features
-        .contains_feature_id(KNOWLEDGE_MEMORY));
-    assert!(!summary.head.spec.disclose_memory && summary.head.owner_card.is_none());
     assert_eq!(chat.request_count(), 2);
     for request in chat.requests() {
         assert!(["recall", "zoom", "remember"]
             .iter()
             .all(|name| !offered(&request, name)));
-        assert!(!request.system.unwrap().contains("private-marker"));
+        let system = request.system.unwrap();
+        assert!(!system.contains("private-marker"));
         assert!(request
             .messages
             .iter()
@@ -243,6 +265,78 @@ async fn untrusted_pinned_chat_has_no_disclosure_but_trusted_upkeep_still_distil
         results(kernel, id, 1).await.as_slice(),
         [ToolResult::Err(_)]
     ));
+    let rows = kernel.watch(id, None).next().await.unwrap().records;
+    assert!(!rows.iter().any(|r| matches!(
+        r.entry,
+        Entry::Context {
+            kind: ContextKind::MemoryDelta,
+            ..
+        }
+    )));
+    (id, through)
+}
+
+#[tokio::test]
+async fn incognito_chat_neither_reads_nor_learns() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config();
+    cfg["llm"]["routing"]["memory"] = json!({"model":"other/fixture"});
+    cfg["llm"]["memoryInference"] = json!({"trustedOwners":["other"]});
+    let paths = fixture(&dir, cfg);
+    let chat = recall_attempt();
+    let distiller = MockModel::default();
+    let app = start_with_routes(&paths, &chat, &distiller).await;
+    let (id, _) = chat_without_disclosure(
+        &app,
+        &chat,
+        SessionOptions {
+            memory: SessionMemory::Off,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(chat.requests().iter().all(|request| !request
+        .system
+        .as_deref()
+        .unwrap()
+        .contains("call recall")));
+    assert_no_memory_upkeep(&app, id, &distiller).await;
+    app.shutdown().await.unwrap();
+
+    let reopened = start(&paths, &distiller).await;
+    assert_no_memory_upkeep(&reopened, id, &distiller).await;
+    reopened.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn untrusted_pinned_chat_has_no_disclosure_but_trusted_upkeep_still_distills() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = fixture(&dir, config());
+    let chat = recall_attempt();
+    let distiller = MockModel::from_stream_turns([vec![Mock::text(
+        r#"{"changes":[{"op":"add","class":"personal","text":"tea","sources":[1]}]}"#,
+    )]]);
+    let app = start_with_routes(&paths, &distiller, &chat).await;
+    let kernel = app.kernel();
+    let (id, through) = chat_without_disclosure(
+        &app,
+        &chat,
+        SessionOptions {
+            agent: SessionAgent::Pinned {
+                reasoning_effort: None,
+                model: "other/fixture",
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    let summary = kernel.head(id).await.unwrap();
+    assert!(summary
+        .head
+        .spec
+        .features
+        .contains_feature_id(KNOWLEDGE_MEMORY));
+    assert!(!summary.head.spec.disclose_memory && summary.head.owner_card.is_none());
     let mut upkeep = MemoryUpkeep::new(
         app.router.clone(),
         Arc::new(ToolRegistry::new()),
@@ -374,12 +468,14 @@ async fn zoom_pages_redact_before_splitting_and_recheck_expiry_and_purge() {
 }
 
 #[tokio::test]
-async fn cold_forks_cannot_redisclose_memory_entries_to_another_project_or_untrusted_route() {
+async fn cold_forks_cannot_redisclose_memory_entries_to_another_project_untrusted_route_or_incognito(
+) {
     let dir = tempfile::tempdir().unwrap();
     let paths = fixture(&dir, config());
     let model = MockModel::from_stream_turns([
         vec![Mock::tool_call("look", "recall", json!({"query":"orchid"}))],
         vec![Mock::text("done")],
+        vec![Mock::text("ok")],
         vec![Mock::text("ok")],
         vec![Mock::text("ok")],
     ]);
@@ -410,7 +506,15 @@ async fn cold_forks_cannot_redisclose_memory_entries_to_another_project_or_untru
         .await
         .unwrap();
     untrusted.project = Some("garden".into());
-    for next in [untrusted, other] {
+    let mut incognito = app
+        .prepare_session(SessionOptions {
+            memory: SessionMemory::Off,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    incognito.project = Some("garden".into());
+    for next in [untrusted, other, incognito] {
         let fork = kernel.fork_with(parent, through, next).await.unwrap();
         turn(kernel, fork, through, "continue").await;
         // Owner audit history remains intact even where the route cannot see it.
@@ -419,7 +523,7 @@ async fn cold_forks_cannot_redisclose_memory_entries_to_another_project_or_untru
             .contains("orchid-marker"));
     }
     let requests = model.requests();
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 5);
     assert!(requests[1]
         .messages
         .last()

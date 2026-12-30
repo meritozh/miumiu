@@ -7,7 +7,7 @@ use miumiu_core::llm::{ReasoningEffort, RouteConfig};
 use miumiu_core::{
     agents::BUILTIN,
     permission::{Asked, DriverModes},
-    profiles::KNOWLEDGE_MEMORY,
+    profiles::{SessionMemory, KNOWLEDGE_MEMORY},
     session::{AgentRef, Model},
     workspace::ProjectRecord,
 };
@@ -28,6 +28,7 @@ pub enum SessionAgent<'a> {
 pub struct SessionOptions<'a> {
     pub agent: SessionAgent<'a>,
     pub mode: Asked,
+    pub memory: SessionMemory,
     pub project: Option<&'a ProjectRecord>,
     pub workspace: Option<&'a Path>,
 }
@@ -40,7 +41,7 @@ impl Composition {
                 .workspace
                 .or_else(|| options.project?.workspace_root.as_deref().map(Path::new)),
         )?;
-        let features = self.features.clone();
+        let features = options.memory.features(&self.features)?;
         let profile = match options.agent {
             SessionAgent::External(id) => Some(id),
             _ => None,

@@ -48,6 +48,40 @@ async fn check_runtime_profile(id: &str, grants: &[&str], expected: &[&str]) {
 }
 
 #[tokio::test]
+async fn runtime_profile_incognito_only_subtracts_memory() {
+    let mut reader = config();
+    reader["agents"] = json!({"defaultProfile":"reader","profiles":{"reader":{
+        "id":"reader","revision":1,"features":[{"feature":WORKSPACE_READ}]
+    }}});
+    for cfg in [config(), reader] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = fixture(&dir, cfg);
+        let app = Composition::start_with(&paths, offline()).await.unwrap();
+        let open = app
+            .prepare_session(SessionOptions {
+                memory: SessionMemory::Off,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let profile = app.config().agents.default_snapshot().unwrap();
+        let mut expected = profile.grants.clone();
+        expected.remove(KNOWLEDGE_MEMORY);
+        assert_eq!(open.features.grants, expected);
+        open.features.ensure_attenuates(&profile).unwrap();
+        assert!(!open.disclose_memory);
+        assert_eq!(
+            app.prepare_session(Default::default())
+                .await
+                .unwrap()
+                .features,
+            profile
+        );
+        app.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn runtime_profile_minimal_only_offers_workspace_tools() {
     check_runtime_profile(
         "minimal",

@@ -4,6 +4,7 @@ use crate::{llm::providers::mock::MockModel, mcp::client::testing::echo_server};
 use miumiu_core::{
     alignment::{FactClass, Scope},
     permission::{Asked, InteractionMode, RuntimeMode},
+    profiles::SessionMemory,
     session::BlobRef,
 };
 use serde_json::{json, Value};
