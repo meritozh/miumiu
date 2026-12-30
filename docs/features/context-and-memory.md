@@ -2,6 +2,16 @@
 
 要跨会话保留一条约定，可直接写入记忆。要核实自动提议，先看来源，再确认当前版本。在桌面端的记忆面板中，可编辑提议后再确认。遇到版本冲突时，重新读取并核对当前内容。操作会携带操作 ID、预期修订号及可选文本。见 `desktop/src/components/MemoriesView.tsx`、`src/rpc/memory.rs`。
 
+## 无痕对话
+
+当前配置授予 `knowledge/memory` 时，输入框旁会显示记忆按钮。尚未创建会话时，可以在「使用记忆」和「无痕」之间切换。已有普通会话切换到「无痕」会创建[新分支](chat-and-sessions.md#从历史分叉)。输入框和侧栏会标记无痕会话。
+
+**无痕对话仍会保存聊天记录。** 对话中的消息仍会发给所选模型或智能体。无痕会话不参与记忆蒸馏，也不会按 `memory.decayAfterDays` 自动过期。需要删除记录时，请主动清除会话。
+
+读取和学习共用 `knowledge/memory` 授权。`SessionMemory::Profile` 沿用当前配置，`Off` 只移除这项授权。会话头冻结该结果，重启后仍然生效。无痕会话没有开场记忆卡片、记忆增量或记忆工具提示，模型也无法调用 `recall`、`zoom`、`remember`。后续分支和委派的子会话继承限制，不能重新开启记忆。见 `crates/miumiu-core/src/profiles.rs`、`src/composition/application/session.rs`、`src/kernel/mod.rs` 和 `src/kernel/tree/children.rs`。
+
+外部 ACP 智能体始终收不到个人记忆卡片。普通 ACP 根会话拥有记忆授权时，已完成轮次中的用户输入仍可由可信的蒸馏模型提炼为记忆。无痕模式会排除整个会话。是否默认排除所有外部根会话、是否支持「只读记忆但不学习」，留待[研究报告中的 Q8](../research/2026-12-alma-prior-art.md) 决定。见 `src/memory/upkeep.rs`、`src/memory/window.rs` 和 `src/memory/distill.rs`。
+
 ## 谁说的，在哪里生效
 
 | 等级 | 产生方式 |
