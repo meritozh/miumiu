@@ -1058,6 +1058,9 @@ export const addMemory = (memoryClass: MemoryClass, text: string, scope: MemoryV
 export const confirmMemory = (memory: MemoryView, text?: string) =>
   changeMemory(() => bridge.confirmMemory(memory.id, memory.revision, text?.trim()));
 
+export const undoMerge = (memory: MemoryView) =>
+  changeMemory(() => bridge.undoMerge(memory.id, memory.revision));
+
 export const editMemory = (memory: MemoryView, text: string) =>
   changeMemory(() => bridge.editMemory(memory.id, text.trim(), memory.revision));
 

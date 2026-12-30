@@ -133,12 +133,14 @@ export const bridge = {
 
   listMemories: (query: MemoryQuery) => decode<MemoryPage>(api.listMemories(JSON.stringify(query))),
   async memory(id: string): Promise<MemoryDetail> {
-    const { memory, evidence } = await decode<{
+    const { memory, evidence, merged } = await decode<{
       memory: MemoryView;
+      merged?: MemoryDetail["merged"];
       evidence: ({ available: Entry } | { expired: number })[];
     }>(api.memory(id));
     return {
       memory,
+      merged,
       sources: memory.sources.map(({ session, seq }, index) => {
         const source = evidence[index];
         const ref = { sessionId: session, sequence: seq };
@@ -152,6 +154,8 @@ export const bridge = {
     api.remember(JSON.stringify({ operation: crypto.randomUUID(), class: kind, text, scope })),
   confirmMemory: (id: string, expectedRevision: number, text?: string) =>
     api.confirmMemory(id, JSON.stringify({ operation: crypto.randomUUID(), expectedRevision, text })),
+  undoMerge: (id: string, expectedRevision: number) =>
+    api.undoMerge(id, JSON.stringify({ operation: crypto.randomUUID(), expectedRevision })),
   editMemory: (id: string, text: string, expectedRevision: number) =>
     api.reviseMemory(id, JSON.stringify({ operation: crypto.randomUUID(), text, expectedRevision })),
   forgetMemory: (id: string, expectedRevision: number) =>

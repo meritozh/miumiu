@@ -15,6 +15,8 @@ fn desktop_command_and_frame_views_round_trip() {
     let page = round_trip::<MemoryPage>(&wire["memoryPage"]);
     let confirm = round_trip::<ConfirmMemory>(&wire["confirmMemory"]);
     assert_eq!(page.memories[0].revision, confirm.expected_revision);
+    let undo = round_trip::<UndoMerge>(&wire["undoMerge"]);
+    assert_eq!(undo.expected_revision, confirm.expected_revision + 1);
     let bootstrap = round_trip::<Bootstrap>(&wire["bootstrap"]);
     assert_eq!(bootstrap.magpie.models[0].reasoning[1].as_str(), "xhigh");
     assert_eq!(bootstrap.runtime_modes, miumiu_core::permission::RuntimeMode::ALL);

@@ -41,8 +41,7 @@ pub(crate) async fn list(app: &Composition, query: wire::MemoryQuery) -> Reply<w
 }
 
 pub(crate) async fn detail(app: &Composition, id: Uuid) -> Reply<wire::MemoryDetail> {
-    let (memory, sources) = granted(app)?.memory_detail(id).await?;
-    Ok(view::memory_detail(memory, sources))
+    Ok(view::memory_detail(granted(app)?.memory_detail(id).await?))
 }
 
 pub(crate) async fn remember(app: &Composition, body: wire::Remember) -> Reply<wire::Memory> {
@@ -59,6 +58,17 @@ pub(crate) async fn confirm(
 ) -> Reply<wire::Memory> {
     let memory = granted(app)?
         .confirm(body.operation, id, body.expected_revision, body.text)
+        .await?;
+    Ok(view::memory(memory))
+}
+
+pub(crate) async fn undo_merge(
+    app: &Composition,
+    id: Uuid,
+    body: wire::UndoMerge,
+) -> Reply<wire::Memory> {
+    let memory = granted(app)?
+        .undo_merge(body.operation, id, body.expected_revision)
         .await?;
     Ok(view::memory(memory))
 }

@@ -252,7 +252,12 @@ async fn expiry_checks_activity_and_leaves_sources_marked_until_owner_purge() {
     assert_eq!(item.tier, Tier::OwnerConfirmed);
     assert_eq!(item.text, "tea");
     assert!(matches!(
-        kernel.memory_detail(item.id).await.unwrap().1.as_slice(),
+        kernel
+            .memory_detail(item.id)
+            .await
+            .unwrap()
+            .sources
+            .as_slice(),
         [SourceContent::Available(Record {
             entry: Entry::Input { .. },
             ..
@@ -272,10 +277,10 @@ async fn expiry_checks_activity_and_leaves_sources_marked_until_owner_purge() {
     assert_eq!(summary.expired_at_ms, Some(500));
     assert_eq!(summary.title.as_deref(), Some("past"));
     assert_eq!(kernel.sessions().await.unwrap(), [summary]);
-    let (kept, sources) = kernel.memory_detail(item.id).await.unwrap();
-    assert_eq!(kept, item);
+    let detail = kernel.memory_detail(item.id).await.unwrap();
+    assert_eq!(detail.memory, item);
     assert!(matches!(
-        sources.as_slice(),
+        detail.sources.as_slice(),
         [SourceContent::Expired { at_ms: 500 }]
     ));
     let preview = kernel.purge(id, None).await.unwrap();
@@ -781,10 +786,16 @@ async fn merge_confirmation_and_undo_publish_opposite_card_deltas_and_stale_basi
         .await
         .unwrap();
     let m = proposed.changed[0];
+    assert_eq!(
+        kernel.memory_detail(m).await.unwrap().merged,
+        [(a.clone(), true), (b.clone(), true)]
+    );
     kernel
         .revise(Uuid::now_v7(), c.id, Some(1), "edited".into())
         .await
         .unwrap();
+    let stale = kernel.memory_detail(proposed.changed[1]).await.unwrap();
+    assert!(matches!(stale.merged.as_slice(), [(member, false)] if member.text == "edited"));
     assert!(matches!(
         kernel
             .confirm(Uuid::now_v7(), proposed.changed[1], 1, None)

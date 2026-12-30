@@ -1,14 +1,15 @@
 import fixture from "../crates/miumiu-client/fixtures/desktop.json";
 import { expect, open, test, type LayoutTreeNode } from "nsh/test";
 
-const memory = (id: string, memoryClass: string, tier: string, text: string, revision: number) => ({
-  id, revision, class: memoryClass, tier, scope: "Global", text, forgotten: false,
+const memory = (id: string, memoryClass: string, tier: string, text: string, revision: number, merges: string[] = []) => ({
+  id, revision, merges, class: memoryClass, tier, scope: "Global", text, forgotten: false,
   revisedAtMs: new Date(2026, 11, 3, 9, 5).getTime(),
   sources: tier === "owner_stated" ? [] : [{ session: "sess-1", seq: 2 }, { session: "sess-gone", seq: 5 }],
 });
 
 interface StubOptions {
   extraMemories?: ReturnType<typeof memory>[];
+  outdatedMember?: string;
   failMemoryPage?: string;
   delayMemoryPage?: Promise<void>;
   notificationPermission?: import("nsh").NotificationPermission;
@@ -139,6 +140,11 @@ function createNativeStubs(opts: StubOptions) {
     }
     const target = memories.find(m => m.id === id)!;
     if (target.revision !== body.expectedRevision) throw new Error(JSON.stringify({ message: "stale", code: "Conflict" }));
+    if (method === "confirm" || method === "undo") {
+      for (const member of memories.filter(m => target.merges.includes(m.id))) {
+        member.forgotten = method === "confirm";
+      }
+    }
     if (method === "PATCH") Object.assign(target, { text: body.text, revision: target.revision + 1, tier: "owner_stated" });
     else if (method === "confirm") Object.assign(target, { text: body.text ?? target.text, revision: target.revision + 1, tier: "owner_confirmed" });
     else target.forgotten = true;
@@ -256,6 +262,7 @@ function createNativeStubs(opts: StubOptions) {
         },
         "MiuMiuNative.remember": (raw: string) => writeMemory("POST", "", raw),
         "MiuMiuNative.confirmMemory": (id: string, raw: string) => writeMemory("confirm", id, raw),
+        "MiuMiuNative.undoMerge": (id: string, raw: string) => writeMemory("undo", id, raw),
         "MiuMiuNative.reviseMemory": (id: string, raw: string) => writeMemory("PATCH", id, raw),
         "MiuMiuNative.forgetMemory": (id: string, raw: string) => writeMemory("DELETE", id, raw),
         "MiuMiuNative.clearMemory": () => {
@@ -266,6 +273,10 @@ function createNativeStubs(opts: StubOptions) {
         },
         "MiuMiuNative.memory": (id: string) => JSON.stringify({
           memory: memories.find(m => m.id === id),
+          merged: memories.find(m => m.id === id)?.merges.map(member => ({
+            memory: memories.find(m => m.id === member),
+            current: member !== opts.outdatedMember,
+          })),
           evidence: [{ available: { kind: "input", parts: [{ kind: "text", text: "I moved to Lyon last year" }] } }, { expired: 1 }],
         }),
         "MiuMiuNative.previewPurge": () => JSON.stringify({
@@ -836,6 +847,43 @@ test("the memories view adds, edits, forgets and traces memories", async () => {
 
   await app.press("id:memories-back-btn");
   await app.waitFor("id:composer-input");
+});
+
+const mergeProposal = () => memory("merge", "personal", "inferred", "Combined fact", 2, ["m1", "m2"]);
+
+test("merge details flag changed members before confirmation", async () => {
+  const { app } = await openApp({ needsSetup: false, extraMemories: [mergeProposal()], outdatedMember: "m2" });
+  await app.press("id:memories-btn");
+  await app.waitFor("Merge");
+  expect(app.shows("id:memory-undo-merge-merge")).toBe(false);
+  await app.press("id:memory-sources-btn-merge");
+  await app.waitFor("Replaces");
+  expect(app.texts().filter(text => text === "Changed since proposed").length).toBe(1);
+  expect(app.texts().filter(text => text === "Allergic to peanuts").length).toBe(2);
+});
+
+test("confirming a merge archives members and undo restores them after a conflict", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false, extraMemories: [mergeProposal()] });
+  await app.press("id:memories-btn");
+  await app.waitFor("Merge");
+  await app.press("id:memory-confirm-btn-merge");
+  await app.waitFor("Merged");
+  expect(app.shows("id:memory-m2")).toBe(false);
+  await app.press("id:memory-sources-btn-merge");
+  await app.waitFor("Merged from");
+  expect(app.texts()).toContain("Lives in Lyon");
+  expect(app.texts()).toContain("Allergic to peanuts");
+  stubs.reviseMemoryElsewhere("merge");
+  await app.press("id:memory-undo-merge-merge");
+  await app.waitFor("This memory was just changed. The latest version is shown; try again.");
+  expect(app.shows("id:memory-sources-merge")).toBe(false);
+  await app.press("id:memory-undo-merge-merge");
+  await app.waitFor("id:memory-m2");
+  expect(app.shows("id:memory-m1")).toBe(true);
+  expect(app.shows("id:memory-merge")).toBe(false);
+  const undo = stubs.getMemoryRequests().filter(r => r.method === "undo");
+  expect(undo.map(r => r.body.expectedRevision)).toEqual([3, 4]);
+  expect(typeof undo[1].body.operation).toBe("string");
 });
 
 test("review confirms unchanged text, edits an owner fact and forgets another proposal", async () => {

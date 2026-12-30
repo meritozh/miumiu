@@ -22,6 +22,13 @@ pub enum SourceContent {
     Expired { at_ms: u64 },
 }
 
+#[derive(Debug)]
+pub struct MemoryDetail {
+    pub memory: Memory,
+    pub sources: Vec<SourceContent>,
+    pub merged: Vec<(Memory, bool)>,
+}
+
 fn cited_entries(db: &mmdb::ReadView, memory: &Memory) -> Result<Vec<SourceContent>> {
     let mut sources = Vec::with_capacity(memory.sources.len());
     for source in &memory.sources {
@@ -45,14 +52,19 @@ fn cited_entries(db: &mmdb::ReadView, memory: &Memory) -> Result<Vec<SourceConte
 }
 
 impl Kernel {
-    /// Fetch only the cited entries in this revision and one snapshot.
+    /// Read the fact, cited entries and merge basis from one snapshot.
     /// Expiry strips originals. A purge removes the whole fact.
-    pub async fn memory_detail(&self, id: Uuid) -> Result<(Memory, Vec<SourceContent>)> {
+    pub async fn memory_detail(&self, id: Uuid) -> Result<MemoryDetail> {
         self.reader
             .read(move |db| {
                 let memory = db.memory(id)?.ok_or(Error::NotFound)?;
                 let sources = cited_entries(db, &memory)?;
-                Ok((memory, sources))
+                let merged = db.merge_basis(&memory)?;
+                Ok(MemoryDetail {
+                    memory,
+                    sources,
+                    merged,
+                })
             })
             .await
     }

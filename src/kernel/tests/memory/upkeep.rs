@@ -316,7 +316,7 @@ async fn failed_or_untrusted_rounds_defer_expiry_until_the_whole_window_commits(
         .unwrap()
         .memories
         .remove(0);
-    let (_, sources) = kernel.memory_detail(item.id).await.unwrap();
+    let sources = kernel.memory_detail(item.id).await.unwrap().sources;
     assert!(matches!(
         sources.as_slice(),
         [SourceContent::Expired { at_ms: 500 }]

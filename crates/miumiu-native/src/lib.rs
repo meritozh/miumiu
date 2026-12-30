@@ -241,6 +241,13 @@ impl MiuMiuNative {
         })
     }
 
+    /// Restore the members of a confirmed merge.
+    pub fn undo_merge(memory_id: String, request_json: String) -> Later<String> {
+        rpc::request_by_id(memory_id, request_json, |client, id, body| async move {
+            client.undo_merge(id, &body).await
+        })
+    }
+
     /// Apply Revise with operation and expectedRevision and return the saved Memory.
     pub fn revise_memory(memory_id: String, request_json: String) -> Later<String> {
         rpc::request_by_id(memory_id, request_json, |client, id, body| async move {

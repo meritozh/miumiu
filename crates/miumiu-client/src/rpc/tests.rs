@@ -208,6 +208,13 @@ fn all_client_frames_and_commands() {
             expected_revision: 4,
             text: None,
         },
+        UndoMerge {
+            id,
+            body: crate::UndoMerge {
+                operation: id,
+                expected_revision: 5,
+            },
+        },
         ReviseMemory {
             id,
             body: crate::Revise {
@@ -304,6 +311,7 @@ fn all_response_payloads() {
         text: "m".into(),
         forgotten: false,
         revised_at_ms: 1,
+        merges: vec![Uuid::from_u128(1)],
         sources: vec![crate::Source {
             session: id,
             seq: 1,
@@ -404,6 +412,14 @@ fn all_response_payloads() {
         }),
         Response::MemoryDetail {
             memory: memory.clone(),
+            merged: vec![crate::MergedMemory {
+                memory: crate::Memory {
+                    id: memory.merges[0],
+                    merges: vec![],
+                    ..memory.clone()
+                },
+                current: false,
+            }],
             evidence: vec![Evidence::Available(entry()), Evidence::Expired(3)],
         },
         Response::Memory(memory),
@@ -558,7 +574,7 @@ async fn pair() -> (RpcClient, DuplexStream) {
 
 #[tokio::test]
 async fn rejects_wrong_version_and_data_root() {
-    for (version, root) in [(0, "root"), (PROTOCOL_VERSION, "foreign")] {
+    for (version, root) in [(6, "root"), (PROTOCOL_VERSION, "foreign")] {
         let (stream, mut server) = duplex(64);
         let (client, _) = tokio::join!(
             RpcClient::connect(stream, "root"),

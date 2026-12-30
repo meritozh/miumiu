@@ -354,6 +354,15 @@ fn review_and_confirm_share_the_wire_fixture() {
                 assert!(q.review);
                 Response::Memories(serde_json::from_value(fixture()["memoryPage"].clone()).unwrap())
             }
+            Request::UndoMerge { id, body } => {
+                let mut item = fixture()["memoryPage"]["memories"][0].clone();
+                assert_eq!(item["id"], json!(id));
+                assert_eq!(json!(body), fixture()["undoMerge"]);
+                item["forgotten"] = json!(true);
+                item["tier"] = json!("owner_confirmed");
+                item["revision"] = json!(4);
+                Response::Memory(serde_json::from_value(item).unwrap())
+            }
             Request::ConfirmMemory {
                 id,
                 operation,
@@ -384,10 +393,11 @@ fn review_and_confirm_share_the_wire_fixture() {
         const page = JSON.parse(await api.listMemories(JSON.stringify({review: true})));
         const first = page.memories[0];
         const saved = JSON.parse(await api.confirmMemory(first.id, JSON.stringify(fixture.confirmMemory)));
-        result.set([first.scope.Project, first.tier, saved.tier, saved.text].join(" "));
+        const undone = JSON.parse(await api.undoMerge(saved.id, JSON.stringify(fixture.undoMerge)));
+        result.set([first.scope.Project, first.tier, saved.tier, saved.text, saved.merges.length, undone.forgotten].join(" "));
     "#,
         |app| {
-            app.wait_for("notes inferred owner_confirmed Use plain Markdown")
+            app.wait_for("notes inferred owner_confirmed Use plain Markdown 1 true")
                 .unwrap();
         },
     );

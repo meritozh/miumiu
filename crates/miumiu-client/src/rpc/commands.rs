@@ -341,12 +341,16 @@ impl RpcClient {
     }
 
     pub async fn memory(&self, id: Uuid) -> Reply<MemoryDetail> {
-        let Response::MemoryDetail { memory, evidence } =
-            self.request(Request::GetMemory { id }).await?
+        let Response::MemoryDetail {
+            memory,
+            evidence,
+            merged,
+        } = self.request(Request::GetMemory { id }).await?
         else {
             return Err(unexpected());
         };
         Ok(MemoryDetail {
+            merged,
             memory,
             evidence: evidence
                 .into_iter()
@@ -372,6 +376,19 @@ impl RpcClient {
                 operation: request.operation,
                 expected_revision: request.expected_revision,
                 text: request.text.clone(),
+            })
+            .await?
+        else {
+            return Err(unexpected());
+        };
+        Ok(v)
+    }
+
+    pub async fn undo_merge(&self, id: Uuid, request: &UndoMerge) -> Reply<Memory> {
+        let Response::Memory(v) = self
+            .request(Request::UndoMerge {
+                id,
+                body: request.clone(),
             })
             .await?
         else {

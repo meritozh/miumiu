@@ -1,4 +1,4 @@
-import { Scroll, signal, Text, View } from "nsh";
+import { linkedSignal, Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { MEMORY_SECTIONS, pending, sectionHeading, type MemorySectionKey } from "../memoryPages";
@@ -23,8 +23,9 @@ import {
   memoryListLoading,
   type MemoryListError,
   sessions,
+  undoMerge,
 } from "../store";
-import type { MemoryClass, MemorySourceView, MemoryView } from "../types";
+import type { MemoryClass, MemoryDetail, MemoryView } from "../types";
 import { Button, INPUT_CLASS, PillOption } from "./ui";
 
 const CLASSES = MEMORY_SECTIONS.filter(key => key !== "review");
@@ -39,14 +40,29 @@ function sessionTitle(sessionId: string): string {
   return sessions().find((s) => s.head.id === sessionId)?.title || sessionId;
 }
 
-function MemorySources(props: { memoryId: string; sources: MemorySourceView[] }) {
+function MemorySources(props: { detail: MemoryDetail }) {
   return (
-    <View testID={`memory-sources-${props.memoryId}`} class="gap-1 rounded-lg bg-secondary px-2.5 py-2">
+    <View testID={`memory-sources-${props.detail.memory.id}`} class="gap-1 rounded-lg bg-secondary px-2.5 py-2">
+      <If when={props.detail.merged?.length}>
+        <Text class="text-[12px] font-medium text-foreground">
+          {pending(props.detail.memory) ? t("memories.row.replaces") : t("memories.row.mergedFrom")}
+        </Text>
+        <Each of={props.detail.merged ?? []} key={(m) => m.memory.id}>
+          {(member) => (
+            <View class="gap-0.5">
+              <Text class="text-[12px] text-foreground">{member().memory.text}</Text>
+              <If when={pending(props.detail.memory) && !member().current}>
+                <Text class="text-[11px] text-destructive">{t("memories.row.changed")}</Text>
+              </If>
+            </View>
+          )}
+        </Each>
+      </If>
       <If
-        when={props.sources.length > 0}
+        when={props.detail.sources.length > 0}
         else={<Text class="text-[12px] text-muted-foreground">{t("memories.sources.none")}</Text>}
       >
-        <Each of={props.sources} key={(s) => `${s.sessionId}:${s.sequence}`}>
+        <Each of={props.detail.sources} key={(s) => `${s.sessionId}:${s.sequence}`}>
           {(source) => (
             <View class="gap-0.5">
               <Text class="text-[11px] text-muted-foreground">{sessionTitle(source().sessionId)}</Text>
@@ -63,7 +79,12 @@ function MemoryRow(props: { memory: MemoryView }) {
   // An inbox hint may replace the row while the owner is typing.
   const editBase = signal<MemoryView | null>(null);
   const draft = signal("");
-  const sources = signal<MemorySourceView[] | null>(null);
+  // A member can change without changing the proposal revision.
+  const sources = linkedSignal((): MemoryDetail | null => {
+    void props.memory;
+    return null;
+  });
+  const isMerge = () => (props.memory.merges?.length ?? 0) > 0;
   const id = () => props.memory.id;
 
   const startEdit = () => {
@@ -84,8 +105,9 @@ function MemoryRow(props: { memory: MemoryView }) {
       sources.set(null);
       return;
     }
-    const detail = await memoryDetail(id());
-    if (detail) sources.set(detail.sources);
+    const row = props.memory;
+    const detail = await memoryDetail(row.id);
+    if (detail && row === props.memory) sources.set(detail);
   };
 
   return (
@@ -109,6 +131,13 @@ function MemoryRow(props: { memory: MemoryView }) {
         <View class="rounded-md bg-secondary px-2 py-0.5">
           <Text class="text-[11px] font-medium text-foreground">{memoryTierLabel(props.memory.tier)}</Text>
         </View>
+        <If when={isMerge()}>
+          <View class="rounded-md bg-primary/10 px-2 py-0.5">
+            <Text class="text-[11px] font-medium text-primary">
+              {pending(props.memory) ? t("memories.row.merge") : t("memories.row.merged")}
+            </Text>
+          </View>
+        </If>
         <Text class="text-[11px] text-muted-foreground">{memoryClassLabel(props.memory.class)}</Text>
         <Text class="text-[11px] text-muted-foreground">{formatMemoryTime(props.memory.revisedAtMs)}</Text>
       </View>
@@ -129,6 +158,15 @@ function MemoryRow(props: { memory: MemoryView }) {
                 textClass={ROW_ACTION_TEXT}
                 onPress={() => void toggleSources()}
               />
+              <If when={isMerge() && !pending(props.memory)}>
+                <Button
+                  testID={`memory-undo-merge-${id()}`}
+                  label={t("memories.row.undoMerge")}
+                  class={ROW_ACTION}
+                  textClass={ROW_ACTION_TEXT}
+                  onPress={() => void undoMerge(props.memory)}
+                />
+              </If>
               <If when={pending(props.memory)}>
                 <Button
                   testID={`memory-confirm-btn-${id()}`}
@@ -174,7 +212,7 @@ function MemoryRow(props: { memory: MemoryView }) {
         </If>
       </View>
       <If when={sources()}>
-        {(list) => <MemorySources memoryId={id()} sources={list()} />}
+        {(detail) => <MemorySources detail={detail()} />}
       </If>
     </View>
   );

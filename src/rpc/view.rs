@@ -417,6 +417,7 @@ pub(super) fn memory(m: memory::Memory) -> wire::Memory {
         scope: m.scope,
         text: m.text,
         revision: m.revision,
+        merges: m.merges.iter().map(|b| b.id).collect(),
         forgotten: m.forgotten,
         revised_at_ms: m.revised_at_ms,
         sources: m
@@ -430,11 +431,9 @@ pub(super) fn memory(m: memory::Memory) -> wire::Memory {
     }
 }
 
-pub(super) fn memory_detail(
-    memory: memory::Memory,
-    sources: Vec<memory::SourceContent>,
-) -> wire::MemoryDetail {
-    let evidence = sources
+pub(super) fn memory_detail(detail: memory::MemoryDetail) -> wire::MemoryDetail {
+    let evidence = detail
+        .sources
         .into_iter()
         .map(|s| match s {
             memory::SourceContent::Available(row) => wire::Evidence::Available(entry(row)),
@@ -442,7 +441,15 @@ pub(super) fn memory_detail(
         })
         .collect();
     wire::MemoryDetail {
-        memory: self::memory(memory),
+        memory: memory(detail.memory),
+        merged: detail
+            .merged
+            .into_iter()
+            .map(|(member, current)| wire::MergedMemory {
+                memory: memory(member),
+                current,
+            })
+            .collect(),
         evidence,
     }
 }

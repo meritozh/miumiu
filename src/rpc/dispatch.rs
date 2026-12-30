@@ -203,6 +203,7 @@ pub(super) async fn ready(app: &Composition, request: Request) -> Reply<Response
                 .collect::<Reply<_>>()?;
             Response::MemoryDetail {
                 memory: detail.memory,
+                merged: detail.merged,
                 evidence,
             }
         }
@@ -224,6 +225,7 @@ pub(super) async fn ready(app: &Composition, request: Request) -> Reply<Response
             )
             .await?,
         ),
+        UndoMerge { id, body } => Response::Memory(memory::undo_merge(app, id, body).await?),
         ReviseMemory { id, body } => Response::Memory(memory::revise(app, id, body).await?),
         ForgetMemory { id, body } => Response::Memory(memory::forget(app, id, body).await?),
         ClearMemory => Response::Cleared(memory::clear(app).await?),

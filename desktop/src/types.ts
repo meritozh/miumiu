@@ -144,6 +144,7 @@ export interface MemoryView {
   scope: "Global" | { Project: string };
   text: string;
   revisedAtMs: number;
+  merges?: string[];
   sources: { session: string; seq: number }[];
 }
 
@@ -189,7 +190,13 @@ export interface MemorySourceView {
   excerpt?: string | null;
 }
 
+export interface MergedMemory {
+  memory: MemoryView;
+  current: boolean;
+}
+
 export interface MemoryDetail {
+  merged?: MergedMemory[];
   memory: MemoryView;
   sources: MemorySourceView[];
 }

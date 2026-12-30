@@ -80,6 +80,8 @@ pub struct Memory {
     pub forgotten: bool,
     pub revised_at_ms: u64,
     pub sources: Vec<Source>,
+    #[serde(default)]
+    pub merges: Vec<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,9 +91,17 @@ pub struct Source {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MergedMemory {
+    pub memory: Memory,
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryDetail {
     pub memory: Memory,
     pub evidence: Vec<Evidence>,
+    #[serde(default)]
+    pub merged: Vec<MergedMemory>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,6 +143,13 @@ pub struct ConfirmMemory {
     pub expected_revision: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UndoMerge {
+    pub operation: Uuid,
+    pub expected_revision: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

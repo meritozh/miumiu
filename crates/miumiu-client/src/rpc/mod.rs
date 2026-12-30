@@ -21,7 +21,7 @@ pub use dto::*;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 pub const EXIT_LEASE_BUSY: i32 = 75;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +193,10 @@ pub enum Request {
         expected_revision: u64,
         text: Option<String>,
     },
+    UndoMerge {
+        id: Uuid,
+        body: crate::UndoMerge,
+    },
     ReviseMemory {
         id: Uuid,
         body: crate::Revise,
@@ -244,6 +248,7 @@ pub enum Response {
     MemoryDetail {
         memory: crate::Memory,
         evidence: Vec<Evidence>,
+        merged: Vec<crate::MergedMemory>,
     },
     Memory(crate::Memory),
     Cleared(usize),
