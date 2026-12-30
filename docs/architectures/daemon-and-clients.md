@@ -18,4 +18,6 @@ NSH 桌面端独占一个核心子进程。两端通过匿名 Unix socketpair �
 
 `crates/miumiu-native/src/host.rs` 串行处理状态转换。首次请求把 Idle 转为 Spawning，同代调用者等待同一次握手。Running 记录当前阶段。重启先进入 Draining，回收子进程后再增加代号。旧代响应和订阅不能提交给新代，写入不会自动重放。只有重启交接窗口内的租约冲突可短暂退避一次。持续占用、其他启动失败和运行时崩溃都进入 Failed，由用户决定何时再试。
 
+桌面端处于 `ready` 且任一会话（包括子会话）处于 `running` 或 `stopping` 时，`desktop/App.tsx` 通过 `crates/miumiu-native/src/power.rs` 持有一个 IOKit `PreventUserIdleSystemSleep` 断言。显示器仍可休眠，合盖仍可使系统睡眠。所有会话空闲、核心失败、开始退出或界面卸载时释放断言。桌面进程退出时，系统也会清理其断言。
+
 `desktop/App.tsx` 每次挂载都注册退出请求并启用系统退出拦截。退出时停止订阅，调用 `shutdownCore()`，最后调用 `Application.quit()`。卸载只释放界面资源。核心收到 Shutdown、EOF、SIGINT 或 SIGTERM 后共用排空路径，独立线程默认在 10 秒后强制退出。监督器给正常退出 12 秒，超时关闭连接并向仍在运行的子进程发送 SIGKILL，总共最多等待 15 秒。见 `crates/miumiu-native/src/host/process.rs` 与 `tests/rpc_helper.rs`。
