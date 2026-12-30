@@ -26,6 +26,13 @@ pub(crate) async fn read(app: &Composition, id: Uuid) -> Reply<wire::Session> {
     Ok(view::session(app.kernel().head(SessionId(id)).await?))
 }
 
+pub(crate) async fn capabilities(
+    app: &Composition,
+    session_id: SessionId,
+) -> Reply<miumiu_core::capabilities::SessionCapabilities> {
+    Ok(app.session_capabilities(session_id).await?)
+}
+
 fn asked(mode: wire::Mode) -> Asked {
     Asked {
         runtime: mode.runtime,

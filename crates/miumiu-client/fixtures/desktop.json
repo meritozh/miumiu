@@ -1,4 +1,50 @@
 {
+  "capabilities": {
+    "profile": { "id": "standard", "revision": 4, "current": true },
+    "features": [
+      { "feature": "workspace/read", "granted": true },
+      { "feature": "extension/skills", "granted": true },
+      { "feature": "extension/mcp", "granted": true },
+      { "feature": "knowledge/ontology", "granted": true },
+      { "feature": "knowledge/memory", "granted": true }
+    ],
+    "ceiling": { "runtime": "approval-required", "interaction": "default", "requested": null, "fallback": false },
+    "mode": { "runtime": "approval-required", "interaction": "default", "requested": null, "fallback": false },
+    "memory": { "reads": true, "learns": false },
+    "agent": {
+      "builtin": {
+        "bound": true,
+        "tools": [{ "name": "read_file", "state": "callable" }],
+        "skills": {
+          "instructions": "callable",
+          "skills": [{
+            "name": "Guide", "source": "guide", "described": true, "catalog": "listed",
+            "scripts": [{ "name": "check.sh", "state": { "tool": "callable" } }]
+          }],
+          "rejected": [{ "source": "duplicate", "reason": "duplicate skill name" }]
+        },
+        "mcp": [{
+          "server": "remote", "connected": true,
+          "tools": [{ "name": "mcp__remote__echo", "state": "nextSession" }]
+        }],
+        "ontology": { "ready": [{ "name": "lookup", "state": "changed" }] }
+      }
+    }
+  },
+  "externalCapabilities": {
+    "profile": { "id": "standard", "revision": 4, "current": true },
+    "features": [
+      { "feature": "workspace/read", "granted": true },
+      { "feature": "extension/skills", "granted": true },
+      { "feature": "extension/mcp", "granted": true },
+      { "feature": "knowledge/ontology", "granted": true },
+      { "feature": "knowledge/memory", "granted": true }
+    ],
+    "ceiling": { "runtime": "approval-required", "interaction": "default", "requested": null, "fallback": false },
+    "mode": { "runtime": "approval-required", "interaction": "default", "requested": null, "fallback": false },
+    "memory": { "reads": true, "learns": false },
+    "agent": { "external": { "profile": "acp-demo", "configured": true } }
+  },
   "memoryReview": {
     "class": null, "review": true, "after": null, "limit": 10
   },

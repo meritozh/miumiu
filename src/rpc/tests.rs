@@ -84,6 +84,19 @@ impl Server {
 }
 
 #[tokio::test]
+async fn session_capabilities_report_the_open_builtin_session() {
+    let server = Server::start([]).await;
+    let id = server.a.open(&wire::Open::default()).await.unwrap();
+    let view = server.a.session_capabilities(wire::rpc::SessionId(id)).await.unwrap();
+    assert!(view.profile.current);
+    let miumiu_core::capabilities::AgentCapabilities::Builtin(agent) = view.agent else {
+        panic!("expected builtin session")
+    };
+    assert!(agent.bound && !agent.tools.is_empty());
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn incognito_open_and_fork_enforce_the_frozen_memory_grant() {
     let server = Server::start([]).await;
     let client = &server.a;

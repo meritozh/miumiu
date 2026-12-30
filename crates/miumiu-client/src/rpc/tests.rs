@@ -127,6 +127,9 @@ fn all_client_frames_and_commands() {
                 ..Default::default()
             }),
         }),
+        SessionCapabilities {
+            session_id: SessionId(id),
+        },
         GetSession { session_id: id },
         SetSessionTitle {
             session_id: id,
@@ -377,6 +380,10 @@ fn all_response_payloads() {
         }),
         Response::Sessions(vec![]),
         Response::SessionOpened(id),
+        Response::SessionCapabilities(serde_json::from_value(
+            serde_json::from_str::<serde_json::Value>(include_str!("../../fixtures/desktop.json"))
+                .unwrap()["capabilities"].clone(),
+        ).unwrap()),
         Response::Session(session()),
         Response::History {
             entries: vec![entry()],

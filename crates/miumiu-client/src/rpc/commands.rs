@@ -194,6 +194,19 @@ impl RpcClient {
         Ok(view::session(v))
     }
 
+    pub async fn session_capabilities(
+        &self,
+        session_id: super::SessionId,
+    ) -> Reply<miumiu_core::capabilities::SessionCapabilities> {
+        let Response::SessionCapabilities(view) = self
+            .request(Request::SessionCapabilities { session_id })
+            .await?
+        else {
+            return Err(unexpected());
+        };
+        Ok(*view)
+    }
+
     pub async fn set_title(&self, id: Uuid, title: Option<String>) -> Reply<()> {
         let Response::Unit = self
             .request(Request::SetSessionTitle {

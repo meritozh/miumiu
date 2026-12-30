@@ -18,6 +18,7 @@ pub use codec::{read_frame, write_frame, EncodedFrame};
 pub const MAX_MEDIA_BYTES: usize = MAX_FRAME_BYTES - 128 * 1024;
 pub use dto::*;
 
+pub use miumiu_core::session::SessionId;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -144,6 +145,9 @@ pub enum Request {
     GetSession {
         session_id: Uuid,
     },
+    SessionCapabilities {
+        session_id: SessionId,
+    },
     SetSessionTitle {
         session_id: Uuid,
         title: Option<String>,
@@ -235,6 +239,7 @@ pub enum Response {
     WorkspaceFiles(crate::WorkspaceFiles),
     Sessions(Vec<Session>),
     SessionOpened(Uuid),
+    SessionCapabilities(Box<miumiu_core::capabilities::SessionCapabilities>),
     Session(Session),
     History {
         entries: Vec<Entry>,

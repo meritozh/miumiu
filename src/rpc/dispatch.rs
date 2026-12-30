@@ -122,6 +122,9 @@ pub(super) async fn ready(app: &Composition, request: Request) -> Reply<Response
         OpenSession(body) => {
             Response::SessionOpened(sessions::open(app, convert::open(body)).await?)
         }
+        SessionCapabilities { session_id } => {
+            Response::SessionCapabilities(Box::new(sessions::capabilities(app, session_id).await?))
+        }
         GetSession { session_id } => {
             Response::Session(convert::session(sessions::read(app, session_id).await?))
         }

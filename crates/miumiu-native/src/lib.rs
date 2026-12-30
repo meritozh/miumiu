@@ -287,6 +287,14 @@ impl MiuMiuNative {
         })
     }
 
+    /// Inspect frozen session grants and current tool availability.
+    pub fn session_capabilities(session_id: String) -> Later<String> {
+        rpc::command(move |client| async move {
+            let id = miumiu_client::rpc::SessionId(rpc::id(&session_id)?);
+            client.session_capabilities(id).await
+        })
+    }
+
     /// Apply Title JSON. Only an explicit null title clears the current title.
     pub fn set_session_title(session_id: String, title_json: String) -> Later<String> {
         rpc::request_by_id(

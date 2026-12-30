@@ -226,6 +226,30 @@ fn exercise(fake: Fake, script: &str, check: impl FnOnce(&mut Headless)) {
 }
 
 #[test]
+fn session_capabilities_preserve_both_agent_shapes() {
+    for key in ["capabilities", "externalCapabilities"] {
+        let fake = Fake::commands(move |request| {
+            let Request::SessionCapabilities { session_id } = request else {
+                panic!("unexpected request")
+            };
+            assert_eq!(json!(session_id), fixture()["snapshot"]["data"]["head"]["id"]);
+            Ok(Response::SessionCapabilities(
+                serde_json::from_value(fixture()[key].clone()).unwrap(),
+            ))
+        });
+        exercise(
+            fake,
+            r#"
+            const view = JSON.parse(await api.sessionCapabilities(fixture.snapshot.data.head.id));
+            const expected = view.agent.builtin ? fixture.capabilities : fixture.externalCapabilities;
+            result.set(JSON.stringify(view) === JSON.stringify(expected) ? "matched" : "different");
+            "#,
+            |app| { app.wait_for("matched").unwrap(); },
+        );
+    }
+}
+
+#[test]
 fn session_commands_use_shared_payloads_and_surface_gate_conflicts() {
     let sample = fixture();
     let requests = Arc::new(Mutex::new(vec![]));
