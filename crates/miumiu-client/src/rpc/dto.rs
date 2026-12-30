@@ -162,6 +162,7 @@ pub struct Options {
     pub project_id: Option<String>,
     pub agent: Agent,
     pub mode: crate::Mode,
+    pub memory: crate::SessionMemory,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

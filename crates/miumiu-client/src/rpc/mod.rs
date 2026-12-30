@@ -21,7 +21,7 @@ pub use dto::*;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 pub const EXIT_LEASE_BUSY: i32 = 75;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

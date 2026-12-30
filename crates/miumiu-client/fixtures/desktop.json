@@ -95,6 +95,7 @@
         "projectId": null,
         "workspaceRoot": "/workspace",
         "agent": "builtin",
+        "memory": true,
         "route": { "binding": "default", "model": "fixture", "reasoningEffort": "high" },
         "ceiling": {
           "runtime": "approval-required",

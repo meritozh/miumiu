@@ -112,6 +112,7 @@ pub(super) fn open(o: view::Open) -> Open {
     let options = o.options.map(|o| Options {
         project_id: o.project_id,
         mode: o.mode,
+        memory: o.memory,
         agent: match o.agent {
             view::Agent::Builtin => Agent::Builtin,
             view::Agent::Pinned {

@@ -219,6 +219,7 @@ pub fn open(data: Open) -> wire::Open {
     let options = data.options.map(|o| wire::Options {
         project_id: o.project_id,
         mode: o.mode,
+        memory: o.memory,
         agent: match o.agent {
             Agent::Builtin => wire::Agent::Builtin,
             Agent::External { profile } => wire::Agent::External { profile },

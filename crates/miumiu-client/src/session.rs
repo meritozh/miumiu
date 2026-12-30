@@ -1,5 +1,6 @@
 use miumiu_core::llm::ReasoningEffort;
 use miumiu_core::permission::{EffectiveMode, InteractionMode, RuntimeMode};
+pub use miumiu_core::profiles::SessionMemory;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -50,6 +51,8 @@ pub struct Options {
     pub agent: Agent,
     #[serde(default)]
     pub mode: Mode,
+    #[serde(default)]
+    pub memory: SessionMemory,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -118,6 +121,8 @@ pub struct Head {
     pub agent: String,
     pub route: Option<SessionRoute>,
     pub ceiling: EffectiveMode,
+    /// Frozen profile grant, independent of model trust and card disclosure.
+    pub memory: bool,
     pub forked_from: Option<Fork>,
     pub epoch: u64,
     pub visible_from: u64,

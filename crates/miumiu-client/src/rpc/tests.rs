@@ -119,6 +119,7 @@ fn all_client_frames_and_commands() {
                 at: None,
             }),
             options: Some(Options {
+                memory: crate::SessionMemory::Off,
                 agent: Agent::Pinned {
                     model: "m".into(),
                     reasoning_effort: Some(miumiu_core::llm::ReasoningEffort::High),
@@ -282,6 +283,7 @@ fn session() -> Session {
                 reasoning_effort: None,
             }),
             ceiling: Default::default(),
+            memory: true,
             forked_from: Some(crate::Fork { session: id, at: 0 }),
             epoch: 0,
             visible_from: 1,
@@ -574,7 +576,7 @@ async fn pair() -> (RpcClient, DuplexStream) {
 
 #[tokio::test]
 async fn rejects_wrong_version_and_data_root() {
-    for (version, root) in [(6, "root"), (PROTOCOL_VERSION, "foreign")] {
+    for (version, root) in [(7, "root"), (PROTOCOL_VERSION, "foreign")] {
         let (stream, mut server) = duplex(64);
         let (client, _) = tokio::join!(
             RpcClient::connect(stream, "root"),

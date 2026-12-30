@@ -84,6 +84,37 @@ impl Server {
 }
 
 #[tokio::test]
+async fn incognito_open_and_fork_enforce_the_frozen_memory_grant() {
+    let server = Server::start([]).await;
+    let client = &server.a;
+    let normal = client.open(&wire::Open::default()).await.unwrap();
+    assert!(client.session(normal).await.unwrap().head.memory);
+    let id = client
+        .open(&wire::Open {
+            options: Some(wire::Options {
+                memory: wire::SessionMemory::Off,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!client.session(id).await.unwrap().head.memory);
+    let mut fork: wire::Open = serde_json::from_value(json!({
+        "fork": {"session":id, "at":null}, "options":{}
+    }))
+    .unwrap();
+    assert!(matches!(
+        client.open(&fork).await,
+        Err(RpcError::InvalidInput(_))
+    ));
+    fork.options = None;
+    let exact = client.open(&fork).await.unwrap();
+    assert!(!client.session(exact).await.unwrap().head.memory);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn pinned_effort_is_projected_without_changing_the_default() {
     let server = Server::start([]).await;
     let a = &server.a;

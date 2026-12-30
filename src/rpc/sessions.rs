@@ -57,8 +57,9 @@ pub(crate) async fn open(app: &Composition, request: wire::Open) -> Reply<Uuid> 
         .prepare_session(SessionOptions {
             agent,
             mode: asked(options.mode),
+            memory: options.memory,
             project: project.as_ref(),
-            ..Default::default()
+            workspace: None,
         })
         .await
         .map_err(invalid)?;

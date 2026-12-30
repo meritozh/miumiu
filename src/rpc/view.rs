@@ -5,6 +5,7 @@ use miumiu_client as wire;
 use miumiu_core::{
     decide::{ReceiptStatus, TurnState},
     entry as log,
+    profiles::KNOWLEDGE_MEMORY,
     session::{AgentRef, HeadRecord, SessionId, SessionKind},
 };
 
@@ -35,6 +36,7 @@ fn head(head: HeadRecord) -> wire::Head {
             }
         }),
         ceiling: spec.mode_ceiling,
+        memory: spec.features.contains_feature_id(KNOWLEDGE_MEMORY),
         forked_from: spec
             .forked_from
             .map(|(id, at)| wire::Fork { session: id.0, at }),
