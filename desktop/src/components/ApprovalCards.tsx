@@ -4,11 +4,25 @@ import { t } from "nsh/i18n";
 import { gateKey } from "../inboxTriage";
 import { gateTarget } from "./attention";
 import { activeGates, answering, submitGate } from "../store";
-import type { ApprovalDecision, Gate, GateAnswer } from "../watch";
+import type { ApprovalDecision, ApprovalReason, ApprovalRequestKind, Gate, GateAnswer } from "../watch";
 import { ReconcileCard } from "./ReconcileCard";
 import { Button, INPUT_CLASS } from "./ui";
 
-const choices: ApprovalDecision[] = ["accept", "acceptForSession", "decline"];
+function kindLabel(kind: ApprovalRequestKind) {
+  switch (kind) {
+    case "command": return t("approvals.kind.command");
+    case "fileChange": return t("approvals.kind.fileChange");
+    case "permission": return t("approvals.kind.permission");
+  }
+}
+
+function whyLabel(reason: ApprovalReason) {
+  switch (reason) {
+    case "policy": return t("approvals.why.policy");
+    case "reapproval": return t("approvals.why.reapproval");
+    case "agentRequest": return t("approvals.why.agentRequest");
+  }
+}
 
 const buttonClass = "rounded-lg border border-border bg-background px-3 py-1.5 hover:bg-secondary disabled:opacity-50";
 const buttonTextClass = "text-[12px] text-foreground";
@@ -35,12 +49,32 @@ function GateCard(props: { gate: Gate }) {
     if (!busy() && trimmed) answer({ declineWithReason: trimmed });
   };
   if (ask.kind === "confirmEffect") return <ReconcileCard gate={gate} claim={ask.claim} call={ask.call} />;
+  const request = ask.kind === "approval" ? ask.request : null;
+  const sessionGrant = ask.kind === "approval" && ask.sessionGrant;
+  const choices: ApprovalDecision[] = sessionGrant ? ["accept", "acceptForSession", "decline"] : ["accept", "decline"];
+  const fallback = ask.kind === "approval" ? ask.description : ask.text;
+  const target = request && [request.body?.text, ...request.paths].filter(Boolean).join("\n");
   return (
     <View testID={`approval-card-${gate.id}`} class="rounded-xl border border-primary/40 bg-primary/5 px-3.5 py-3 gap-2">
-      <Text class="text-[12px] font-semibold text-foreground">{ask.kind === "approval" ? t("inbox.approval") : t("inbox.question")}</Text>
-      <Text class="text-[13px] leading-[1.45] text-foreground">
-        {ask.kind === "approval" ? ask.description : ask.text}
-      </Text>
+      <View class="flex-row flex-wrap items-center gap-2">
+        <Text class="text-[12px] font-semibold text-foreground">{ask.kind === "approval" ? t("inbox.approval") : t("inbox.question")}</Text>
+        <If when={request}>
+          <View class="rounded-full bg-secondary px-2 py-0.5">
+            <Text testID={`approval-risk-${gate.id}`} class="text-[12px] text-foreground">{kindLabel(request!.kind)}</Text>
+          </View>
+          <Text testID={`approval-action-${gate.id}`} class="text-[13px] font-semibold text-foreground">{request!.action}</Text>
+        </If>
+      </View>
+      <If when={request} else={<Text class="text-[13px] leading-[1.45] text-foreground">{fallback}</Text>}>
+        <View testID={`approval-target-${gate.id}`} class="rounded-md bg-secondary px-2.5 py-2 gap-1">
+          <Text class="font-mono text-[12px] text-foreground">{target || fallback}</Text>
+        </View>
+      </If>
+      <If when={ask.kind === "approval" && (request !== null || !sessionGrant)}>
+        <Text testID={`approval-reason-${gate.id}`} class="text-[12px] text-muted-foreground">
+          {[request && whyLabel(request.reason), !sessionGrant && t("approvals.why.oneTime")].filter(Boolean).join(" ")}
+        </Text>
+      </If>
       <If when={ask.kind === "question"} else={
         <If when={reason() !== null} else={
           <View class="flex-row flex-wrap items-center justify-end gap-2">

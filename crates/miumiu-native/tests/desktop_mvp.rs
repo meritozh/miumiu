@@ -419,7 +419,7 @@ fn fixture_stream_delivers_preview_gate_answer_tool_result_and_exact_fork() {
         |_| {},
         |app, peer| {
             app.wait_for("Write a note").unwrap();
-            app.wait_for("Write note.txt").unwrap();
+            app.wait_for(&format!("id:approval-action-{GATE}")).unwrap();
             let mut preview = fixture()["snapshot"].clone();
             preview["previous"] = json!(3);
             preview["data"] =
@@ -501,15 +501,15 @@ fn gate_conflict_refreshes_the_inbox_without_replaying_the_answer() {
     run(
         |_| {},
         |app, peer| {
-            app.wait_for("Write note.txt").unwrap();
+            app.wait_for(&format!("id:approval-action-{GATE}")).unwrap();
             {
                 let mut p = peer.lock().unwrap();
                 let gate = &mut p.inbox["data"]["gates"][0];
                 gate["revision"] = json!(3);
-                gate["ask"]["description"] = json!("Revised request");
+                gate["ask"]["request"]["action"] = json!("revised_write");
             }
             app.wait_press(&format!("id:approval-accept-{GATE}"));
-            app.wait_for("Revised request").unwrap();
+            app.wait_for("revised_write").unwrap();
             app.wait_press(&format!("id:approval-decline-{GATE}"));
             app.wait_for_gone("id:attention-inbox", Duration::from_secs(3))
                 .unwrap();
@@ -527,7 +527,7 @@ fn stop_mode_queue_and_withdraw_use_the_visible_session_and_receipt() {
     run(
         |_| {},
         |app, peer| {
-            app.wait_for("Write note.txt").unwrap();
+            app.wait_for(&format!("id:approval-action-{GATE}")).unwrap();
             app.wait_press("id:stop-btn");
             app.wait_for("id:send-btn").unwrap();
             app.wait_press("id:mode-picker-btn");
@@ -557,7 +557,7 @@ fn changes_from_another_client_update_layout_expiry_and_removal() {
     run(
         |_| {},
         |app, peer| {
-            app.wait_for("Write note.txt").unwrap();
+            app.wait_for(&format!("id:approval-action-{GATE}")).unwrap();
             {
                 let mut p = peer.lock().unwrap();
                 p.layout = Some(json!({"format":"miumiu.desktop.layout.v1","revision":7,
@@ -600,7 +600,7 @@ fn setup_create_project_change_model_and_filter_workspace_through_native_binding
             app.wait_press("id:onboarding-refresh");
             app.wait_press("id:onboarding-model-fixture");
             app.wait_press("id:onboarding-submit-btn");
-            app.wait_for("Write note.txt").unwrap();
+            app.wait_for(&format!("id:approval-action-{GATE}")).unwrap();
             app.wait_press("id:new-project-btn");
             app.wait_type("id:project-name-input", "Trip");
             app.wait_press("id:project-save-btn");
@@ -632,7 +632,7 @@ fn memory_revision_language_and_theme_cross_the_native_boundary() {
     run(
         |_| {},
         |app, peer| {
-            app.wait_for("Write note.txt").unwrap();
+            app.wait_for(&format!("id:approval-action-{GATE}")).unwrap();
             app.wait_press("id:memories-btn");
             app.wait_for("Paris").unwrap();
             app.wait_press(&format!("id:memory-forget-btn-{RECEIPT}"));

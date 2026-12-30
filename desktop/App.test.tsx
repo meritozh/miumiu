@@ -49,8 +49,11 @@ const session = (id: string, title: string, lastActivityMs = 0) => ({
   }, title, mode: { ...mode },
   lastActivityMs, lastTurn: 0, expiredAtMs: null as number | null, pending: [] as string[], state: null as import("./src/watch").Session["state"],
 });
-const commandRequest = (id: string, root: string, description: string) => ({
-  ...fixture.inbox.data.gates[0], id, root, session: root, ask: { kind: "approval", description },
+const commandRequest = (
+  id: string, root: string, description: string,
+  request: import("./src/watch").ApprovalRequest | null = null, sessionGrant = true,
+) => ({
+  ...fixture.inbox.data.gates[0], id, root, session: root, ask: { kind: "approval", description, request, sessionGrant },
 });
 const otherChat = session("sess-2", "Trip");
 function inbox(gates: unknown[], previous: number | null = null, sessions = 1) {
@@ -1162,6 +1165,52 @@ test("fork and edit use closed entry sequences and never truncate the original",
   await app.waitFor("id:session-row-fork-2");
   expect(stubs.opened[1]).toEqual({ fork: { session: "sess-1", at: 0 } });
   expect(stubs.getSentMessages()[0].sessionId).toBe("fork-2");
+});
+
+test("one-time commands show the external request and only offer a single acceptance", async () => {
+  const gate = commandRequest("run", "sess-1", "Preview", {
+    kind: "command", action: "Run tests", body: { kind: "command", text: "cargo test" },
+    paths: ["/work", "/other"], reason: "agentRequest",
+  }, false);
+  const { app } = await openApp({ needsSetup: false, approvals: [gate] });
+  await app.waitFor("id:approval-card-run");
+  for (const part of ["risk", "action", "target", "reason", "accept", "decline", "cancel", "declineWithReason"]) {
+    expect(app.shows(`id:approval-${part}-run`)).toBe(true);
+  }
+  expect(app.shows("id:approval-acceptForSession-run")).toBe(false);
+  expect(app.texts()).toContain("Command");
+  expect(app.texts()).toContain("Run tests");
+  expect(app.texts()).toContain("cargo test\n/work\n/other");
+  expect(app.texts()).toContain("Requested by the external agent. Applies to this action only.");
+});
+
+test("structured file changes localize the policy and preserve the input", async () => {
+  const gate = commandRequest("file", "sess-1", "Preview", {
+    kind: "fileChange", action: "write_file", body: { kind: "input", text: '{"path":"note.txt"}' },
+    paths: [], reason: "policy",
+  });
+  const { app } = await openApp({ needsSetup: false, approvals: [gate], locale: "zh-CN" });
+  await app.waitFor("id:approval-acceptForSession-file");
+  expect(app.texts()).toContain("文件变更");
+  expect(app.texts()).toContain("write_file");
+  expect(app.texts()).toContain('{"path":"note.txt"}');
+  expect(app.texts()).toContain("当前会话模式需要你批准此操作。");
+});
+
+test("legacy and targetless approvals retain their descriptions and grant scopes", async () => {
+  const { app } = await openApp({ needsSetup: false, approvals: [
+    commandRequest("legacy", "sess-1", "Old action", null, false),
+    commandRequest("retry", "sess-1", "Retry action", {
+      kind: "permission", action: "prompt", body: null, paths: [], reason: "reapproval",
+    }),
+  ] });
+  await app.waitFor("id:approval-target-retry");
+  expect(app.texts()).toContain("Old action");
+  expect(app.texts()).toContain("Applies to this action only.");
+  expect(app.shows("id:approval-risk-legacy")).toBe(false);
+  expect(app.shows("id:approval-acceptForSession-legacy")).toBe(false);
+  expect(app.texts()).toContain("Retry action");
+  expect(app.texts()).toContain("Re-approval required after an unconfirmed change.");
 });
 
 test("declining with a reason requires text and submits the trimmed correction", async () => {

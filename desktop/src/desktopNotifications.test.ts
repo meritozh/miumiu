@@ -9,7 +9,7 @@ const running: Session = {
   title: null, mode: { ...ceiling, fallback: false }, lastTurn: 3, state: "running", lastActivityMs: 0, expiredAtMs: null,
 };
 const gate: Gate = {
-  root, session: "child", id: "g", revision: 1, closed: false, ask: { kind: "approval", description: "Private" },
+  root, session: "child", id: "g", revision: 1, closed: false, ask: { kind: "approval", request: null, sessionGrant: true, description: "Private" },
 };
 const base: NotifySnapshot = {
   era: "a", gates: [], sessions: [running], quiet: false, reading: root, active: false,

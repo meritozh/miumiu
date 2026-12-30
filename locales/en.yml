@@ -146,6 +146,15 @@ inbox:
   changed: "This request changed elsewhere. The inbox has been refreshed."
 
 approvals:
+  kind:
+    command: "Command"
+    fileChange: "File change"
+    permission: "Permission"
+  why:
+    policy: "Requires approval under current session mode."
+    reapproval: "Re-approval required after an unconfirmed change."
+    agentRequest: "Requested by the external agent."
+    oneTime: "Applies to this action only."
   answer:
     accept: "Accept"
     acceptForSession: "Accept for this session"

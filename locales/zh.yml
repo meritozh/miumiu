@@ -146,6 +146,15 @@ inbox:
   changed: "此请求已在别处变更，收件箱已刷新。"
 
 approvals:
+  kind:
+    command: "命令"
+    fileChange: "文件变更"
+    permission: "权限"
+  why:
+    policy: "当前会话模式需要你批准此操作。"
+    reapproval: "上次变更未确认生效，需要重新批准。"
+    agentRequest: "由外部智能体发起的权限请求。"
+    oneTime: "仅作用于本次操作。"
   answer:
     accept: "同意"
     acceptForSession: "本会话内同意"

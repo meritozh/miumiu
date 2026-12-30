@@ -38,6 +38,17 @@ export interface Session {
   expiredAtMs: number | null;
 }
 
+export type ApprovalRequestKind = "command" | "fileChange" | "permission";
+export type ApprovalBody = { kind: "command" | "input"; text: string };
+export type ApprovalReason = "policy" | "reapproval" | "agentRequest";
+export interface ApprovalRequest {
+  kind: ApprovalRequestKind;
+  action: string;
+  body: ApprovalBody | null;
+  paths: string[];
+  reason: ApprovalReason;
+}
+
 export type ApprovalDecision = "accept" | "acceptForSession" | "decline" | "cancel";
 export type GateAnswer = ApprovalDecision | { text: string } | { declineWithReason: string };
 export type Resolution = "applied" | "absent" | "abandonedWithRisk";
@@ -52,7 +63,7 @@ export interface Gate {
   revision: number;
   closed: boolean;
   ask:
-    | { kind: "approval"; description: string }
+    | { kind: "approval"; description: string; request: ApprovalRequest | null; sessionGrant: boolean }
     | { kind: "question"; text: string }
     | { kind: "confirmEffect"; claim: string; call: string };
 }

@@ -4,7 +4,7 @@ import type { Gate, Mode, Session } from "./watch";
 
 const approval: Gate = {
   id: "a", root: "root", session: "child", revision: 2, closed: false,
-  ask: { kind: "approval", description: "Run tool" },
+  ask: { kind: "approval", request: null, sessionGrant: true, description: "Run tool" },
 };
 const question: Gate = {
   ...approval, id: "q", root: "other", session: "other", ask: { kind: "question", text: "Where?" },
