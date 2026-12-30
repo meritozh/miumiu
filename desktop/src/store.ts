@@ -601,7 +601,23 @@ function adoptSessions(rows: Session[], initial = false) {
   }
 }
 
-export async function searchSessions(text: string) {
+const MAX_SEARCH_BYTES = 256;
+
+function clampUtf8(text: string, maxBytes: number): string {
+  let bytes = 0;
+  let end = 0;
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)!;
+    const size = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    if (bytes + size > maxBytes) break;
+    bytes += size;
+    end += ch.length;
+  }
+  return text.slice(0, end);
+}
+
+export async function searchSessions(raw: string) {
+  const text = clampUtf8(raw, MAX_SEARCH_BYTES);
   sessionQuery.set(text);
   const read = ++searchRead;
   if (!text.trim()) {
