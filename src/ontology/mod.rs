@@ -5,11 +5,17 @@ mod tools;
 mod transport;
 
 use crate::tools::registry::ToolRegistry;
-use miumiu_core::FeatureScopeId;
+use miumiu_core::{
+    capabilities::{OntologyFault, OntologyStatus},
+    FeatureScopeId,
+};
 use plugin_config::OntologyConfig;
 use rmcp::{service::RunningService, RoleClient, ServiceExt};
 use std::{sync::Arc, time::Duration};
-use tokio::time::{sleep, timeout};
+use tokio::{
+    sync::watch,
+    time::{sleep, timeout},
+};
 use tokio_util::sync::CancellationToken;
 
 type Service = RunningService<RoleClient, ()>;
@@ -24,16 +30,21 @@ async fn discover(config: &OntologyConfig) -> Option<(Service, Vec<rmcp::model::
 pub(crate) async fn run(
     config: OntologyConfig,
     registry: Arc<ToolRegistry>,
+    status: watch::Sender<OntologyStatus>,
     stop: CancellationToken,
 ) {
     tokio::select! {
         biased;
         _ = stop.cancelled() => {}
-        _ = maintain(config,registry) => {}
+        _ = maintain(config, registry, status) => {}
     }
 }
 
-async fn maintain(config: OntologyConfig, registry: Arc<ToolRegistry>) {
+async fn maintain(
+    config: OntologyConfig,
+    registry: Arc<ToolRegistry>,
+    status: watch::Sender<OntologyStatus>,
+) {
     const MAX_RETRY_SECS: u64 = 60;
     let mut delay = 1;
     loop {
@@ -46,14 +57,18 @@ async fn maintain(config: OntologyConfig, registry: Arc<ToolRegistry>) {
                 tracing::warn!(
                     "ontology disabled: server schemas differ from reviewed definitions"
                 );
+                status.send_replace(OntologyStatus::Disabled(OntologyFault::SchemaMismatch));
                 return;
             };
+            let names = tools.keys().cloned().collect();
             let Ok(_registrations) =
                 registry.replace_scoped_set(FeatureScopeId::GLOBAL, &Default::default(), tools)
             else {
                 tracing::warn!("ontology disabled: conflicting tool registration");
+                status.send_replace(OntologyStatus::Disabled(OntologyFault::Conflict));
                 return;
             };
+            status.send_replace(OntologyStatus::Ready(names));
             let connected = tokio::time::Instant::now();
             tokio::select! {
                 _ = disconnected.cancelled() => {}
@@ -64,6 +79,7 @@ async fn maintain(config: OntologyConfig, registry: Arc<ToolRegistry>) {
                 delay = 1;
             }
         }
+        status.send_replace(OntologyStatus::Retrying);
         tracing::warn!(delay, "ontology unavailable; retrying in background");
         sleep(Duration::from_secs(delay)).await;
         delay = (delay * 2).min(MAX_RETRY_SECS);

@@ -116,6 +116,10 @@ async fn pending_handshake_never_blocks_start_bootstrap_chat_memory_or_acp() {
     let mut packet = [0; 8192];
     let n = socket.read(&mut packet).await.unwrap();
     assert!(packet[..n].starts_with(b"POST "));
+    assert_eq!(
+        *app.ontology.as_ref().unwrap().borrow(),
+        OntologyStatus::Connecting
+    );
     let bootstrap = crate::rpc::control::bootstrap(&app).await.unwrap();
     assert_eq!(bootstrap.data_root, paths.root);
     let kernel = app.kernel();

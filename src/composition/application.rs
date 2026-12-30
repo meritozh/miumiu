@@ -19,14 +19,16 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use miumiu_core::{
+    capabilities::OntologyStatus,
     memory::DistillationHealth,
     permission::{Bound, DriverModes, Reach, RuntimeMode, RuntimeModes},
     profiles::{KNOWLEDGE_MEMORY, KNOWLEDGE_ONTOLOGY, WORKSPACE_READ},
     FeatureSnapshot,
 };
-use plugin_config::{AppConfig, RuntimePaths};
+use plugin_config::{AppConfig, OntologyConfig, RuntimePaths};
 pub use session::{SessionAgent, SessionOptions};
 use std::{collections::BTreeMap, future::Future, path::Path, sync::Arc};
+use tokio::sync::watch;
 use tokio_util::{
     sync::{CancellationToken, DropGuard},
     task::TaskTracker,
@@ -48,6 +50,7 @@ pub struct Composition {
     prompts: SessionPrompts,
     skills: crate::skills::SkillCatalog,
     mcp: McpRuntimeServices,
+    ontology: Option<watch::Receiver<OntologyStatus>>,
 }
 
 impl Composition {
@@ -94,6 +97,15 @@ impl Composition {
         let upkeep = features.contains_feature_id(KNOWLEDGE_MEMORY).then(|| {
             MemoryUpkeep::new(router.clone(), tools.clone(), config.memory.clone())
         });
+        let (discovery, ontology) = config
+            .ontology
+            .clone()
+            .filter(|_| features.contains_feature_id(KNOWLEDGE_ONTOLOGY))
+            .map(|config| {
+                let (status, receiver) = watch::channel(OntologyStatus::Connecting);
+                ((config, status), receiver)
+            })
+            .unzip();
         let app = Self {
             distillation_health: upkeep.as_ref().map_or_else(
                 || tokio::sync::watch::channel(DistillationHealth::default()).1,
@@ -113,12 +125,18 @@ impl Composition {
             prompts,
             skills,
             mcp,
+            ontology,
         };
-        app.start_background(tools, upkeep);
+        app.start_background(tools, upkeep, discovery);
         Ok(app)
     }
 
-    fn start_background(&self, tools: Arc<ToolRegistry>, upkeep: Option<MemoryUpkeep>) {
+    fn start_background(
+        &self,
+        tools: Arc<ToolRegistry>,
+        upkeep: Option<MemoryUpkeep>,
+        discovery: Option<(OntologyConfig, watch::Sender<OntologyStatus>)>,
+    ) {
         let router = self.router.clone();
         let revisions = self.settings.clone();
         self.spawn(move |stop| settings::keep_models(router, revisions, stop));
@@ -131,11 +149,9 @@ impl Composition {
                 _ = mcp.reconnect(registry) => {}
             }
         });
-        if let Some(config) = self.config.ontology.clone().filter(|_| {
-            self.features.contains_feature_id(KNOWLEDGE_ONTOLOGY)
-        }) {
+        if let Some((config, status)) = discovery {
             let registry = tools.clone();
-            self.spawn(move |stop| crate::ontology::run(config, registry, stop));
+            self.spawn(move |stop| crate::ontology::run(config, registry, status, stop));
         }
         if let Some(upkeep) = upkeep {
             let kernel = self.kernel.clone();

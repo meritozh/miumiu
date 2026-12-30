@@ -144,16 +144,44 @@ async fn drift_disables_the_whole_binding() {
     let dir = tempfile::tempdir().unwrap();
     let server = fake(true, true).await;
     let registry = Arc::new(ToolRegistry::new());
+    let (status, observed) = watch::channel(OntologyStatus::Connecting);
     timeout(
         Duration::from_secs(10),
-        maintain(config(dir.path(), server.url.clone()), registry.clone()),
+        maintain(config(dir.path(), server.url.clone()), registry.clone(), status),
     )
     .await
     .unwrap();
+    assert_eq!(
+        *observed.borrow(),
+        OntologyStatus::Disabled(OntologyFault::SchemaMismatch)
+    );
     assert!(registry
         .snapshot(FeatureScopeId::GLOBAL, &standard_snapshot())
         .list_tools()
         .is_empty());
+}
+
+#[tokio::test]
+async fn registration_conflict_disables_discovery_without_replacing_the_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = fake(false, false).await;
+    let registry = Arc::new(ToolRegistry::new());
+    let mut existing = crate::tools::implementations::search_tools::search_tools()
+        .pop()
+        .unwrap();
+    existing.name = SEARCH.into();
+    let _owner = registry.register_scoped(FeatureScopeId::GLOBAL, existing).unwrap();
+    let (status, observed) = watch::channel(OntologyStatus::Connecting);
+    timeout(
+        Duration::from_secs(10),
+        maintain(config(dir.path(), server.url.clone()), registry.clone(), status),
+    )
+    .await
+    .unwrap();
+    assert_eq!(*observed.borrow(), OntologyStatus::Disabled(OntologyFault::Conflict));
+    let tools = registry.snapshot(FeatureScopeId::GLOBAL, &standard_snapshot());
+    assert_eq!(tools.list_tools().len(), 1);
+    assert_eq!(tools.get(SEARCH).unwrap().feature.as_str(), miumiu_core::profiles::NETWORK_WEB);
 }
 
 #[tokio::test]
@@ -262,17 +290,21 @@ async fn failed_call_withdraws_offers_until_fresh_discovery() {
     let server = fake(false, false).await;
     let registry = Arc::new(ToolRegistry::new());
     let stop = CancellationToken::new();
+    let (status, mut observed) = watch::channel(OntologyStatus::Connecting);
     let task = tokio::spawn(run(
         config(dir.path(), server.url.clone()),
         registry.clone(),
+        status,
         stop.clone(),
     ));
     let features = standard_snapshot();
     let offers = || registry.snapshot(FeatureScopeId::GLOBAL, &features);
     timeout(Duration::from_secs(10), async {
-        while offers().get(SEARCH).is_none() {
-            tokio::task::yield_now().await;
-        }
+        let ready = |status: &OntologyStatus| {
+            matches!(status, OntologyStatus::Ready(names) if names.iter().any(|n| n == SEARCH))
+        };
+        drop(observed.wait_for(ready).await.unwrap());
+        assert!(offers().get(SEARCH).is_some());
         let hold = server.discovery.acquire().await.unwrap();
         let ctx = ToolInvocationContext::global(&features);
         let refused = offers()
@@ -287,13 +319,11 @@ async fn failed_call_withdraws_offers_until_fresh_discovery() {
             .execute(SEARCH, &json!({"search_query":"reflect"}), &ctx)
             .await;
         assert!(!failed.success);
-        while offers().get(SEARCH).is_some() {
-            tokio::task::yield_now().await;
-        }
+        drop(observed.wait_for(|s| *s == OntologyStatus::Retrying).await.unwrap());
+        assert!(offers().get(SEARCH).is_none());
         drop(hold);
-        while offers().get(SEARCH).is_none() {
-            tokio::task::yield_now().await;
-        }
+        drop(observed.wait_for(ready).await.unwrap());
+        assert!(offers().get(SEARCH).is_some());
         let ok = offers()
             .execute(SEARCH, &json!({"search_query":"fresh"}), &ctx)
             .await;
