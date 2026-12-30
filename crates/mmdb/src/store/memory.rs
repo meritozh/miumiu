@@ -93,6 +93,10 @@ pub enum OwnerEdit {
         expected: u64,
         text: Option<String>,
     },
+    Unmerge {
+        id: Uuid,
+        expected: u64,
+    },
     Forget {
         id: Uuid,
         expected: Option<u64>,
@@ -478,7 +482,14 @@ impl Writer<'_> {
             }
             OwnerEdit::Forget { id, expected } => {
                 let fact = self.current(tx, *id, *expected)?;
+                if fact.pending_merge() {
+                    self.storage.fence_merge(tx, &fact.item.merges);
+                }
                 self.forget(tx, fact, Why::OwnerForgot)
+            }
+            OwnerEdit::Unmerge { id, expected } => {
+                let fact = self.current(tx, *id, Some(*expected))?;
+                self.unmerge(tx, fact)
             }
         }
     }
@@ -674,6 +685,13 @@ impl Writer<'_> {
         }
         let mut except = Vec::new();
         if let Target::Merge { merges, class, .. } = &target {
+            if tx.contains_key(
+                &self.storage.spaces.meta,
+                self.storage.merge_fence_key(merges),
+            )? {
+                self.fenced += 1;
+                return Ok(());
+            }
             except.extend(merges.iter().map(|basis| basis.id));
             if self.storage.named_by_merge(tx, *class, &except)? {
                 self.redundant += 1;

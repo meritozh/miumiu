@@ -120,6 +120,7 @@ pub enum Why {
     OwnerForgot,
     SourcePurged,
     Superseded(FactId),
+    Unmerged,
     Cleared,
     Retracted,
 }

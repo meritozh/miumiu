@@ -447,3 +447,150 @@ fn purging_the_uncited_round_restores_a_live_merge_but_never_an_owner_forgotten_
         assert_no_statement(&path, b"erase461");
     }
 }
+
+fn unmerge(item: &Memory) -> OwnerEdit {
+    OwnerEdit::Unmerge {
+        id: item.id,
+        expected: item.revision,
+    }
+}
+
+#[test]
+fn undo_after_owner_revision_restores_originals_and_fences_their_new_revisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Store::create(&path).unwrap();
+    let a = save(&db, 1, add(Personal, "one"));
+    let b = one(&db, &settled(&db, 1), source(Personal, "two", vec![1]));
+    let m = one(&db, &settled(&db, 2), merge(&[&a, &b], "together"));
+    for target in [&a, &m] {
+        assert!(matches!(
+            db.commit_memory(&owner(2, unmerge(target)), 40),
+            Err(StoreError::Invalid(_))
+        ));
+    }
+    let confirmed = save(&db, 2, confirm(&m));
+    let edited = save(&db, 3, revise(&confirmed, "edited replacement"));
+    assert!(matches!(
+        db.commit_memory(&owner(4, unmerge(&confirmed)), 60),
+        Err(StoreError::MemoryConflict { current: 3 })
+    ));
+    let before = db.snapshot().cursor().unwrap();
+    let (_, Applied::Item(retired)) = db.commit_memory(&owner(4, unmerge(&edited)), 999).unwrap()
+    else {
+        panic!()
+    };
+    assert!(retired.forgotten);
+    let after = db.snapshot().cursor().unwrap();
+    assert_eq!(save(&db, 4, unmerge(&edited)), retired);
+    assert_eq!(db.snapshot().cursor().unwrap(), after);
+    assert!(matches!(
+        db.commit_memory(&owner(5, unmerge(&retired)), 999),
+        Err(StoreError::Gone)
+    ));
+    drop(db);
+    let db = Store::open(&path).unwrap();
+    let view = db.snapshot();
+    let batch = view.events_after(before).next().unwrap().unwrap();
+    assert_eq!(batch.cursor, after);
+    assert_eq!(
+        batch.events,
+        [
+            MemoryEvent::Restored {
+                fact: a.id,
+                revision: 3
+            },
+            MemoryEvent::Restored {
+                fact: b.id,
+                revision: 3
+            },
+            MemoryEvent::Invalidated {
+                fact: m.id,
+                class: Personal,
+                tier: Tier::OwnerStated,
+                scope: Scope::Global,
+                why: Why::Unmerged
+            },
+        ]
+    );
+    let a = Memory { revision: 3, ..a };
+    let b = Memory { revision: 3, ..b };
+    assert_eq!(item(&db, a.id), a);
+    assert_eq!(item(&db, b.id), b);
+    assert_eq!(
+        view.memory_page(None, true, None, 10).unwrap().memories,
+        [b.clone()]
+    );
+    assert_eq!(view.recall("one", None, None).unwrap(), [a.clone()]);
+    let result = propose(
+        &db,
+        &settled(&db, 3),
+        vec![
+            merge(&[&b, &a], "paraphrased"),
+            source(Personal, "edited replacement", vec![1]),
+        ],
+    );
+    assert_eq!((result.fenced, result.changed.len()), (1, 1));
+    let updated = save(&db, 5, revise(&a, "one corrected"));
+    let next = one(&db, &settled(&db, 4), merge(&[&b, &updated], "paraphrased"));
+    assert_eq!(next.merges, [basis(&b), basis(&updated)]);
+}
+
+#[test]
+fn only_owner_rejection_fences_a_pending_member_set_across_purge_and_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let db = Store::create(&path).unwrap();
+    let a = save(&db, 1, add(Personal, "one"));
+    let b = save(&db, 2, add(Personal, "two"));
+    let proposal = || merge(&[&a, &b], "erase749");
+    one(&db, &settled(&db, 1), proposal());
+    db.commit_memory(&Mutation::ClearDistilled, 50).unwrap();
+    let pending = one(&db, &settled(&db, 2), proposal());
+    let retract = DistilledChange::Forget {
+        id: pending.id,
+        expected: 1,
+    };
+    let result = propose(&db, &settled(&db, 3), vec![retract, proposal()]);
+    assert_eq!(result.changed.len(), 2);
+    save(&db, 3, forget(&item(&db, result.changed[1])));
+    let sessions = (1..=3)
+        .map(|n| {
+            (
+                sid(n),
+                db.snapshot().state(sid(n)).unwrap().unwrap().version,
+            )
+        })
+        .collect::<Vec<_>>();
+    db.purge(&sessions).unwrap();
+    drop(db);
+    assert_no_statement(&path, b"erase749");
+    let db = Store::open(&path).unwrap();
+    let result = propose(
+        &db,
+        &settled(&db, 4),
+        vec![
+            merge(&[&b, &a], "new wording"),
+            source(Personal, "ERASE749", vec![1]),
+        ],
+    );
+    assert_eq!(result.fenced, 2);
+    assert!(result.changed.is_empty());
+    let updated = save(&db, 4, revise(&b, "two revised"));
+    one(&db, &settled(&db, 5), merge(&[&a, &updated], "new wording"));
+}
+
+#[test]
+fn a_forgotten_confirmed_merge_cannot_be_undone() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::create(dir.path().join("db")).unwrap();
+    let a = save(&db, 1, add(Personal, "one"));
+    let m = one(&db, &settled(&db, 1), merge(&[&a], "replacement"));
+    let m = save(&db, 2, confirm(&m));
+    let m = save(&db, 3, forget(&m));
+    assert!(matches!(
+        db.commit_memory(&owner(4, unmerge(&m)), 1),
+        Err(StoreError::Gone)
+    ));
+    assert!(item(&db, a.id).forgotten);
+}

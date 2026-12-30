@@ -18,6 +18,21 @@ impl ReadView {
 }
 
 impl Writer<'_> {
+    pub(super) fn unmerge(&mut self, tx: &mut Tx<'_>, fact: Fact) -> Result<Memory> {
+        if fact.item.tier.owner().is_none() || fact.item.merges.is_empty() {
+            return Err(StoreError::Invalid("only a confirmed merge can be undone"));
+        }
+        let restored = self.storage.restore_members(
+            tx,
+            &fact.item,
+            self.cursor,
+            &BTreeSet::new(),
+            &mut self.events,
+        )?;
+        self.storage.fence_merge(tx, &restored);
+        self.forget(tx, fact, Why::Unmerged)
+    }
+
     fn pinned(&self, tx: &Tx<'_>, basis: &MergeBasis) -> Result<Option<Fact>> {
         let fact: Option<Fact> = get(tx, &self.storage.spaces.facts, basis.id.as_bytes())?;
         Ok(fact.filter(|f| basis.holds(&f.item)))
@@ -87,6 +102,23 @@ impl Writer<'_> {
 }
 
 impl Storage {
+    // Fixed-width identity/revision pairs make the digest independent of
+    // member order and proposed wording. A later edit creates a new basis.
+    pub(super) fn merge_fence_key(&self, members: &[MergeBasis]) -> Vec<u8> {
+        let mut sorted = members.to_vec();
+        sorted.sort_unstable_by_key(|m| (m.id, m.revision));
+        let mut digest = blake3::Hasher::new_keyed(&self.identity.digest_key);
+        for member in sorted {
+            digest.update(member.id.as_bytes());
+            digest.update(&member.revision.to_be_bytes());
+        }
+        [b"merge-fence/".as_slice(), digest.finalize().as_bytes()].concat()
+    }
+
+    pub(super) fn fence_merge(&self, tx: &mut Tx<'_>, members: &[MergeBasis]) {
+        tx.insert(&self.spaces.meta, self.merge_fence_key(members), []);
+    }
+
     /// Walk through purged intermediate replacements without reviving them.
     /// An independently forgotten merge never starts a walk. Supersession
     /// edges always lead to older facts, so arbitrarily deep chains are safe.
