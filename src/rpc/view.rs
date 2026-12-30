@@ -212,6 +212,7 @@ fn external(value: log::ExternalUpdate) -> wire::ExternalUpdate {
     use wire::ExternalUpdate as Update;
     match value {
         log::ExternalUpdate::Accepted { .. } => Update::Accepted,
+        log::ExternalUpdate::ConfigOptions { options } => Update::ConfigOptions { options },
         log::ExternalUpdate::Activity {
             title,
             status,

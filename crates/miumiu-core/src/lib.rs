@@ -22,6 +22,10 @@ pub mod session;
 pub mod tool;
 pub mod workspace;
 
+pub use agents::{
+    is_option_choice, AgentOption, AgentOptionCategory, AgentOptionChoice, AgentOptionValue,
+    MAX_CHOICES, MAX_OPTIONS, MAX_OPTION_ID, MAX_OPTION_TEXT,
+};
 pub use effect::EffectClass;
 pub use feature::{
     FeatureId, FeatureProfile, FeatureProfileError, FeatureScopeId, FeatureSnapshot,

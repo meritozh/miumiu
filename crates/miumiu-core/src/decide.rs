@@ -3,7 +3,9 @@
 //! after the store acknowledges the expected revision (including for
 //! queue, stop and draft changes which do not advance the log).
 use crate::permission::EffectiveMode;
-use crate::{budget::Budget, entry::*, render::Compaction, session::*};
+use crate::{
+    budget::Budget, entry::*, is_option_choice, render::Compaction, session::*, AgentOptionValue,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -103,6 +105,9 @@ pub struct SessionState {
     /// Projection of the last mode entry. None uses the frozen ceiling.
     #[serde(default)]
     pub mode: Option<EffectiveMode>,
+    /// Owner overrides for the next external attempt, independent of the frozen head.
+    #[serde(default)]
+    pub agent_options: BTreeMap<String, AgentOptionValue>,
     pub seq: Seq,
     pub last_turn: Turn,
     pub queue: VecDeque<Submission>,
@@ -137,6 +142,10 @@ pub struct Supplied {
 #[derive(Debug)]
 pub enum Command {
     ChangeMode(EffectiveMode),
+    SetAgentOption {
+        option: String,
+        value: Option<AgentOptionValue>,
+    },
     Submit(Submission),
     Withdraw(ReceiptId),
     /// Consume the earliest steer at a safe point, or start the oldest
@@ -383,6 +392,7 @@ pub fn decide_in_tree(
     let mut decision = Decision::new(view, root, env);
     match cmd {
         Command::ChangeMode(mode) => decision.change_mode(mode)?,
+        Command::SetAgentOption { option, value } => decision.set_agent_option(option, value)?,
         Command::Submit(input) => decision.submit(input)?,
         Command::Withdraw(id) => decision.withdraw(id)?,
         Command::Consume => decision.consume()?,
@@ -475,6 +485,29 @@ impl<'a> Decision<'a> {
                 .expect("typed effective mode"),
             },
         )
+    }
+
+    fn set_agent_option(
+        &mut self,
+        option: String,
+        value: Option<AgentOptionValue>,
+    ) -> Result<(), Rejection> {
+        let spec = &self.view.head.spec;
+        if !matches!(spec.kind, SessionKind::Chat) {
+            return Err(Rejection::Denied);
+        }
+        if !matches!(spec.agent, AgentRef::External { .. })
+            || !is_option_choice(&option, value.as_ref())
+        {
+            return Err(Rejection::InvalidInput);
+        }
+        let options = &mut self.change.state.agent_options;
+        if let Some(value) = value {
+            options.insert(option, value);
+        } else {
+            options.remove(&option);
+        }
+        Ok(())
     }
 
     fn turn(&mut self) -> Result<&mut TurnRecord, Rejection> {

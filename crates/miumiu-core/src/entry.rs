@@ -1,5 +1,5 @@
 //! Immutable session facts. Only model-visible content is projected by render.
-use crate::{permission::RequestKind, session::*, EffectClass};
+use crate::{permission::RequestKind, session::*, AgentOption, EffectClass};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -287,6 +287,9 @@ pub enum Actor {
 pub enum ExternalUpdate {
     Accepted {
         message_id: String,
+    },
+    ConfigOptions {
+        options: Vec<AgentOption>,
     },
     Activity {
         id: String,

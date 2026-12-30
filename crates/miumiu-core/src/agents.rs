@@ -4,6 +4,57 @@ use serde::{Deserialize, Serialize};
 
 pub const BUILTIN: &str = "builtin";
 
+/// Byte limits for opaque option ids and text supplied by an external agent.
+pub const MAX_OPTION_ID: usize = 128;
+pub const MAX_OPTION_TEXT: usize = 256;
+pub const MAX_OPTIONS: usize = 32;
+pub const MAX_CHOICES: usize = 128;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentOptionValue {
+    Choice(String),
+    Toggle(bool),
+}
+
+/// Session mode is governed separately by MiuMiu's permission policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentOptionCategory {
+    Model,
+    ThoughtLevel,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentOptionChoice {
+    pub value: String,
+    pub name: String,
+}
+
+/// What the agent confirmed for one accepted prompt, including its alternatives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentOption {
+    pub id: String,
+    pub name: String,
+    pub category: AgentOptionCategory,
+    pub value: AgentOptionValue,
+    pub choices: Vec<AgentOptionChoice>,
+}
+
+/// Only the agent can say whether it still offers a particular choice.
+pub fn is_option_choice(id: &str, value: Option<&AgentOptionValue>) -> bool {
+    let valid =
+        |s: &str, limit| s.len() <= limit && !s.trim().is_empty() && !s.contains(char::is_control);
+    valid(id, MAX_OPTION_ID)
+        && match value {
+            Some(AgentOptionValue::Choice(choice)) => valid(choice, MAX_OPTION_TEXT),
+            Some(AgentOptionValue::Toggle(_)) | None => true,
+        }
+}
+
 /// All harness and profile ids contain 1 to 64 lowercase ASCII letters,
 /// digits or '-'.
 pub fn is_profile_id(id: &str) -> bool {
@@ -49,6 +100,27 @@ mod tests {
         for id in ["", "Codex", "my_agent", "my agent", "agent/1", "ägent", &"a".repeat(65)] {
             assert!(!is_profile_id(id), "{id}");
         }
+    }
+
+    #[test]
+    fn agent_option_values_are_externally_tagged() {
+        for (value, json) in [
+            (
+                AgentOptionValue::Choice("high".into()),
+                json!({"choice": "high"}),
+            ),
+            (AgentOptionValue::Toggle(false), json!({"toggle": false})),
+        ] {
+            assert_eq!(serde_json::to_value(&value).unwrap(), json);
+            assert_eq!(
+                serde_json::from_value::<AgentOptionValue>(json).unwrap(),
+                value
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(AgentOptionCategory::ThoughtLevel).unwrap(),
+            json!("thoughtLevel")
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use super::*;
-use crate::EffectClass;
+use crate::{AgentOption, AgentOptionCategory, EffectClass, MAX_OPTION_ID, MAX_OPTION_TEXT};
 use serde_json::json;
 use uuid::Uuid;
 
@@ -679,6 +679,155 @@ fn absent_fences_overlapping_retries_across_argument_and_epoch_changes() {
     retry.policy.execution = Execution::Builtin;
     retry.effect = EffectClass::ReadOnly;
     assert!(decide(&view, event(Event::Intent(retry)), &env()).is_ok());
+}
+
+fn external_chat() -> SessionView {
+    let mut view = SessionView::new(test_head().record().clone());
+    view.head.spec.agent = AgentRef::External {
+        profile: "peer".into(),
+    };
+    view
+}
+
+fn set_option(option: &str, value: Option<AgentOptionValue>) -> Command {
+    Command::SetAgentOption {
+        option: option.into(),
+        value,
+    }
+}
+
+#[test]
+fn set_agent_option_persists_on_an_external_chat_idle_running_or_queued() {
+    let mut view = external_chat();
+    let head = view.head.clone();
+    for (id, model) in [(0, "small"), (1, "medium"), (2, "large")] {
+        if id != 0 {
+            commit(&mut view, Command::Submit(input(id, WhenBusy::Queue)));
+        }
+        let choice = AgentOptionValue::Choice(model.into());
+        let change = decide(&view, set_option("model", Some(choice.clone())), &env()).unwrap();
+        assert!(change.entries.is_empty());
+        assert_eq!(change.turn, view.turn);
+        assert_eq!(change.state.queue, view.state.queue);
+        view.apply(change).unwrap();
+        assert_eq!(view.state.agent_options["model"], choice);
+        assert_eq!(view.head, head);
+    }
+    assert_eq!(view.state.queue.len(), 1);
+    assert_eq!(view.state.seq, 1);
+}
+
+#[test]
+fn set_agent_option_is_invalid_on_builtin_and_denied_on_children() {
+    let cmd = || set_option("ultracode", Some(AgentOptionValue::Toggle(true)));
+    let builtin = started();
+    assert_eq!(
+        decide(&builtin, cmd(), &env()),
+        Err(Rejection::InvalidInput)
+    );
+    let mut child = external_chat();
+    child.head.spec.kind = SessionKind::Child {
+        parent: builtin.head.spec.id,
+        call: call(1),
+    };
+    assert_eq!(
+        decide_in_tree(&child, &builtin, cmd(), &env()),
+        Err(Rejection::Denied)
+    );
+}
+
+#[test]
+fn clearing_an_agent_option_removes_it() {
+    let mut view = external_chat();
+    commit(
+        &mut view,
+        set_option("ultracode", Some(AgentOptionValue::Toggle(false))),
+    );
+    assert_eq!(
+        view.state.agent_options["ultracode"],
+        AgentOptionValue::Toggle(false)
+    );
+    commit(&mut view, set_option("ultracode", None));
+    assert!(view.state.agent_options.is_empty());
+    assert!(view.window.is_empty());
+}
+
+#[test]
+fn invalid_agent_option_ids_and_values_are_rejected() {
+    let view = external_chat();
+    for id in ["", "  ", "id\n", &"x".repeat(MAX_OPTION_ID + 1)] {
+        assert_eq!(
+            decide(&view, set_option(id, None), &env()),
+            Err(Rejection::InvalidInput)
+        );
+    }
+    for choice in ["", "  ", "x\0", &"x".repeat(MAX_OPTION_TEXT + 1)] {
+        let cmd = set_option("model", Some(AgentOptionValue::Choice(choice.into())));
+        assert_eq!(decide(&view, cmd, &env()), Err(Rejection::InvalidInput));
+    }
+    let max = AgentOptionValue::Choice("x".repeat(MAX_OPTION_TEXT));
+    assert!(decide(
+        &view,
+        set_option(&"x".repeat(MAX_OPTION_ID), Some(max)),
+        &env()
+    )
+    .is_ok());
+}
+
+#[test]
+fn config_options_update_is_recorded_after_acceptance() {
+    let mut view = external_chat();
+    commit(&mut view, Command::Submit(input(1, WhenBusy::Reject)));
+    let mut request = intent(1);
+    request.policy.execution = Execution::AcpWritable;
+    request.policy.args_digest = BlobRef::of(b"brief").0;
+    request.key = Some(EffectKey(Uuid::from_u128(2)));
+    commit(
+        &mut view,
+        event(Event::ExternalPrompt {
+            intent: request,
+            input: crate::brief::Disclosure {
+                prompt: "brief".into(),
+                through: 1,
+            },
+            visibility: 0,
+        }),
+    );
+    commit(
+        &mut view,
+        event(Event::External(ExternalUpdate::Accepted {
+            message_id: "message".into(),
+        })),
+    );
+    let update = ExternalUpdate::ConfigOptions {
+        options: vec![AgentOption {
+            id: "ultracode".into(),
+            name: "Ultracode".into(),
+            category: AgentOptionCategory::Other,
+            value: AgentOptionValue::Toggle(true),
+            choices: vec![],
+        }],
+    };
+    commit(&mut view, event(Event::External(update.clone())));
+    assert_eq!(
+        view.window.last().unwrap().entry,
+        Entry::External {
+            call: call(1),
+            update
+        }
+    );
+    assert!(view.state.agent_options.is_empty());
+}
+
+#[test]
+fn v10_session_state_without_agent_options_reads_empty() {
+    let mut json = serde_json::to_value(SessionState::default()).unwrap();
+    json.as_object_mut()
+        .unwrap()
+        .remove("agent_options")
+        .unwrap();
+    let state: SessionState = serde_json::from_value(json).unwrap();
+    assert!(state.agent_options.is_empty());
 }
 
 #[test]

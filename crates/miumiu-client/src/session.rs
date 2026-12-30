@@ -1,6 +1,7 @@
 use miumiu_core::llm::ReasoningEffort;
 use miumiu_core::permission::{EffectiveMode, InteractionMode, RuntimeMode};
 pub use miumiu_core::profiles::SessionMemory;
+use miumiu_core::AgentOption;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -479,6 +480,9 @@ pub enum Verdict {
 #[serde(rename_all = "camelCase")]
 pub enum ExternalUpdate {
     Accepted,
+    ConfigOptions {
+        options: Vec<AgentOption>,
+    },
     Activity {
         title: String,
         status: String,
