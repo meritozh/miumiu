@@ -386,6 +386,32 @@ pub enum Entry {
 }
 
 impl Entry {
+    /// Text written directly by the Owner, in the original part order.
+    pub fn owner_text(&self) -> Option<Vec<&str>> {
+        match self {
+            Self::Input {
+                author: Author::Owner,
+                parts,
+                ..
+            } => {
+                let text: Vec<_> = parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        Part::Text(s) if !s.is_empty() => Some(s.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                (!text.is_empty()).then_some(text)
+            }
+            Self::Verdict {
+                by: Actor::Owner,
+                answer: Answer::Text(s) | Answer::DeclineWithReason(s),
+                ..
+            } => Some(vec![s.as_str()]),
+            _ => None,
+        }
+    }
+
     pub fn requires_sync(&self) -> bool {
         matches!(
             self,
@@ -416,6 +442,149 @@ pub struct Record {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn owner_text_keeps_only_direct_input_text_in_order() {
+        let input = |author, parts| Entry::Input {
+            receipt: ReceiptId(Uuid::nil()),
+            author,
+            parts,
+        };
+        let media = Part::Media {
+            mime: "image/png".into(),
+            blob: BlobRef::of(b"image"),
+        };
+        let parts = vec![
+            Part::Text("first".into()),
+            media.clone(),
+            Part::Text(String::new()),
+            Part::Text("第二".into()),
+        ];
+        for author in [Author::Quote, Author::ChildBrief] {
+            assert_eq!(input(author, parts.clone()).owner_text(), None);
+        }
+        assert_eq!(
+            input(Author::Owner, parts).owner_text(),
+            Some(vec!["first", "第二"])
+        );
+        for parts in [vec![], vec![media], vec![Part::Text(String::new())]] {
+            assert_eq!(input(Author::Owner, parts).owner_text(), None);
+        }
+    }
+
+    #[test]
+    fn owner_text_includes_only_owner_answers_and_decline_reasons() {
+        let verdict = |by, answer| Entry::Verdict {
+            gate: GateId(Uuid::nil()),
+            by,
+            answer,
+        };
+        for answer in [
+            Answer::Text("reply".into()),
+            Answer::DeclineWithReason("reply".into()),
+        ] {
+            assert_eq!(verdict(Actor::Kernel, answer.clone()).owner_text(), None);
+            assert_eq!(
+                verdict(Actor::Owner, answer).owner_text(),
+                Some(vec!["reply"])
+            );
+        }
+        for answer in [
+            Answer::Accept,
+            Answer::AcceptForSession,
+            Answer::Decline,
+            Answer::Cancel,
+            Answer::Interrupted,
+            Answer::Resolved {
+                evidence: "private".into(),
+                resolution: Resolution::Applied,
+            },
+        ] {
+            assert_eq!(verdict(Actor::Owner, answer).owner_text(), None);
+        }
+    }
+
+    #[test]
+    fn generated_and_audit_entries_have_no_owner_text() {
+        let call = CallId(Uuid::nil());
+        let blob = BlobRef::of(b"private");
+        let private = || "private".to_owned();
+        for entry in [
+            Entry::WithdrawnOnRestart {
+                receipt: ReceiptId(Uuid::nil()),
+            },
+            Entry::Context {
+                kind: ContextKind::Recall,
+                text: private(),
+            },
+            Entry::Model {
+                step: 1,
+                id: None,
+                items: vec![ModelItem::Text(private())],
+                usage: Usage::default(),
+            },
+            Entry::Intent(Intent {
+                call,
+                attempt: 1,
+                effect: EffectClass::ReadOnly,
+                key: None,
+                claim: None,
+                policy: ToolPolicy {
+                    execution: Execution::Builtin,
+                    tool: private(),
+                    args_digest: [0; 32],
+                    target: private(),
+                    revision: "1".into(),
+                    boundary: [0; 32],
+                    permitted: true,
+                    receiver_guarantee: None,
+                },
+            }),
+            Entry::ExternalPrompt {
+                call,
+                package: blob,
+                through: 1,
+                visibility: 1,
+            },
+            Entry::External {
+                call,
+                update: ExternalUpdate::Widened { reason: private() },
+            },
+            Entry::Outcome {
+                call,
+                attempt: 1,
+                result: ToolResult::Ok(ToolOutput::capture(private()).0),
+            },
+            Entry::Gate {
+                gate: GateId(Uuid::nil()),
+                ask: Ask::Question { text: private() },
+            },
+            Entry::Child {
+                call,
+                session: SessionId(Uuid::nil()),
+                brief: blob,
+            },
+            Entry::ChildEnd {
+                call,
+                outcome: Outcome::Completed,
+                summary: private(),
+                artifacts: vec![],
+            },
+            Entry::Compaction {
+                epoch: 1,
+                summary: private(),
+                first_kept: 2,
+                provider_item: None,
+            },
+            Entry::TurnEnd {
+                outcome: Outcome::Failed(private()),
+                usage: Usage::default(),
+            },
+        ] {
+            assert_eq!(entry.owner_text(), None, "{entry:?}");
+        }
+    }
 
     #[test]
     fn output_at_four_kib_is_addressed_and_previewed_without_splitting_utf8() {
