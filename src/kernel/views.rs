@@ -1,10 +1,11 @@
 //! Owner-facing reads use one snapshot each. No method returns a read
 //! transaction to async callers or hydrates the actor's entire window.
-use super::{Error, Kernel, Result};
+use super::{definable, Error, Kernel, Result};
 use miumiu_core::{
+    capabilities::ToolTable,
     decide::{Rejection, TurnState},
     entry::Record,
-    session::{BlobRef, GateId, HeadRecord, ReceiptId, Seq, SessionId, Turn},
+    session::{AgentRef, BlobRef, GateId, HeadRecord, ReceiptId, Seq, SessionId, Turn},
 };
 use mmdb::{store::GateProjection, ReadView, StoreError};
 
@@ -56,6 +57,36 @@ impl Kernel {
                 summary(db, head, &fenced)
             })
             .await
+    }
+
+    /// Freeze the read-side comparison point before consulting the live host.
+    pub async fn tool_table(&self, id: SessionId) -> Result<(SessionSummary, ToolTable)> {
+        let fenced = self.writer.fenced.clone();
+        let (row, head) = self
+            .reader
+            .read(move |db| {
+                let head = db.head(id)?.ok_or(Error::NotFound)?;
+                let row = summary(db, head.record().clone(), &fenced)?;
+                Ok((row, head))
+            })
+            .await?;
+        let spec = head.spec();
+        let offered = match spec.agent {
+            AgentRef::Builtin { .. } => self.drivers.tools.snapshot(spec).ok().map(|offers| {
+                definable(spec, offers)
+                    .into_iter()
+                    .map(|tool| (tool.definition, tool.effect))
+                    .collect()
+            }),
+            AgentRef::External { .. } => Some(Vec::new()),
+        };
+        let table = ToolTable::classify(
+            head.tools(),
+            offered.as_deref(),
+            &spec.mode_ceiling,
+            &row.mode,
+        );
+        Ok((row, table))
     }
 
     pub async fn set_title(&self, id: SessionId, title: Option<String>) -> Result<()> {

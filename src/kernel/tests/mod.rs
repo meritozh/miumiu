@@ -140,6 +140,7 @@ impl Store for FaultStore {
 mod acp;
 mod approvals;
 mod cancel;
+mod capabilities;
 mod child_restart;
 mod children;
 mod compaction;

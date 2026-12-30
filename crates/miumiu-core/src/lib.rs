@@ -3,6 +3,7 @@ pub mod agents;
 pub mod alignment;
 pub mod brief;
 pub mod budget;
+pub mod capabilities;
 pub mod decide;
 pub mod effect;
 pub mod entry;
