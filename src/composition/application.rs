@@ -1,5 +1,6 @@
 //! The daemon's single-store composition. The host owns all background
 //! work. A stream owns a subscription, never the kernel or its lease.
+mod capabilities;
 mod projects;
 pub(crate) use projects::{Project, ProjectError};
 mod session;
@@ -39,6 +40,7 @@ pub struct Composition {
     paths: RuntimePaths,
     settings: Arc<tokio::sync::watch::Sender<u64>>,
     distillation_health: tokio::sync::watch::Receiver<DistillationHealth>,
+    upkeep: bool,
     settings_writer: std::sync::Mutex<()>,
     stop: CancellationToken,
     tasks: TaskTracker,
@@ -107,6 +109,7 @@ impl Composition {
             })
             .unzip();
         let app = Self {
+            upkeep: upkeep.is_some(),
             distillation_health: upkeep.as_ref().map_or_else(
                 || tokio::sync::watch::channel(DistillationHealth::default()).1,
                 MemoryUpkeep::health,

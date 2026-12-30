@@ -12,6 +12,7 @@ use std::{fs, time::Duration};
 use tokio::time::timeout;
 use uuid::Uuid;
 
+mod capabilities;
 mod memory;
 mod ontology;
 mod wire;

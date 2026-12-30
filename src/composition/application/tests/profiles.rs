@@ -1,5 +1,6 @@
 use super::*;
 use crate::llm::providers::mock::MockStreamEvent as Mock;
+use miumiu_core::capabilities::{MemoryAccess, OntologyCapability, ToolState};
 use miumiu_core::profiles::{
     EXTENSION_MCP, EXTENSION_SKILLS, KNOWLEDGE_MEMORY, NETWORK_WEB, WORKSPACE_READ, WORKSPACE_WRITE,
 };
@@ -37,6 +38,7 @@ async fn check_runtime_profile(id: &str, grants: &[&str], expected: &[&str]) {
     );
     let session = app.kernel().open(open).await.unwrap();
     super::wire::turn(app.kernel(), session, 0, "What is available?").await;
+    let view = super::capabilities::builtin(&app, session).await;
     app.shutdown().await.unwrap();
     let requests = model.requests();
     let tools = requests[0]
@@ -45,6 +47,33 @@ async fn check_runtime_profile(id: &str, grants: &[&str], expected: &[&str]) {
         .map(|tool| tool.name.as_str())
         .collect::<Vec<_>>();
     assert_eq!(tools, expected);
+    assert!(view.bound);
+    assert_eq!(view.ontology, OntologyCapability::Unconfigured);
+    assert_eq!(
+        view.skills.instructions == ToolState::Ungranted,
+        !grants.contains(&EXTENSION_SKILLS)
+    );
+    assert_eq!(
+        view.mcp[0].tools[0].state == ToolState::Ungranted,
+        !grants.contains(&EXTENSION_MCP)
+    );
+    // The fixture has one instruction reader, no scripts and no ontology.
+    let mut defined = view
+        .tools
+        .iter()
+        .chain(view.mcp.iter().flat_map(|server| &server.tools))
+        .map(|row| (row.name.as_str(), row.state))
+        .chain([("skill_read", view.skills.instructions)])
+        .filter_map(|(name, state)| match state {
+            ToolState::Callable
+            | ToolState::RefusedByMode
+            | ToolState::Changed
+            | ToolState::Unavailable => Some(name),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    defined.sort_unstable();
+    assert_eq!(defined, tools);
 }
 
 #[tokio::test]
@@ -70,6 +99,22 @@ async fn runtime_profile_incognito_only_subtracts_memory() {
         assert_eq!(open.features.grants, expected);
         open.features.ensure_attenuates(&profile).unwrap();
         assert!(!open.disclose_memory);
+        let id = app.kernel().open(open).await.unwrap();
+        let view = app.session_capabilities(id).await.unwrap();
+        assert!(view.profile.current);
+        assert_eq!(view.profile.id, profile.profile_id);
+        assert_eq!(view.profile.revision, profile.profile_revision);
+        assert_eq!(
+            view.memory,
+            MemoryAccess {
+                reads: false,
+                learns: false
+            }
+        );
+        assert!(view
+            .features
+            .iter()
+            .any(|f| f.feature == KNOWLEDGE_MEMORY && !f.granted));
         assert_eq!(
             app.prepare_session(Default::default())
                 .await

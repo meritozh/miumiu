@@ -546,6 +546,22 @@ impl McpClientManager {
     // helpers
     // -----------------------------------------------------------------------
 
+    /// Read connectivity and qualified names together without copying server
+    /// configuration, error messages or tool schemas into the session view.
+    pub async fn inventory(&self) -> Vec<(String, bool, Vec<String>)> {
+        let mut servers: Vec<_> = self.states.lock().await.iter()
+            .map(|(server, state)| {
+                let names: Vec<_> = state.tools.iter().map(|t| t.qualified_name.clone()).collect();
+                (server.clone(), state.service.is_some(), names)
+            })
+            .collect();
+        servers.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, _, names) in &mut servers {
+            names.sort();
+        }
+        servers
+    }
+
     /// Get connection statuses for all servers.
     pub async fn get_statuses(&self) -> Vec<McpConnectionStatus> {
         let states = self.states.lock().await;

@@ -121,7 +121,7 @@ impl MemoryUpkeep {
             }
         };
         let eligible_sessions: Vec<&SessionSummary> =
-            sessions.iter().filter(|s| eligible(s)).collect();
+            sessions.iter().filter(|s| learns_from(s)).collect();
         let eligible_ids: HashSet<SessionId> =
             eligible_sessions.iter().map(|s| s.head.spec.id).collect();
         self.retries.retain(|id, _| eligible_ids.contains(id));
@@ -352,7 +352,7 @@ impl MemoryUpkeep {
     }
 }
 
-fn eligible(session: &SessionSummary) -> bool {
+pub(crate) fn learns_from(session: &SessionSummary) -> bool {
     let spec = &session.head.spec;
     spec.kind == SessionKind::Chat
         && spec.features.contains_feature_id(KNOWLEDGE_MEMORY)
