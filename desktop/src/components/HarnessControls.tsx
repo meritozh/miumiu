@@ -1,12 +1,13 @@
-import { Overlay, signal, Text, View, type ViewRef } from "nsh";
+import { Overlay, Scroll, signal, Text, View, type ViewRef } from "nsh";
 import { t } from "nsh/i18n";
-import { modeChipLabel, modeHint, modeLabel, modeNotice } from "../harnessLabels";
+import { shownOptionValue } from "../agentOptions";
+import { optionLabels, modeChipLabel, modeHint, modeLabel, modeNotice } from "../harnessLabels";
 import {
-  activeSession, activeSessionExpired, candidates, changeAgent, changeSessionMemory, changeMode,
+  activeSession, activeSessionExpired, agentOptions, setAgentOption, candidates, changeAgent, changeSessionMemory, changeMode,
   composerMemory, incognitoAvailable, refreshCandidates, runtimeModes,
 } from "../store";
 import type { SessionMemory } from "../bridge";
-import type { RuntimeMode } from "../watch";
+import type { AgentOption, AgentOptionValue, RuntimeMode } from "../watch";
 import { CheckIcon, IncognitoIcon, MemoryIcon } from "./Icons";
 import { accentBlue } from "./ui";
 
@@ -18,7 +19,7 @@ const settings = () => activeSession()?.mode;
 function OptionRow(props: {
   testID: string;
   title: string;
-  hint: string;
+  hint?: string;
   current: boolean;
   disabled?: boolean;
   onPress: () => void;
@@ -36,7 +37,7 @@ function OptionRow(props: {
     >
       <View class="flex-1 gap-0.5">
         <Text class="text-[13px] font-medium text-foreground">{props.title}</Text>
-        <Text class="text-[11px] text-muted-foreground">{props.hint}</Text>
+        <If when={props.hint}><Text class="text-[11px] text-muted-foreground">{props.hint}</Text></If>
       </View>
       <If when={props.current}>
         <CheckIcon size={14} color={accentBlue()} />
@@ -177,6 +178,71 @@ export function MemoryPicker() {
         </If>
       </View>
     </If>
+  );
+}
+
+export function AgentOptionPickers() {
+  return (
+    <Each of={agentOptions()?.options ?? []} key={opt => `${activeSession()?.head.id}:${opt.id}`}>
+      {opt => <AgentOptionPicker option={opt()} />}
+    </Each>
+  );
+}
+
+function AgentOptionPicker(props: { option: AgentOption }) {
+  const open = signal(false);
+  let anchor: ViewRef | undefined;
+  const chosen = () => {
+    const values = activeSession()?.agentOptions;
+    return values && Object.hasOwn(values, props.option.id) ? values[props.option.id] : undefined;
+  };
+  const label = () => shownOptionValue(props.option, chosen(), optionLabels());
+  const close = () => open.set(false);
+  const choose = (value: AgentOptionValue | null) => {
+    close();
+    void setAgentOption(props.option.id, value);
+  };
+  const rows = (): { id: string; title: string; current: boolean; value: AgentOptionValue }[] => {
+    const current = chosen();
+    if ("toggle" in props.option.value) {
+      return [true, false].map(toggle => ({
+        id: String(toggle), title: toggle ? optionLabels().on : optionLabels().off,
+        current: !!current && "toggle" in current && current.toggle === toggle,
+        value: { toggle },
+      }));
+    }
+    return props.option.choices.map(({ value, name }) => ({
+      id: value, title: name, current: !!current && "choice" in current && current.choice === value,
+      value: { choice: value },
+    }));
+  };
+  return (
+    <View>
+      <View ref={el => { anchor = el; }} testID={`agent-option-${props.option.id}`} role="button"
+        accessibilityLabel={t("harness.agentOption.a11y", { name: props.option.name, value: label() })}
+        class={CHIP_CLASS} disabled={activeSessionExpired()} onPress={() => open.set(!open())}>
+        <Text class="text-[12px] font-medium text-foreground line-clamp-1 max-w-[180px]">{label()}</Text>
+      </View>
+      <If when={open()}>
+        <Overlay anchor={anchor} placement="top" align="end" offset={8} margin={12}
+          onPressOutside={close} onCancel={close}>
+          <View class="w-[330px] rounded-2xl border border-border bg-popover p-3 gap-1 shadow-lg">
+            <Text class="text-[13px] font-medium text-foreground">{props.option.name}</Text>
+            <Text class="text-[11px] text-muted-foreground">{t("harness.agentOption.hint")}</Text>
+            <OptionRow testID={`agent-option-unset-${props.option.id}`} title={t("harness.agentOption.unset")}
+              hint={t("harness.agentOption.unsetHint")} current={!chosen()} onPress={() => choose(null)} />
+            <Scroll class="max-h-[240px]" scrollbar={true}>
+              <Each of={rows()} key={row => row.id}>
+                {row => (
+                  <OptionRow testID={`agent-option-choice-${props.option.id}-${row().id}`}
+                    title={row().title} current={row().current} onPress={() => choose(row().value)} />
+                )}
+              </Each>
+            </Scroll>
+          </View>
+        </Overlay>
+      </If>
+    </View>
   );
 }
 

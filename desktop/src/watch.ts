@@ -28,7 +28,22 @@ export interface Head {
   visibleFrom: number;
 }
 
+export type AgentOptionValue = { choice: string } | { toggle: boolean };
+export type AgentOptionCategory = "model" | "thoughtLevel" | "other";
+export interface AgentOptionChoice {
+  value: string;
+  name: string;
+}
+export interface AgentOption {
+  id: string;
+  name: string;
+  category: AgentOptionCategory;
+  value: AgentOptionValue;
+  choices: AgentOptionChoice[];
+}
+
 export interface Session {
+  agentOptions?: Record<string, AgentOptionValue>;
   head: Head;
   title: string | null;
   mode: Mode & { requested?: RuntimeMode | null; fallback: boolean };
@@ -94,7 +109,7 @@ export type Entry = { seq: number; turn: number; atMs: number } & (
   | { kind: "child"; brief: string }
   | { kind: "childEnd"; summary: string; artifacts: string[] }
   | { kind: "compaction"; summary: string }
-  | { kind: "external"; update: { activity?: { title: string; status: string } } | string }
+  | { kind: "external"; update: { configOptions: { options: AgentOption[] } } | { activity?: { title: string; status: string } } | string }
   | { kind: "context"; category: string; text: string }
   | {
       kind: "verdict"; gate: string; byOwner: boolean;
@@ -194,7 +209,7 @@ function displayTurn(entries: Entry[], before: number | null): EnrichedTurn {
         break;
       }
       case "external":
-        if (typeof e.update !== "string" && e.update.activity)
+        if (typeof e.update !== "string" && "activity" in e.update && e.update.activity)
           add({ type: "reasoning", text: e.update.activity.title });
         break;
       case "child":

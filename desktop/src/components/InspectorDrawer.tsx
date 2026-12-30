@@ -2,6 +2,7 @@ import { type JSX, locale, Scroll, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import {
+  agentOptions,
   activeProject,
   activeWorkspaceRoot,
   formatSeconds,
@@ -17,6 +18,8 @@ import {
   workspaceFileQuery,
   workspaceFiles,
 } from "../store";
+import { shownOptionValue } from "../agentOptions";
+import { optionLabels } from "../harnessLabels";
 import { cacheHitRate } from "../usage";
 import { FileDocIcon } from "./Icons";
 import { SessionCapabilities } from "./SessionCapabilities";
@@ -96,6 +99,23 @@ export function InspectorDrawer() {
                 )}
               </If>
             </Section>
+
+            <If when={agentOptions()}>
+              {confirmed => (
+                <Section title={t("inspector.agentOptions.title")}>
+                  <Text class="text-[12px] text-muted-foreground">
+                    {t("inspector.agentOptions.turn", { turn: confirmed().turn })}
+                  </Text>
+                  <Each of={confirmed().options} key={option => option.id}>
+                    {option => (
+                      <Text class="text-[12px] text-foreground">
+                        {`${option().name} → ${shownOptionValue(option(), undefined, optionLabels())}`}
+                      </Text>
+                    )}
+                  </Each>
+                </Section>
+              )}
+            </If>
 
             <Section title={t("inspector.artifacts")}>
               <If

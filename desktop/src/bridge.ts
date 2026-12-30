@@ -2,7 +2,7 @@ import { Notifications, type NotificationPermission, type NotificationPress, typ
 import { t } from "nsh/i18n";
 import { MiuMiuNative as api } from "miumiu/native";
 import { LAYOUT_FORMAT, type LayoutDoc } from "./layout/doc";
-import { excerpt, type Entry, type GateCommand, type InboxFrame, type Mode, type Session, type SessionFrame } from "./watch";
+import { excerpt, type AgentOptionValue, type Entry, type GateCommand, type InboxFrame, type Mode, type Session, type SessionFrame } from "./watch";
 import type {
   AttachmentRef, DaemonBootstrap, LaunchState, MemoryClass, MemoryDetail, MemoryPage,
   MemoryQuery, MemoryView, ProjectRecord, RouteConfig, SessionCapabilities, SessionImage, SessionPurgePreview, SessionSearch,
@@ -138,6 +138,8 @@ export const bridge = {
   stop: (session: string) => api.stopTurn(session),
   withdraw: (session: string, receipt: string) => api.withdrawInput(session, receipt),
   submitGate: (id: string, command: GateCommand) => api.submitGate(id, JSON.stringify(command)),
+  setAgentOption: (id: string, option: string, value: AgentOptionValue | null): Promise<void> =>
+    decode<void>(api.setAgentOption(id, JSON.stringify({ option, value }))),
   changeMode: (id: string, mode: Partial<Mode>) => decode<ModeChange>(api.changeMode(id, JSON.stringify(mode))),
   candidates: () => decode<{ id: string }[]>(api.listCandidates()),
   purgePreview: (id: string) => decode<SessionPurgePreview>(api.previewPurge(id)),

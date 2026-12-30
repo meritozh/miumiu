@@ -12,11 +12,12 @@ import { bridge, type Agent, type CoreStatus, type Options, type SessionMemory }
 import {
   attentionOf, attentionSections, markSeen, reconcileSeen, type SeenTurns, type SessionAttention,
 } from "./sessionAttention";
+import { latestAgentOptions } from "./agentOptions";
 import { liveUsage, turnUsage } from "./usage";
 import { branchOrigin } from "./sessionLineage";
 import { rpcCode } from "./daemonError";
 import {
-  displayTurns, openGates, type Entry, type Gate, type GateCommand, type Hints, type InboxFrame,
+  displayTurns, openGates, type AgentOptionValue, type Entry, type Gate, type GateCommand, type Hints, type InboxFrame,
   type Mode, type Session, type SessionFrame,
 } from "./watch";
 import type {
@@ -391,6 +392,10 @@ let projectRead = 0;
 let memoryRead = 0;
 let settingsRead = 0;
 const history = signal<Entry[]>([]);
+export const agentOptions = computed(() => {
+  const head = activeSession()?.head;
+  return head && head.agent !== "builtin" ? latestAgentOptions(history(), head) : null;
+});
 export const sessionUsage = computed(() => {
   const entries = history();
   const live = isStreamingActive() && liveUsage(entries);
@@ -1311,6 +1316,16 @@ export async function changeSessionMemory(memory: SessionMemory) {
   if (session.head.memory && memory === "off") {
     await withErrorToast(() => openBranch(session, agentOf(session), session.mode, memory));
   }
+}
+
+export async function setAgentOption(option: string, value: AgentOptionValue | null): Promise<void> {
+  const session = activeSession();
+  if (!session || session.head.agent === "builtin" || activeSessionExpired()) return;
+  const generation = sessionGeneration;
+  await withErrorToast(async () => {
+    await bridge.setAgentOption(session.head.id, option, value);
+    if (generation === sessionGeneration) await refreshSessions();
+  });
 }
 
 export async function changeMode(mode: Partial<Mode>) {

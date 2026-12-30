@@ -1,6 +1,8 @@
 import { t } from "nsh/i18n";
 import type { Mode, RuntimeMode, Session } from "./watch";
 
+export const optionLabels = () => ({ on: t("harness.agentOption.on"), off: t("harness.agentOption.off") });
+
 const MODE_KEYS: Record<RuntimeMode, "approvalRequired" | "autoAcceptEdits" | "auto" | "fullAccess"> = {
   "approval-required": "approvalRequired",
   "auto-accept-edits": "autoAcceptEdits",

@@ -33,7 +33,7 @@ import {
   PlusIcon,
   StopIcon,
 } from "./Icons";
-import { HarnessPicker, MemoryPicker, ModeNotice, ModePicker } from "./HarnessControls";
+import { AgentOptionPickers, HarnessPicker, MemoryPicker, ModeNotice, ModePicker } from "./HarnessControls";
 import { accentBlue, Button, IconButton, PillOption } from "./ui";
 
 export function Composer() {
@@ -123,9 +123,10 @@ export function Composer() {
               <PlusIcon size={16} />
             </IconButton>
 
-            <View class="flex-row items-center gap-2">
+            <View class="flex-row flex-wrap flex-1 justify-end items-center gap-2">
               <ModePicker />
               <HarnessPicker />
+              <AgentOptionPickers />
               <MemoryPicker />
               <If when={showPicker()}>
                 <View

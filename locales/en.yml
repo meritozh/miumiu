@@ -175,6 +175,13 @@ approvals:
     back: "Back"
 
 harness:
+  agentOption:
+    a11y: "%{name}: %{value}"
+    hint: "Changes apply next turn without creating a branch."
+    unset: "Agent decides"
+    unsetHint: "Clear your choice and let the agent choose."
+    on: "On"
+    off: "Off"
   mode:
     default: "Default"
     approvalRequired: "Approval required"
@@ -282,6 +289,9 @@ composer:
   configureInSettings: "Configure in Settings"
 
 inspector:
+  agentOptions:
+    title: "Agent options"
+    turn: "Confirmed at turn %{turn}"
   usage:
     title: "Usage"
     empty: "No token usage recorded yet."

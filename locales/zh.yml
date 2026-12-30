@@ -175,6 +175,13 @@ approvals:
     back: "返回"
 
 harness:
+  agentOption:
+    a11y: "%{name}：%{value}"
+    hint: "更改从下一轮起生效，不创建分支。"
+    unset: "由智能体决定"
+    unsetHint: "清除当前选择，交给智能体决定。"
+    on: "开启"
+    off: "关闭"
   mode:
     default: "默认"
     approvalRequired: "需要审批"
@@ -282,6 +289,9 @@ composer:
   configureInSettings: "在设置中配置"
 
 inspector:
+  agentOptions:
+    title: "智能体选项"
+    turn: "第 %{turn} 轮已确认"
   usage:
     title: "用量"
     empty: "暂无用量记录。"

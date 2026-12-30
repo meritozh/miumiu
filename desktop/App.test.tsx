@@ -40,6 +40,7 @@ interface StubOptions {
   gateConflict?: boolean;
   queueInput?: boolean;
   branchMode?: { runtime: string; interaction: string };
+  externalOptions?: boolean;
   pending?: string[];
 }
 
@@ -58,7 +59,7 @@ const session = (id: string, title: string, lastActivityMs = 0) => ({
     ...fixture.snapshot.data.head, id, projectId: null as string | null,
     forkedFrom: null as import("./src/watch").Fork | null,
     route: { binding: "default", model: "gpt-4o", reasoningEffort: null } as { binding: string; model: string; reasoningEffort: string | null } | null,
-  }, title, mode: { ...mode },
+  }, title, mode: { ...mode }, agentOptions: {} as Record<string, import("./src/watch").AgentOptionValue>,
   lastActivityMs, lastTurn: 0, expiredAtMs: null as number | null, pending: [] as string[], state: null as import("./src/watch").Session["state"],
 });
 const commandRequest = (
@@ -90,6 +91,7 @@ function createNativeStubs(opts: StubOptions) {
   const opened: unknown[] = [];
   const stopped: string[] = [];
   const withdrawals: string[] = [];
+  const agentChanges: unknown[] = [];
   const modes: unknown[] = [];
   let inboxReads = 0;
   const loadedSessions: string[] = [];
@@ -107,6 +109,12 @@ function createNativeStubs(opts: StubOptions) {
   first.head.memory = !opts.grants || "knowledge/memory" in opts.grants;
   const initial = opts.bootstrapChatRoute !== undefined ? opts.bootstrapChatRoute : route;
   first.head.route = initial ? { binding: "default", model: initial.model, reasoningEffort: opts.bootstrapChatRoute?.reasoningEffort ?? null } : null;
+  if (opts.externalOptions) {
+    first.head.agent = "reviewer";
+    first.head.route = null;
+    first.state = "running";
+    first.lastTurn = 2;
+  }
   first.pending = opts.pending ?? [];
   const bootstrap = {
     ...fixture.bootstrap, features: Object.keys(opts.grants ?? { "knowledge/memory": {} }),
@@ -226,6 +234,10 @@ function createNativeStubs(opts: StubOptions) {
         },
         "MiuMiuNative.watchSession": (id: string) => {
           loadedSessions.push(id);
+          if (opts.externalOptions && id === first.head.id) {
+            return { ...fixture.snapshot, cursor: fixture.configOptions.seq,
+              data: { head: first.head, entries: [fixture.configOptions], draft: null } };
+          }
           return { ...fixture.snapshot, cursor: 0, data: { head: bootstrap.sessions.find(s => s.head.id === id)?.head, entries: [], draft: null } };
         },
         "MiuMiuNative.probeMagpie": () => JSON.stringify(online),
@@ -328,6 +340,13 @@ function createNativeStubs(opts: StubOptions) {
           return JSON.stringify(branch.head.id);
         },
         "MiuMiuNative.listCandidates": () => JSON.stringify([{ id: "builtin" }, { id: "reviewer" }]),
+        "MiuMiuNative.setAgentOption": (id: string, raw: string) => {
+          const change = JSON.parse(raw);
+          agentChanges.push([id, change]);
+          if (change.value === null) delete first.agentOptions[change.option];
+          else first.agentOptions[change.option] = change.value;
+          return "null";
+        },
         "MiuMiuNative.changeMode": (_id: string, raw: string) => {
           const patch = JSON.parse(raw);
           modes.push(patch);
@@ -359,7 +378,7 @@ function createNativeStubs(opts: StubOptions) {
         },
       },
     },
-    power, first, stopped, answers, opened, modes, withdrawals,
+    power, first, stopped, answers, opened, agentChanges, modes, withdrawals,
     inboxReads: () => inboxReads,
     getSubmittedSetup: () => submittedSetup,
     lifecycle,
@@ -544,6 +563,31 @@ test("Inspector explains skipped workspace instructions in Chinese", async () =>
   await app.waitFor("工作区指令");
   expect(app.texts()).toContain("AGENTS.md · 已跳过（超出剩余额度）");
   expect(app.texts()).toContain("sub/AGENTS.md · 已跳过（无法读取）");
+});
+
+test("running ACP sessions change next-turn options without branching or rewriting confirmation", async () => {
+  const { app, stubs } = await openApp({
+    needsSetup: false, externalOptions: true, capabilities: () => JSON.stringify(fixture.externalCapabilities),
+  });
+  await app.press("id:agent-option-model");
+  await app.press("id:agent-option-choice-model-large");
+  await app.waitFor("Large");
+  await app.press("id:inspector-toggle-btn");
+  await app.waitFor("Confirmed at turn 2");
+  expect(app.texts()).toContain("Model → Small");
+  expect(app.texts()).toContain("Fast → Off");
+  await app.press("id:agent-option-model");
+  await app.press("id:agent-option-unset-model");
+  await app.waitFor("Small");
+  await app.press("id:agent-option-fast");
+  await app.press("id:agent-option-choice-fast-true");
+  await app.waitFor("On");
+  expect(stubs.agentChanges).toEqual([
+    ["sess-1", { option: "model", value: { choice: "large" } }],
+    ["sess-1", { option: "model", value: null }],
+    ["sess-1", { option: "fast", value: { toggle: true } }],
+  ]);
+  expect(stubs.opened).toEqual([]);
 });
 
 test("external sessions show frozen grants and a stale profile hint without builtin tools", async () => {
