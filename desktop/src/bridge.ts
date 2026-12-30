@@ -1,3 +1,4 @@
+import type { MemoryQuery } from "./memoryPages";
 import { Notifications, type NotificationPermission, type NotificationPress, type ShowNotificationOptions } from "nsh";
 import { t } from "nsh/i18n";
 import { MiuMiuNative as api } from "miumiu/native";
@@ -130,7 +131,7 @@ export const bridge = {
   purgePreview: (id: string) => decode<SessionPurgePreview>(api.previewPurge(id)),
   purgeSession: (id: string, digest: string) => api.purgeSession(id, digest),
 
-  listMemories: (after: string | null, review = false) => decode<MemoryPage>(api.listMemories(JSON.stringify({ limit: 100, after, review }))),
+  listMemories: (query: MemoryQuery) => decode<MemoryPage>(api.listMemories(JSON.stringify(query))),
   async memory(id: string): Promise<MemoryDetail> {
     const { memory, evidence } = await decode<{
       memory: MemoryView;

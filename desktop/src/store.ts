@@ -1,3 +1,7 @@
+import {
+  appendPage, emptySections, firstSlice, MEMORY_SECTIONS, sectionQuery,
+  type MemorySectionKey, type MemorySlice,
+} from "./memoryPages";
 import type { NotifySnapshot, PressTarget } from "./desktopNotifications";
 import { gateKey, nextRequest, resolveGate, triage, type GateLocator } from "./inboxTriage";
 import { layoutPersistence } from "./layout/persistence";
@@ -163,8 +167,11 @@ export function toggleSidebar(): void {
 export const projectModal = signal<ProjectModalState>(null);
 export const purgeConfirmation = signal<PurgeConfirmation | null>(null);
 
-// The memories view: every memory not forgotten, as last fetched.
-export const memoryList = signal<MemoryView[]>([]);
+// The memories view: loaded pages and continuation state for each section.
+export const memorySections = signal<Record<MemorySectionKey, MemorySlice>>(emptySections());
+export const memoryListEmpty = computed(() =>
+  MEMORY_SECTIONS.every(key => memorySections()[key].items.length === 0),
+);
 /** What the last memory list said about distillation; `null` until it loads. */
 export const memoryDistillation = signal<DistillationState | null>(null);
 export const distillationHealth = computed<DistillationHealth | null>(() => {
@@ -970,31 +977,27 @@ export function toggleMemoriesPanel(): void {
   changeLayout(togglePanel(layout(), "memories", grantedFeatures()));
 }
 
-/** Fetches every memory not forgotten, page by page. */
+/** A refresh invalidates every outstanding continuation, even when the refresh fails. */
 export async function loadMemories(): Promise<void> {
   const read = ++memoryRead;
   memoryListLoading.set(true);
   try {
-    const all: MemoryView[] = [];
-    const seen = new Set<string>();
-    let cursor: string | null = null;
-    let distillation: DistillationState | null = null;
-    do {
-      const page = await bridge.listMemories(cursor);
-      if (read !== memoryRead) return;
-      distillation ??= page.distillation ?? null;
-      all.push(...page.memories);
-      cursor = page.next ?? null;
-      if (cursor !== null && seen.has(cursor)) throw new Error(t("errors.memoryPageRepeated"));
-      if (cursor !== null) seen.add(cursor);
-    } while (cursor !== null);
+    const pages = await Promise.all(MEMORY_SECTIONS.map(key => bridge.listMemories(sectionQuery(key, null))));
+    if (read !== memoryRead) return;
+    const next = emptySections();
+    MEMORY_SECTIONS.forEach((key, i) => { next[key] = firstSlice(key, pages[i]); });
     batch(() => {
-      memoryList.set(all);
-      memoryDistillation.set(distillation);
+      memorySections.set(next);
+      memoryDistillation.set(pages[0].distillation ?? null);
       memoryListError.set(null);
     });
   } catch (err) {
     if (read !== memoryRead) return;
+    const previous = { ...memorySections() };
+    for (const key of MEMORY_SECTIONS) {
+      if (previous[key].loading) previous[key] = { ...previous[key], loading: false };
+    }
+    memorySections.set(previous);
     memoryListError.set(
       rpcCode(err) === "Unavailable"
         ? { kind: "disabled" }
@@ -1002,6 +1005,27 @@ export async function loadMemories(): Promise<void> {
     );
   } finally {
     if (read === memoryRead) memoryListLoading.set(false);
+  }
+}
+
+export async function loadMoreMemories(key: MemorySectionKey): Promise<void> {
+  const slice = memorySections()[key];
+  if (!slice.next || slice.loading || memoryListLoading()) return;
+  const read = memoryRead;
+  const after = slice.next;
+  memorySections.set({ ...memorySections(), [key]: { ...slice, loading: true, error: null } });
+  try {
+    const page = await bridge.listMemories(sectionQuery(key, after));
+    if (read !== memoryRead) return;
+    const next = appendPage(key, memorySections()[key], page, t("errors.memoryPageRepeated"));
+    batch(() => {
+      memorySections.set({ ...memorySections(), [key]: next });
+      if (page.distillation != null) memoryDistillation.set(page.distillation);
+    });
+  } catch (err) {
+    if (read !== memoryRead) return;
+    const error = err instanceof Error ? err.message : String(err);
+    memorySections.set({ ...memorySections(), [key]: { ...slice, loading: false, error } });
   }
 }
 

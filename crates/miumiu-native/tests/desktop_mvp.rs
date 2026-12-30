@@ -283,9 +283,23 @@ impl Peer {
                     .collect();
                 Response::WorkspaceFiles(wire::WorkspaceFiles { files })
             }
-            Request::ListMemories(_) => Response::Memories(decode(
-                &json!({"memories":self.memory,"next":null,"distillation":{"active":{"lastSuccessMs":null,"failure":null}}}),
-            )),
+            Request::ListMemories(q) => {
+                let memories: Vec<_> = self
+                    .memory
+                    .iter()
+                    .filter(|m| {
+                        !q.review || matches!(m["tier"].as_str(), Some("observed" | "inferred"))
+                    })
+                    .filter(|m| {
+                        q.class
+                            .as_ref()
+                            .is_none_or(|class| m["class"] == json!(class))
+                    })
+                    .collect();
+                Response::Memories(decode(
+                    &json!({"memories":memories,"next":null,"distillation":{"active":{"lastSuccessMs":null,"failure":null}}}),
+                ))
+            }
             Request::ForgetMemory { body, .. } => {
                 self.record("forget", json!(body));
                 Response::Memory(decode(&self.memory.remove(0)))

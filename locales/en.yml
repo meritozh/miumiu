@@ -350,6 +350,9 @@ memories:
   forgotten: "Suggestions cleared: %{count}."
   loading: "Loading memories…"
   section: "%{label} (%{count})"
+  sectionMore: "%{label} (%{count}+)"
+  loadMore: "Load more"
+  loadingMore: "Loading…"
   class:
     personal: "Personal"
     knowledge: "Knowledge"

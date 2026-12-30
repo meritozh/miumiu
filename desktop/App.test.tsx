@@ -1,7 +1,16 @@
 import fixture from "../crates/miumiu-client/fixtures/desktop.json";
 import { expect, open, test, type LayoutTreeNode } from "nsh/test";
 
+const memory = (id: string, memoryClass: string, tier: string, text: string, revision: number) => ({
+  id, revision, class: memoryClass, tier, scope: "Global", text, forgotten: false,
+  revisedAtMs: new Date(2026, 11, 3, 9, 5).getTime(),
+  sources: tier === "owner_stated" ? [] : [{ session: "sess-1", seq: 2 }, { session: "sess-gone", seq: 5 }],
+});
+
 interface StubOptions {
+  extraMemories?: ReturnType<typeof memory>[];
+  failMemoryPage?: string;
+  delayMemoryPage?: Promise<void>;
   notificationPermission?: import("nsh").NotificationPermission;
   permissionResult?: import("nsh").NotificationPermission;
   recovery?: boolean;
@@ -81,12 +90,9 @@ function createNativeStubs(opts: StubOptions) {
   let inboxReads = 0;
   const loadedSessions: string[] = [];
   const memoryRequests: { method: string; id: string; body: Record<string, unknown> }[] = [];
-  const memory = (id: string, memoryClass: string, tier: string, text: string, revision: number) => ({
-    id, revision, class: memoryClass, tier, scope: "Global", text, forgotten: false,
-    revisedAtMs: new Date(2026, 11, 3, 9, 5).getTime(),
-    sources: tier === "owner_stated" ? [] : [{ session: "sess-1", seq: 2 }, { session: "sess-gone", seq: 5 }],
-  });
-  let memories = [
+  let failMemoryPage = opts.failMemoryPage;
+  const memories = [
+    ...(opts.extraMemories ?? []),
     memory("m1", "personal", "observed", "Lives in Lyon", 1),
     memory("m2", "personal", "owner_stated", "Allergic to peanuts", 3),
     memory("m3", "knowledge", "inferred", "Rust 2024 edition shipped in 1.85", 1),
@@ -227,13 +233,26 @@ function createNativeStubs(opts: StubOptions) {
         "MiuMiuNative.listMemories": (raw: string) => {
           const body = JSON.parse(raw);
           memoryRequests.push({ method: "GET", id: "", body });
-          const listed = memories.filter(m => !m.forgotten);
-          const second = body.after === "page-2";
-          return JSON.stringify({
-            memories: second ? listed.slice(2) : listed.slice(0, 2),
-            next: !second && listed.length > 2 ? "page-2" : null,
+          const prefix = `${Boolean(body.review)}:${body.class ?? ""}:`;
+          const offset = body.after === null ? 0 : Number(body.after.slice(prefix.length));
+          if (body.after !== null && (body.after !== prefix + offset || !Number.isSafeInteger(offset) || offset < 0)) {
+            throw new Error("Invalid memory cursor");
+          }
+          if (body.after === failMemoryPage) {
+            failMemoryPage = undefined;
+            throw new Error("Memory page unavailable");
+          }
+          const listed = memories
+            .filter(m => !m.forgotten && (!body.class || m.class === body.class))
+            .filter(m => !body.review || m.tier === "observed" || m.tier === "inferred")
+            .sort((a, b) => b.revisedAtMs - a.revisedAtMs);
+          const end = offset + body.limit;
+          const response = JSON.stringify({
+            memories: listed.slice(offset, end),
+            next: end < listed.length ? prefix + end : null,
             distillation: opts.distillation ?? fixture.memoryPage.distillation,
           });
+          return offset && opts.delayMemoryPage ? opts.delayMemoryPage.then(() => response) : response;
         },
         "MiuMiuNative.remember": (raw: string) => writeMemory("POST", "", raw),
         "MiuMiuNative.confirmMemory": (id: string, raw: string) => writeMemory("confirm", id, raw),
@@ -329,6 +348,7 @@ function createNativeStubs(opts: StubOptions) {
     getPurgeDigests: () => purgeDigests,
     getLoadedSessions: () => loadedSessions,
     getMemoryRequests: () => memoryRequests,
+    memoryQueries: () => memoryRequests.filter(r => r.method === "GET").map(r => r.body),
     getSettingsUpdates: () => settingsUpdates,
     reviseMemoryElsewhere: (id: string, text?: string) => {
       const target = memories.find(m => m.id === id);
@@ -690,7 +710,74 @@ test("open turns in a session and its children share one purge warning in Chines
   expect(app.enabled("id:purge-confirm-btn")).toBe(false);
 });
 
-test("the memories view lists every page, and adds, edits, forgets and traces memories", async () => {
+const knowledgeRows = () =>
+  Array.from({ length: 51 }, (_, i) => memory(`k${i}`, "knowledge", "owner_confirmed", `Fact ${i}`, 1));
+const moreKnowledge = "id:memory-load-more-knowledge";
+
+test("memory pagination fetches only the five first pages until requested", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false, extraMemories: knowledgeRows() });
+  await app.press("id:memories-btn");
+  await app.waitFor("Knowledge (50+)");
+  expect(stubs.memoryQueries()).toEqual([null, "personal", "feedback", "project", "knowledge"].map(kind => ({
+    review: kind === null, class: kind, after: null, limit: 50,
+  })));
+  expect(app.shows("id:memory-k50")).toBe(false);
+  await app.press(moreKnowledge);
+  await app.waitFor("Knowledge (51)");
+  expect(stubs.memoryQueries().length).toBe(6);
+  expect(stubs.memoryQueries()[5]).toEqual({ review: false, class: "knowledge", after: "false:knowledge:50", limit: 50 });
+  expect(app.shows(moreKnowledge)).toBe(false);
+});
+
+test("memory pagination offers more after an entirely pending class page", async () => {
+  const extraMemories = Array.from({ length: 50 }, (_, i) => memory(`p${i}`, "personal", "observed", `Pending ${i}`, 1));
+  const { app, stubs } = await openApp({ needsSetup: false, extraMemories });
+  await app.press("id:memories-btn");
+  await app.waitFor("Personal (0+)");
+  expect(app.shows("No personal memories yet.")).toBe(false);
+  expect(stubs.memoryQueries().length).toBe(5);
+  await app.press("id:memory-load-more-personal");
+  await app.waitFor("Personal (1)");
+  expect(app.shows("id:memory-m2")).toBe(true);
+});
+
+test("memory pagination retries a failed page without losing prior rows", async () => {
+  const { app, stubs } = await openApp({
+    needsSetup: false, extraMemories: knowledgeRows(), failMemoryPage: "false:knowledge:50",
+  });
+  await app.press("id:memories-btn");
+  await app.waitFor(moreKnowledge);
+  await app.press(moreKnowledge);
+  await app.waitFor("id:memory-load-more-error-knowledge");
+  expect(app.shows("id:memory-k0")).toBe(true);
+  await app.press(moreKnowledge);
+  await app.waitFor("Knowledge (51)");
+  expect(app.shows("id:memory-load-more-error-knowledge")).toBe(false);
+  expect(stubs.memoryQueries()[6]).toEqual(stubs.memoryQueries()[5]);
+});
+
+test("memory pagination ignores a continuation superseded by an inbox refresh", async () => {
+  let release!: () => void;
+  const delayMemoryPage = new Promise<void>(resolve => { release = resolve; });
+  const { app, stubs } = await openApp({ needsSetup: false, extraMemories: knowledgeRows(), delayMemoryPage });
+  await app.press("id:memories-btn");
+  await app.waitFor(moreKnowledge);
+  await app.press(moreKnowledge);
+  await app.waitFor("Loading…");
+  expect(stubs.memoryQueries().length).toBe(6);
+  stubs.reviseMemoryElsewhere("k0", "Fresh fact");
+  const refresh = inbox([], 1);
+  refresh.data.hints.memory++;
+  await app.host.send("inbox", refresh);
+  await app.waitFor("Fresh fact");
+  expect(stubs.memoryQueries().slice(6).map(q => q.after)).toEqual([null, null, null, null, null]);
+  release();
+  await app.wait(0);
+  expect(app.texts()).toContain("Knowledge (50+)");
+  expect(app.shows("id:memory-k50")).toBe(false);
+});
+
+test("the memories view adds, edits, forgets and traces memories", async () => {
   const { stubs, app } = await openApp({ needsSetup: false });
   expect(stubs.getMemoryRequests().length).toBe(0);
   await app.press("id:memories-btn");

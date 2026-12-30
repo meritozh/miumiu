@@ -1,6 +1,7 @@
 import { Scroll, signal, Text, View } from "nsh";
 import { Input } from "nsh/base";
 import { t } from "nsh/i18n";
+import { MEMORY_SECTIONS, pending, sectionHeading, type MemorySectionKey } from "../memoryPages";
 import { distillationErrorLabel, formatMemoryTime, memoryClassLabel, memoryTierLabel, memorySourceText } from "../memoryLabels";
 import {
   activeProject,
@@ -15,7 +16,9 @@ import {
   forgetMemory,
   memoryDetail,
   memoryDistillation,
-  memoryList,
+  loadMoreMemories,
+  memorySections,
+  memoryListEmpty,
   memoryListError,
   memoryListLoading,
   type MemoryListError,
@@ -24,7 +27,7 @@ import {
 import type { MemoryClass, MemorySourceView, MemoryView } from "../types";
 import { Button, INPUT_CLASS, PillOption } from "./ui";
 
-const CLASSES: MemoryClass[] = ["personal", "feedback", "project", "knowledge"];
+const CLASSES = MEMORY_SECTIONS.filter(key => key !== "review");
 const ROW_ACTION = "rounded-md px-2 py-0.5 hover:bg-secondary";
 const ROW_ACTION_TEXT = "text-[12px] text-muted-foreground";
 
@@ -55,8 +58,6 @@ function MemorySources(props: { memoryId: string; sources: MemorySourceView[] })
     </View>
   );
 }
-
-const pending = (m: MemoryView) => m.tier === "observed" || m.tier === "inferred";
 
 function MemoryRow(props: { memory: MemoryView }) {
   // An inbox hint may replace the row while the owner is typing.
@@ -179,26 +180,50 @@ function MemoryRow(props: { memory: MemoryView }) {
   );
 }
 
-function MemorySection(props: { memoryClass: MemoryClass | "review" }) {
-  const items = () => props.memoryClass === "review"
-    ? memoryList().filter(pending).sort((a, b) => b.revisedAtMs - a.revisedAtMs)
-    : memoryList().filter((m) => !pending(m) && m.class === props.memoryClass);
+function emptyMessage(key: MemorySectionKey): string {
+  switch (key) {
+    case "review": return t("memories.empty.review");
+    case "personal": return t("memories.empty.personal");
+    case "feedback": return t("memories.empty.feedback");
+    case "project": return t("memories.empty.project");
+    case "knowledge": return t("memories.empty.knowledge");
+  }
+}
+
+function MemorySection(props: { memoryClass: MemorySectionKey }) {
+  const slice = () => memorySections()[props.memoryClass];
+  const heading = () => {
+    const label = props.memoryClass === "review" ? t("memories.review") : memoryClassLabel(props.memoryClass);
+    const { count, more } = sectionHeading(slice());
+    return more ? t("memories.sectionMore", { label, count }) : t("memories.section", { label, count });
+  };
   return (
     <View testID={`memory-section-${props.memoryClass}`} class="rounded-2xl border border-border bg-card p-4 gap-3">
-      <Text class="text-[14px] font-semibold text-foreground">
-        {t("memories.section", { label: props.memoryClass === "review" ? t("memories.review") : memoryClassLabel(props.memoryClass), count: items().length })}
-      </Text>
-      <If
-        when={items().length > 0}
-        else={
-          <Text class="text-[12px] text-muted-foreground">{t(`memories.empty.${props.memoryClass}`)}</Text>
-        }
-      >
+      <Text class="text-[14px] font-semibold text-foreground">{heading()}</Text>
+      <If when={slice().items.length === 0 && slice().next === null}>
+        <Text class="text-[12px] text-muted-foreground">{emptyMessage(props.memoryClass)}</Text>
+      </If>
+      <If when={slice().items.length > 0}>
         <View class="gap-2">
-          <Each of={items()} key={(m) => m.id}>
+          <Each of={slice().items} key={(m) => m.id}>
             {(m) => <MemoryRow memory={m()} />}
           </Each>
         </View>
+      </If>
+      <If when={slice().error}>
+        {(err) => (
+          <Text testID={`memory-load-more-error-${props.memoryClass}`} class="text-[12px] text-destructive">{err()}</Text>
+        )}
+      </If>
+      <If when={slice().next !== null}>
+        <Button
+          testID={`memory-load-more-${props.memoryClass}`}
+          label={slice().loading ? t("memories.loadingMore") : t("memories.loadMore")}
+          class={ROW_ACTION}
+          textClass="text-[13px] font-medium text-foreground"
+          disabled={slice().loading || memoryListLoading()}
+          onPress={() => void loadMoreMemories(props.memoryClass)}
+        />
       </If>
     </View>
   );
@@ -342,7 +367,7 @@ export function MemoriesView(props: { showChat: () => void }) {
           </View>
         </View>
 
-        <If when={memoryListLoading() && memoryList().length === 0}>
+        <If when={memoryListLoading() && memoryListEmpty()}>
           <Text class="text-[12px] text-muted-foreground">{t("memories.loading")}</Text>
         </If>
 

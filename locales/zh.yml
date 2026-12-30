@@ -350,6 +350,9 @@ memories:
   forgotten: "已清除 %{count} 条待复核记忆。"
   loading: "正在读取记忆…"
   section: "%{label}（%{count}）"
+  sectionMore: "%{label}（%{count}+）"
+  loadMore: "加载更多"
+  loadingMore: "正在加载…"
   class:
     personal: "个人"
     knowledge: "知识"
