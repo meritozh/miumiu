@@ -3,9 +3,10 @@
 //! decides which proposals become changes, against the window it was shown.
 use crate::kernel::memory::{MAX_MEMORY_SOURCES, MAX_MEMORY_TEXT_BYTES};
 use async_trait::async_trait;
-use miumiu_core::alignment::{FactClass, Tier};
+use miumiu_core::alignment::{normalize_statement, FactClass, Tier};
 use miumiu_core::{memory::DistillationErrorKind, model::ModelError};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 use crate::llm::registry::Registry;
 use crate::llm::router::LlmRouter;
@@ -263,6 +264,7 @@ pub(crate) enum Dropped {
     OwnerMemory,
     SameMemoryTwice,
     AlreadyKnown,
+    Duplicate,
 }
 
 /// The proposals that may be written, resolved to input positions,
@@ -273,16 +275,43 @@ pub(crate) fn validate(
 ) -> (Vec<Change>, Vec<(usize, Dropped)>) {
     let mut changes = Vec::new();
     let mut dropped = Vec::new();
-    let mut targeted = Vec::new();
+    let mut targeted = BTreeSet::new();
+    let known: BTreeSet<_> = input.memories.iter()
+        .map(|memory| (memory.class, normalize_statement(&memory.text)))
+        .collect();
+    let mut statements = BTreeSet::new();
     for (index, proposal) in proposed.into_iter().enumerate() {
         if changes.len() == MAX_CHANGES {
             dropped.push((index, Dropped::TooMany));
             continue;
         }
-        match resolve(input, proposal, &mut targeted) {
-            Ok(change) => changes.push(change),
-            Err(reason) => dropped.push((index, reason)),
+        let change = match resolve(input, proposal, &targeted) {
+            Ok(change) => change,
+            Err(reason) => {
+                dropped.push((index, reason));
+                continue;
+            }
+        };
+        let statement = match &change {
+            Change::Add { class, text, .. } => Some((*class, normalize_statement(text))),
+            Change::Update { memory, text, .. } => Some((input.memories[*memory].class, normalize_statement(text))),
+            Change::Forget { .. } => None,
+        };
+        if let Some(key) = statement {
+            if known.contains(&key) {
+                dropped.push((index, Dropped::AlreadyKnown));
+                continue;
+            }
+            if !statements.insert(key) {
+                dropped.push((index, Dropped::Duplicate));
+                continue;
+            }
         }
+        // Only accepted changes reserve their targets.
+        if let Change::Update { memory, .. } | Change::Forget { memory } = &change {
+            targeted.insert(*memory);
+        }
+        changes.push(change);
     }
     (changes, dropped)
 }
@@ -290,7 +319,7 @@ pub(crate) fn validate(
 fn resolve(
     input: &DistillInput,
     proposal: ProposedChange,
-    targeted: &mut Vec<usize>,
+    targeted: &BTreeSet<usize>,
 ) -> Result<Change, Dropped> {
     match proposal {
         ProposedChange::Add { class, text, sources } => {
@@ -298,9 +327,6 @@ fn resolve(
                 return Err(Dropped::MissingProject);
             }
             let text = memory_text(text)?;
-            if input.memories.iter().any(|m| m.class == class && m.text.trim() == text) {
-                return Err(Dropped::AlreadyKnown);
-            }
             let sources = sources_of(input, class, &sources)?;
             Ok(Change::Add { class, text, sources })
         }
@@ -334,7 +360,7 @@ fn memory_text(text: String) -> Result<String, Dropped> {
 fn distilled_target(
     input: &DistillInput,
     name: &str,
-    targeted: &mut Vec<usize>,
+    targeted: &BTreeSet<usize>,
 ) -> Result<usize, Dropped> {
     let index = name.strip_prefix('m')
         .and_then(|n| n.parse::<usize>().ok())
@@ -347,7 +373,6 @@ fn distilled_target(
     if targeted.contains(&index) {
         return Err(Dropped::SameMemoryTwice);
     }
-    targeted.push(index);
     Ok(index)
 }
 
@@ -377,6 +402,34 @@ fn sources_of(input: &DistillInput, class: FactClass, numbers: &[usize]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_accepted_changes_reserve_targets_and_normalized_statements_per_class() {
+        let input = DistillInput {
+            has_project: false,
+            records: vec![record(DistillSource::User, "tea")],
+            memories: vec![KnownMemory {
+                class: FactClass::Personal, tier: Tier::Observed, text: "Green\u{3000}tea".into(),
+            }],
+        };
+        let proposals = parse_reply(r#"{"changes":[
+            {"op":"add","class":"personal","text":" GREEN\u00a0Tea ","sources":[1]},
+            {"op":"update","memory":"m1","text":"green\ntea","sources":[1]},
+            {"op":"add","class":"personal","text":"new fact","sources":[]},
+            {"op":"update","memory":"m1","text":"New fact","sources":[1]},
+            {"op":"add","class":"personal","text":"new   FACT","sources":[1]},
+            {"op":"add","class":"knowledge","text":"new fact","sources":[1]},
+            {"op":"forget","memory":"m1"}
+        ]}"#).unwrap();
+        let (changes, dropped) = validate(&input, proposals);
+        assert!(matches!(changes.as_slice(), [
+            Change::Update { memory: 0, .. }, Change::Add { class: FactClass::Knowledge, .. }
+        ]));
+        assert_eq!(dropped, [
+            (0, Dropped::AlreadyKnown), (1, Dropped::AlreadyKnown),
+            (2, Dropped::NoSources), (4, Dropped::Duplicate), (6, Dropped::SameMemoryTwice),
+        ]);
+    }
 
     #[test]
     fn classifies_distillation_errors_without_reading_messages() {
