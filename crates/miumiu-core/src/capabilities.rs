@@ -68,8 +68,12 @@ impl ToolTable {
         }
     }
 
+    pub fn take_if_present(&mut self, name: &str) -> Option<ToolState> {
+        self.rows.remove(name)
+    }
+
     pub fn take(&mut self, name: &str) -> ToolState {
-        self.rows.remove(name).unwrap_or(if self.plan_ceiling {
+        self.rows.remove(name).unwrap_or(if self.bound && self.plan_ceiling {
             ToolState::HiddenByMode
         } else {
             ToolState::Unavailable
@@ -179,11 +183,21 @@ pub enum ScriptState {
     Tool(ToolState),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SkillRejectReason {
+    DuplicateName,
+    TooLarge,
+    NotRegularFile,
+    InvalidName,
+    Unreadable,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RejectedSkill {
     pub source: String,
-    pub reason: String,
+    pub reason: SkillRejectReason,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,6 +1,6 @@
 import { computed, linkedSignal, Text, View } from "nsh";
 import { t } from "nsh/i18n";
-import { catalogLabel, featureLabel, needsNewSession, ontologyLabel, scriptLabel, toolLabel } from "../capabilityLabels";
+import { catalogLabel, featureLabel, needsNewSession, ontologyLabel, scriptLabel, skillRejectLabel, toolLabel } from "../capabilityLabels";
 import { modeChipLabel } from "../harnessLabels";
 import { activeSessionId, activeSessionExpired, refreshCapabilities, sessionCapabilities, sessionCapabilitiesLoading } from "../store";
 import type { BuiltinCapabilities, SessionCapabilities as Snapshot, ToolRow } from "../types";
@@ -21,14 +21,18 @@ function summary({ agent, profile, ceiling, mode, memory }: Snapshot) {
 }
 
 function builtinDetails({ tools, skills, mcp, ontology }: BuiltinCapabilities) {
-  const skillRows = [row(t("inspector.capabilities.instructions"), toolLabel(skills.instructions))];
+  const skillRows = skills.skills.length > 0 || skills.instructions !== "unavailable"
+    ? [row(t("inspector.capabilities.instructions"), toolLabel(skills.instructions))]
+    : [];
   for (const { name, source, described, catalog, scripts } of skills.skills) {
-    skillRows.push(t("inspector.capabilities.skill", { name, source, catalog: catalogLabel(catalog) }));
+    skillRows.push(skills.instructions === "ungranted"
+      ? row(name, source)
+      : t("inspector.capabilities.skill", { name, source, catalog: catalogLabel(catalog) }));
     if (!described) skillRows.push(t("inspector.capabilities.undescribed"));
     for (const script of scripts) skillRows.push(row(script.name, scriptLabel(script.state)));
   }
   for (const { source, reason } of skills.rejected) {
-    skillRows.push(t("inspector.capabilities.rejected", { source, reason }));
+    skillRows.push(t("inspector.capabilities.rejected", { source, reason: skillRejectLabel(reason) }));
   }
   const servers = mcp.flatMap(server => [
     row(server.server, server.connected ? t("inspector.capabilities.connected") : t("inspector.capabilities.disconnected")),

@@ -3,7 +3,7 @@ use crate::ontology::tests as peer;
 use miumiu_core::{
     capabilities::{
         AgentCapabilities, BuiltinCapabilities, CatalogListing, MemoryAccess, OntologyCapability,
-        ScriptState, SessionCapabilities, ToolState,
+        ScriptState, SessionCapabilities, SkillRejectReason, ToolState,
     },
     profiles::KNOWN_FEATURES,
     session::SessionId,
@@ -114,7 +114,7 @@ async fn capabilities_report_catalog_omissions_and_rejections_without_skill_cont
     let skills = &view.skills;
     assert_eq!(skills.rejected.len(), 1);
     assert_eq!(skills.rejected[0].source, duplicate.display().to_string());
-    assert_eq!(skills.rejected[0].reason, "duplicate skill name");
+    assert_eq!(skills.rejected[0].reason, SkillRejectReason::DuplicateName);
     assert_eq!(
         skills.skills.iter().map(|s| s.catalog).collect::<Vec<_>>(),
         [

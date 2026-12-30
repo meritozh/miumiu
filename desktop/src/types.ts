@@ -221,7 +221,8 @@ export interface SkillRow {
   catalog: CatalogListing;
   scripts: ScriptRow[];
 }
-export interface RejectedSkill { source: string; reason: string }
+export type SkillRejectReason = "duplicateName" | "tooLarge" | "notRegularFile" | "invalidName" | "unreadable";
+export interface RejectedSkill { source: string; reason: SkillRejectReason }
 export interface SkillsCapability { instructions: ToolState; skills: SkillRow[]; rejected: RejectedSkill[] }
 export interface McpServerRow { server: string; connected: boolean; tools: ToolRow[] }
 export type OntologyFault = "schemaMismatch" | "conflict";

@@ -512,7 +512,7 @@ test("Inspector expands builtin grants and provider states and refreshes memory 
   await app.press("id:inspector-capabilities-details");
   await app.waitFor("read_file · Callable");
   for (const line of ["Read workspace", "Guide · guide · Listed", "check.sh · Callable",
-    "Rejected · duplicate · duplicate skill name", "remote · Connected", "mcp__remote__echo · Next session",
+    "Rejected · duplicate · Duplicate skill name", "remote · Connected", "mcp__remote__echo · Next session",
     "lookup · Definition changed", "Memory reads · On / Learning · Off"]) {
     expect(app.texts()).toContain(line);
   }

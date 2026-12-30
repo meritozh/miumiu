@@ -4,8 +4,8 @@ use crate::tools::process::{Invocation, Program};
 use crate::tools::sandbox::Sandbox;
 use crate::tools::types::{NoToolEffect, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
 use miumiu_core::capabilities::{
-    CatalogListing, RejectedSkill, ScriptRow, ScriptState, SkillRow, SkillsCapability, ToolState,
-    ToolTable,
+    CatalogListing, RejectedSkill, ScriptRow, ScriptState, SkillRejectReason, SkillRow,
+    SkillsCapability, ToolState, ToolTable,
 };
 use miumiu_core::profiles::{FeatureId, EXTENSION_SKILLS};
 use std::collections::BTreeMap;
@@ -190,10 +190,14 @@ impl SkillCatalog {
     }
 
     pub fn capabilities(&self, table: &mut ToolTable, granted: bool) -> SkillsCapability {
-        let instructions = if granted {
-            table.take(SKILL_READ_NAME)
-        } else {
+        let instructions = if !granted {
             ToolState::Ungranted
+        } else if self.packages.is_empty() {
+            table
+                .take_if_present(SKILL_READ_NAME)
+                .unwrap_or(ToolState::Unavailable)
+        } else {
+            table.take(SKILL_READ_NAME)
         };
         let skills = self
             .packages
@@ -219,7 +223,7 @@ impl SkillCatalog {
             .iter()
             .map(|diagnostic| RejectedSkill {
                 source: diagnostic.path.clone(),
-                reason: diagnostic.error.clone(),
+                reason: reject_reason(&diagnostic.error),
             })
             .collect();
         SkillsCapability {
@@ -246,6 +250,16 @@ impl SkillCatalog {
             return ScriptState::Unconfined;
         }
         ScriptState::Tool(table.take(&script_tool_name(package, script)))
+    }
+}
+
+fn reject_reason(error: &str) -> SkillRejectReason {
+    match error {
+        "duplicate skill name" => SkillRejectReason::DuplicateName,
+        "SKILL.md exceeds 64 KiB" => SkillRejectReason::TooLarge,
+        "expected a regular SKILL.md" => SkillRejectReason::NotRegularFile,
+        "invalid skill name" => SkillRejectReason::InvalidName,
+        _ => SkillRejectReason::Unreadable,
     }
 }
 

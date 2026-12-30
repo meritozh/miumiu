@@ -21,7 +21,7 @@
             "name": "Guide", "source": "guide", "described": true, "catalog": "listed",
             "scripts": [{ "name": "check.sh", "state": { "tool": "callable" } }]
           }],
-          "rejected": [{ "source": "duplicate", "reason": "duplicate skill name" }]
+          "rejected": [{ "source": "duplicate", "reason": "duplicateName" }]
         },
         "mcp": [{
           "server": "remote", "connected": true,

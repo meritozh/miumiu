@@ -90,12 +90,11 @@ impl Composition {
         if self.config.ontology.is_none() {
             return OntologyCapability::Unconfigured;
         }
-        let Some(status) = self
-            .ontology
-            .as_ref()
-            .filter(|_| features.contains_feature_id(KNOWLEDGE_ONTOLOGY))
-        else {
+        if !features.contains_feature_id(KNOWLEDGE_ONTOLOGY) {
             return OntologyCapability::Ungranted;
+        }
+        let Some(status) = self.ontology.as_ref() else {
+            return OntologyCapability::Unconfigured;
         };
         match status.borrow().clone() {
             OntologyStatus::Connecting => OntologyCapability::Connecting,

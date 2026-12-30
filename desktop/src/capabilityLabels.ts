@@ -1,6 +1,7 @@
 import { t } from "nsh/i18n";
 import type {
-  CatalogListing, OntologyCapability, OntologyFault, ScriptState, SessionCapabilities, ToolRow, ToolState,
+  CatalogListing, OntologyCapability, OntologyFault, ScriptState, SessionCapabilities,
+  SkillRejectReason, ToolRow, ToolState,
 } from "./types";
 
 export function toolLabel(value: ToolState): string {
@@ -20,6 +21,16 @@ export function catalogLabel(value: CatalogListing): string {
     case "listed": return t("inspector.capabilities.listed");
     case "truncated": return t("inspector.capabilities.truncated");
     case "omitted": return t("inspector.capabilities.omitted");
+  }
+}
+
+export function skillRejectLabel(value: SkillRejectReason): string {
+  switch (value) {
+    case "duplicateName": return t("inspector.capabilities.rejectDuplicateName");
+    case "tooLarge": return t("inspector.capabilities.rejectTooLarge");
+    case "notRegularFile": return t("inspector.capabilities.rejectNotRegularFile");
+    case "invalidName": return t("inspector.capabilities.rejectInvalidName");
+    case "unreadable": return t("inspector.capabilities.rejectUnreadable");
   }
 }
 
