@@ -20,6 +20,7 @@ use miumiu_core::{
     decide::{ChangeSet, Receipt, Rejection, Submission},
     entry::{Answer, Resolution},
     permission::{exposes, resolve, Asked, Bound, DriverModes, EffectiveMode, Reach, Runner},
+    profiles::KNOWLEDGE_MEMORY,
     session::{
         AgentRef, GateId, GateRevision, HeadError, Model, ReceiptId, Seq, SessionHead, SessionId,
         SessionKind, SessionSpec,
@@ -199,6 +200,12 @@ impl Kernel {
         id: SessionId,
         source: Option<(&SessionSpec, Seq)>,
     ) -> Result<SessionHead> {
+        // History from a memory-free parent must stay out of memory upkeep.
+        if source.is_some_and(|(parent, _)| !parent.features.contains_feature_id(KNOWLEDGE_MEMORY))
+            && open.features.contains_feature_id(KNOWLEDGE_MEMORY)
+        {
+            return Err(Rejection::InvalidInput.into());
+        }
         let epoch = match source {
             Some((parent, _)) => parent.epoch.checked_add(1).ok_or(HeadError::InvalidEpoch)?,
             None => 1,

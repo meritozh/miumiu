@@ -235,6 +235,31 @@ async fn previews_list_live_blockers_and_unresolved_effects_prevent_purge() {
 }
 
 #[tokio::test]
+async fn forks_can_drop_memory_but_cannot_restore_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let kernel = Kernel::start(
+        mmdb::Store::create(dir.path().join("store")).unwrap(),
+        drivers(dir.path(), MockModel::default()),
+    )
+    .unwrap();
+    let parent = kernel.open(chat(dir.path())).await.unwrap();
+    let mut open = chat(dir.path());
+    open.features = open.features.without("private", KNOWLEDGE_MEMORY).unwrap();
+    let features = open.features.clone();
+    let private = kernel.fork_with(parent, 0, open).await.unwrap();
+    let exact = kernel.fork(private, 0).await.unwrap();
+    for id in [private, exact] {
+        assert_eq!(kernel.head(id).await.unwrap().head.spec.features, features);
+        assert!(matches!(
+            kernel.fork_with(id, 0, chat(dir.path())).await,
+            Err(Error::Rejected(Rejection::InvalidInput))
+        ));
+    }
+    assert_eq!(kernel.sessions().await.unwrap().len(), 3);
+    kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn cold_fork_rebinds_the_head_without_reviving_a_previous_epochs_mode() {
     let dir = tempfile::tempdir().unwrap();
     let kernel = Kernel::start(

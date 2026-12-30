@@ -47,6 +47,43 @@ fn spent() -> Mock {
 }
 
 #[tokio::test]
+async fn child_of_an_incognito_root_has_no_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = MockModel::from_stream_turns([
+        vec![delegate()],
+        vec![Mock::text("child answer")],
+        vec![Mock::text("done")],
+    ]);
+    let kernel = Kernel::start(
+        mmdb::Store::create(dir.path().join("store")).unwrap(),
+        Drivers {
+            tools: Arc::new(Family::default()),
+            ..drivers(dir.path(), model)
+        },
+    )
+    .unwrap();
+    let mut open = chat(dir.path());
+    open.features = open.features.without("private", KNOWLEDGE_MEMORY).unwrap();
+    let root = kernel.open(open).await.unwrap();
+    kernel
+        .submit(root, input("go", WhenBusy::Reject))
+        .await
+        .unwrap();
+    let records = through_turn(&mut kernel.watch(root, None), 1).await;
+    let child = records
+        .iter()
+        .find_map(|r| match r.entry {
+            Entry::Child { session, .. } => Some(session),
+            _ => None,
+        })
+        .unwrap();
+    let spec = kernel.head(child).await.unwrap().head.spec;
+    assert!(!spec.features.contains_feature_id(KNOWLEDGE_MEMORY));
+    assert!(!spec.disclose_memory);
+    kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn child_gates_route_to_the_root_and_spend_and_loans_return_in_the_end_batch() {
     let dir = tempfile::tempdir().unwrap();
     let family = Arc::new(Family::default());
