@@ -235,10 +235,49 @@ pub enum GateCommand {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub enum RequestKind {
+    Command,
+    FileChange,
+    Permission,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum ApprovalReason {
+    Policy,
+    Reapproval,
+    AgentRequest,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub enum ApprovalBody {
+    Command(String),
+    Input(String),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub kind: RequestKind,
+    pub action: String,
+    pub body: Option<ApprovalBody>,
+    pub paths: Vec<String>,
+    pub reason: ApprovalReason,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub enum Ask {
-    Approval { call: Uuid, description: String },
-    Question { text: String },
-    ConfirmEffect { call: Uuid, claim: String },
+    Approval {
+        call: Uuid,
+        description: String,
+        request: Option<ApprovalRequest>,
+        session_grant: bool,
+    },
+    Question {
+        text: String,
+    },
+    ConfirmEffect {
+        call: Uuid,
+        claim: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -16,6 +16,7 @@ use crate::tools::sandbox::canonical;
 use acp_core::{acp_v2, schema as v2};
 use anyhow::{Context, Result};
 use futures::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
+use miumiu_core::entry::{ApprovalBody, ApprovalReason, ApprovalRequest};
 use miumiu_core::permission::{
     agent_disposition, Disposition, EffectiveMode, ModeRow, Operation, OperationKind, RequestKind,
 };
@@ -166,6 +167,10 @@ impl<'a> Calls<'a> {
             answer(responder, &request.options, Verdict::Cancel);
             return Ok(());
         }
+        let command = match &request.subject {
+            Some(v2::RequestPermissionSubject::Command(cmd)) => Some(ApprovalBody::command(cmd.command.clone())),
+            _ => None,
+        };
         let update = match request.subject {
             Some(v2::RequestPermissionSubject::ToolCall(subject)) => subject.tool_call,
             Some(v2::RequestPermissionSubject::Command(command)) => {
@@ -214,8 +219,17 @@ impl<'a> Calls<'a> {
                 let paths = approval_paths(call, locations);
                 let asked = AskedApproval {
                     digest: digest(self.session, &id, call, &paths),
-                    kind: request_kind(call.kind()),
                     subject: identifies(call).then(|| subject(attempt, call, &paths)),
+                    request: ApprovalRequest {
+                        kind: request_kind(call.kind()),
+                        action: match shown(&call.title).trim() {
+                            "" => name(call.kind()),
+                            title => title.to_owned(),
+                        },
+                        body: command.or_else(|| input_value(call).map(|value| ApprovalBody::input(value.to_string()))),
+                        paths,
+                        reason: ApprovalReason::AgentRequest,
+                    },
                     id: request_id,
                     description,
                 };
@@ -407,19 +421,22 @@ fn subject(attempt: &Attempt<'_>, call: &Call, paths: &[PathBuf]) -> String {
 /// operation known only by its title, and perhaps its directory, could be
 /// any of them: "Run command" with no input would cover `rm -rf` too.
 fn identifies(call: &Call) -> bool {
-    let input = call.raw_input.as_ref().is_some_and(|input| match input {
-        Value::Null => false,
-        Value::Object(fields) => !fields.is_empty(),
-        Value::Array(items) => !items.is_empty(),
-        Value::String(text) => !text.trim().is_empty(),
-        Value::Bool(_) | Value::Number(_) => true,
-    });
     let by_paths = !call.locations.is_empty()
         && matches!(
             call.kind(),
             v2::ToolKind::Read | v2::ToolKind::Search | v2::ToolKind::Edit | v2::ToolKind::Delete | v2::ToolKind::Move
         );
-    input || by_paths
+    input_value(call).is_some() || by_paths
+}
+
+fn input_value(call: &Call) -> Option<&Value> {
+    call.raw_input.as_ref().filter(|input| match input {
+        Value::Null => false,
+        Value::Object(fields) => !fields.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Bool(_) | Value::Number(_) => true,
+    })
 }
 
 /// How the owner sees a request: its title, kind and paths.

@@ -1,7 +1,8 @@
 //! Immutable session facts. Only model-visible content is projected by render.
-use crate::{session::*, EffectClass};
+use crate::{permission::RequestKind, session::*, EffectClass};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Author {
@@ -191,12 +192,53 @@ impl ToolResult {
     }
 }
 
+pub const MAX_APPROVAL_BODY_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApprovalBody {
+    Command(String),
+    Input(String),
+}
+
+impl ApprovalBody {
+    pub fn command(text: impl Into<String>) -> Self {
+        Self::Command(Self::bounded(text.into()))
+    }
+
+    pub fn input(text: impl Into<String>) -> Self {
+        Self::Input(Self::bounded(text.into()))
+    }
+
+    fn bounded(mut text: String) -> String {
+        text.truncate(text.floor_char_boundary(MAX_APPROVAL_BODY_BYTES));
+        text
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApprovalReason {
+    Policy,
+    Reapproval,
+    AgentRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub kind: RequestKind,
+    pub action: String,
+    pub body: Option<ApprovalBody>,
+    pub paths: Vec<PathBuf>,
+    pub reason: ApprovalReason,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Ask {
     Approval {
         call: CallId,
         description: String,
         subject: Option<Digest>,
+        #[serde(default)]
+        request: Option<ApprovalRequest>,
     },
     Question {
         text: String,

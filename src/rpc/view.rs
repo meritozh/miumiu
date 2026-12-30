@@ -73,13 +73,47 @@ fn outcome(value: log::Outcome) -> wire::Outcome {
         log::Outcome::Faulted(msg) => wire::Outcome::Faulted(msg),
     }
 }
+fn approval(request: log::ApprovalRequest) -> wire::ApprovalRequest {
+    use miumiu_core::{
+        entry::{ApprovalBody, ApprovalReason},
+        permission::RequestKind,
+    };
+    wire::ApprovalRequest {
+        kind: match request.kind {
+            RequestKind::Command => wire::RequestKind::Command,
+            RequestKind::FileChange => wire::RequestKind::FileChange,
+            RequestKind::Permission => wire::RequestKind::Permission,
+        },
+        action: request.action,
+        body: request.body.map(|body| match body {
+            ApprovalBody::Command(text) => wire::ApprovalBody::Command(text),
+            ApprovalBody::Input(text) => wire::ApprovalBody::Input(text),
+        }),
+        paths: request
+            .paths
+            .into_iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect(),
+        reason: match request.reason {
+            ApprovalReason::Policy => wire::ApprovalReason::Policy,
+            ApprovalReason::Reapproval => wire::ApprovalReason::Reapproval,
+            ApprovalReason::AgentRequest => wire::ApprovalReason::AgentRequest,
+        },
+    }
+}
+
 fn ask(value: log::Ask) -> wire::Ask {
     match value {
         log::Ask::Approval {
-            call, description, ..
+            call,
+            description,
+            request,
+            subject,
         } => wire::Ask::Approval {
             call: call.0,
             description,
+            request: request.map(approval),
+            session_grant: subject.is_some(),
         },
         log::Ask::Question { text } => wire::Ask::Question { text },
         log::Ask::ConfirmEffect { call, claim } => wire::Ask::ConfirmEffect {

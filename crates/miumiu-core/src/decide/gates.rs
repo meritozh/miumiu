@@ -48,7 +48,10 @@ impl SessionState {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Approval {
     Proceed,
-    Ask(Digest),
+    Ask {
+        subject: Digest,
+        reason: ApprovalReason,
+    },
     Declined(Option<String>),
 }
 
@@ -111,7 +114,14 @@ impl SessionView {
         }
         let needs_consent = retry.is_some() || policy == Gate::Ask;
         Ok(if needs_consent && !root.state.grants.contains(&subject) {
-            Approval::Ask(subject)
+            Approval::Ask {
+                subject,
+                reason: if retry.is_some() {
+                    ApprovalReason::Reapproval
+                } else {
+                    ApprovalReason::Policy
+                },
+            }
         } else {
             Approval::Proceed
         })

@@ -5,8 +5,8 @@ use miumiu_core::{
     agents::NativeBinding,
     brief::Disclosure,
     decide::{ChangeSet, Completion},
-    entry::{Execution, Intent},
-    permission::{EffectiveMode, Reach, RequestKind},
+    entry::{ApprovalRequest, Execution, Intent},
+    permission::{EffectiveMode, Reach},
     session::{EffectKey, SessionSpec, ToolDefinition},
     tool::ToolEffectContract,
 };
@@ -192,7 +192,7 @@ pub struct ToolActivity {
 pub struct AskedApproval {
     pub id: String,
     pub digest: String,
-    pub kind: RequestKind,
+    pub request: ApprovalRequest,
     pub subject: Option<String>,
     pub description: String,
 }

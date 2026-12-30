@@ -5,8 +5,10 @@ use acp_core::schema as v2;
 use delegation::ended;
 use external::{answer, expert, peer};
 use miumiu_core::{
-    entry::{Ask, ExternalUpdate, Outcome, ResourceClaim, ToolResult},
-    permission::InteractionMode,
+    entry::{
+        ApprovalBody, ApprovalReason, Ask, ExternalUpdate, Outcome, ResourceClaim, ToolResult,
+    },
+    permission::{InteractionMode, RequestKind},
     session::BlobRef,
 };
 use results::{answers, purge, submit};
@@ -311,6 +313,41 @@ async fn an_agents_request_waits_for_the_owner_and_the_session_grant_answers_it_
             selected("option-1"),
             selected("option-1")
         ]
+    );
+    kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn command_approval_carries_the_command_and_working_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().canonicalize().unwrap();
+    let mut asking = Asking::about("run", v2::ToolKind::Execute, &[]);
+    asking.request = v2::CommandPermissionSubject::new("ls", cwd.clone()).into();
+    let (kernel, _) = start(&cwd, Script::answering([Prompted::Ask(vec![asking])]));
+    let id = kernel.open(expert(&cwd)).await.unwrap();
+    kernel
+        .submit(id, input("do it", WhenBusy::Reject))
+        .await
+        .unwrap();
+    let (gate, row) = control::approval(&mut kernel.inbox(None)).await;
+    let Ask::Approval {
+        request: Some(request),
+        ..
+    } = row.gate.ask
+    else {
+        panic!()
+    };
+    assert_eq!(request.kind, RequestKind::Command);
+    assert_eq!(request.reason, ApprovalReason::AgentRequest);
+    assert_eq!(request.body, Some(ApprovalBody::Command("ls".into())));
+    assert_eq!(request.paths, [cwd]);
+    kernel
+        .answer(gate, row.gate.revision, Answer::Accept)
+        .await
+        .unwrap();
+    ended(
+        &through_turn(&mut kernel.watch(id, None), 1).await,
+        Outcome::Completed,
     );
     kernel.shutdown().await.unwrap();
 }

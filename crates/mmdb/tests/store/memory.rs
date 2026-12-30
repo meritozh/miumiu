@@ -844,6 +844,7 @@ fn only_a_decline_with_owner_text_can_source_feedback() {
             &db,
             &mut chat,
             event(Event::Gate(Ask::Approval {
+                request: None,
                 call: intent().call,
                 description: "write".into(),
                 subject: None,

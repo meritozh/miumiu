@@ -10,8 +10,8 @@ use crate::{
 };
 use control::{approval, required};
 use miumiu_core::{
-    entry::{Actor, Ask, Outcome, ToolResult},
-    permission::{Asked, InteractionMode, RuntimeMode},
+    entry::{Actor, ApprovalBody, ApprovalReason, Ask, Outcome, ToolResult},
+    permission::{Asked, InteractionMode, RequestKind, RuntimeMode},
     FeatureScopeId,
 };
 use serde_json::json;
@@ -103,14 +103,31 @@ async fn an_approval_takes_each_decision() {
         Answer::Cancel,
     ] {
         let (gate, row) = approval(&mut inbox).await;
-        subject(
-            &row.gate.ask,
-            if answer == Answer::Cancel {
-                "write"
-            } else {
-                "shell"
-            },
-        );
+        let Ask::Approval {
+            request: Some(request),
+            ..
+        } = &row.gate.ask
+        else {
+            panic!()
+        };
+        assert_eq!(request.reason, ApprovalReason::Policy);
+        let (kind, tool, args) = if answer == Answer::Cancel {
+            (
+                RequestKind::FileChange,
+                "write",
+                json!({"path":"note.txt","content":"approved"}),
+            )
+        } else {
+            (
+                RequestKind::Command,
+                "shell",
+                json!({"command":"printf x >> log.txt"}),
+            )
+        };
+        assert_eq!(request.kind, kind);
+        assert_eq!(request.action, tool);
+        assert_eq!(request.body, Some(ApprovalBody::Input(args.to_string())));
+        subject(&row.gate.ask, tool);
         kernel
             .answer(gate, row.gate.revision, answer.clone())
             .await

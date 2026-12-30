@@ -234,11 +234,54 @@ pub enum Resolution {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RequestKind {
+    Command,
+    FileChange,
+    Permission,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalReason {
+    Policy,
+    Reapproval,
+    AgentRequest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "text", rename_all = "camelCase")]
+pub enum ApprovalBody {
+    Command(String),
+    Input(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub kind: RequestKind,
+    pub action: String,
+    pub body: Option<ApprovalBody>,
+    pub paths: Vec<String>,
+    pub reason: ApprovalReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Ask {
-    Approval { call: Uuid, description: String },
-    Question { text: String },
-    ConfirmEffect { call: Uuid, claim: String },
+    Approval {
+        call: Uuid,
+        description: String,
+        request: Option<ApprovalRequest>,
+        #[serde(rename = "sessionGrant")]
+        session_grant: bool,
+    },
+    Question {
+        text: String,
+    },
+    ConfirmEffect {
+        call: Uuid,
+        claim: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

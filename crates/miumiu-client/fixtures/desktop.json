@@ -151,7 +151,15 @@
           "ask": {
             "kind": "approval",
             "call": "01940101-0000-7000-8000-000000000004",
-            "description": "Write note.txt"
+            "description": "Write note.txt",
+            "request": {
+              "kind": "fileChange",
+              "action": "write_file",
+              "body": { "kind": "input", "text": "{\"path\":\"note.txt\"}" },
+              "paths": [],
+              "reason": "policy"
+            },
+            "sessionGrant": true
           }
         }
       ],
@@ -252,7 +260,15 @@
           "ask": {
             "kind": "approval",
             "call": "01940101-0000-7000-8000-000000000004",
-            "description": "Write note.txt"
+            "description": "Write note.txt",
+            "request": {
+              "kind": "fileChange",
+              "action": "write_file",
+              "body": { "kind": "input", "text": "{\"path\":\"note.txt\"}" },
+              "paths": [],
+              "reason": "policy"
+            },
+            "sessionGrant": true
           },
           "closed": false
         }

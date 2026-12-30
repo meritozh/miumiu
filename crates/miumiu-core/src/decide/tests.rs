@@ -217,6 +217,7 @@ fn gate_cas_accepts_one_compatible_answer_and_denial_blocks_dispatch() {
     commit(
         &mut view,
         event(Event::Gate(Ask::Approval {
+            request: None,
             call: call(1),
             description: "command".into(),
             subject: None,
@@ -280,6 +281,7 @@ fn stop_rejects_late_drafts_and_closes_approval_and_unstarted_calls_with_the_tur
     commit(
         &mut view,
         event(Event::Gate(Ask::Approval {
+            request: None,
             call: call(1),
             description: "change".into(),
             subject: Some([0; 32]),
@@ -522,6 +524,7 @@ fn restart_withdraws_queue_closes_approval_and_faults_only_after_five() {
         commit(
             &mut view,
             event(Event::Gate(Ask::Approval {
+                request: None,
                 call: call(21),
                 description: "write".into(),
                 subject: None,
@@ -636,6 +639,13 @@ fn absent_fences_overlapping_retries_across_argument_and_epoch_changes() {
     propose(&mut view, &[1, 2]);
     let mut retry = intent(2);
     retry.policy.boundary = [7; 32];
+    assert_eq!(
+        view.approval(&view, &retry, crate::permission::Gate::Ask),
+        Ok(Approval::Ask {
+            subject: retry.policy.subject(),
+            reason: ApprovalReason::Policy
+        })
+    );
     view.state.grants.insert(retry.policy.subject());
     commit(&mut view, event(Event::Intent(intent(1))));
     commit(&mut view, tool(1, Completion::EffectUnknown));
@@ -650,6 +660,13 @@ fn absent_fences_overlapping_retries_across_argument_and_epoch_changes() {
     retry.claim = Some(ResourceClaim::Workspace("/other".into()));
     assert!(decide(&view, event(Event::Intent(retry.clone())), &env()).is_ok());
     retry.claim = Some(ResourceClaim::Workspace("/project/sub".into()));
+    assert!(matches!(
+        view.approval(&view, &retry, crate::permission::Gate::Allow),
+        Ok(Approval::Ask {
+            reason: ApprovalReason::Reapproval,
+            ..
+        })
+    ));
     assert_eq!(
         decide(&view, event(Event::Intent(retry.clone())), &env()),
         Err(Rejection::Denied)
@@ -718,6 +735,7 @@ fn approval_gate(view: &mut SessionView, n: u128, subject: Option<Digest>) -> Ga
             turn: view.active().unwrap().id,
             revision: 1,
             ask: Ask::Approval {
+                request: None,
                 call: call(n),
                 description: "edit".into(),
                 subject,
@@ -854,4 +872,23 @@ fn child_grant_updates_each_affected_session_once_and_stays_in_its_tree() {
         assert_eq!(change.entries[0].seq, view.state.seq + 1);
         assert_eq!(change.gates[&gate].answer, Some(answer));
     }
+}
+
+#[test]
+fn legacy_approvals_have_no_details() {
+    let legacy =
+        serde_json::json!({"Approval":{"call":call(1),"description":"edit","subject":null}});
+    assert!(matches!(
+        serde_json::from_value::<Ask>(legacy).unwrap(),
+        Ask::Approval { request: None, .. }
+    ));
+}
+
+#[test]
+fn approval_body_stops_before_a_split_character() {
+    let prefix = "x".repeat(MAX_APPROVAL_BODY_BYTES - 1);
+    assert_eq!(
+        ApprovalBody::command(format!("{prefix}好")),
+        ApprovalBody::Command(prefix)
+    );
 }

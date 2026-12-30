@@ -2,7 +2,8 @@
 //! wake it. The worker requests a fresh dispatch through the same actor.
 use super::*;
 use miumiu_core::decide::Approval as Decision;
-use miumiu_core::permission::{approval_expiry, builtin_gate, Gate};
+use miumiu_core::entry::{ApprovalBody, ApprovalRequest};
+use miumiu_core::permission::{approval_expiry, builtin_gate, Gate, RequestKind};
 use std::collections::BTreeSet;
 use std::time::Duration;
 
@@ -57,9 +58,10 @@ impl Tree {
         if answer.is_closed() || session.tasks.token().is_cancelled() {
             return Err(Rejection::StaleGate.into());
         }
-        let subject = ask.subject.as_deref().map(|value| {
-            *blake3::keyed_hash(&intent.policy.boundary, value.as_bytes()).as_bytes()
-        });
+        let subject = ask
+            .subject
+            .as_deref()
+            .map(|value| *blake3::keyed_hash(&intent.policy.boundary, value.as_bytes()).as_bytes());
         if subject.is_some_and(|key| self.sessions[&self.root].view.state.grants.contains(&key)) {
             let event = Event::External(miumiu_core::entry::ExternalUpdate::Decided {
                 id: ask.id,
@@ -81,6 +83,7 @@ impl Tree {
             call: intent.call,
             description: ask.description,
             subject,
+            request: Some(ask.request),
         };
         self.sessions
             .get_mut(&id)
@@ -112,10 +115,19 @@ impl Tree {
         {
             Decision::Proceed => {}
             Decision::Declined(reason) => return Ok(Next::Declined(reason)),
-            Decision::Ask(subject) => {
+            Decision::Ask { subject, reason } => {
+                let policy = &dispatch.intent.policy;
+                let arguments = dispatch.arguments.to_string();
                 let ask = Ask::Approval {
                     call,
-                    description: format!("{} {}", dispatch.intent.policy.tool, dispatch.arguments),
+                    description: format!("{} {}", policy.tool, arguments),
+                    request: Some(ApprovalRequest {
+                        kind: RequestKind::of_builtin(policy.execution, dispatch.effect.approval),
+                        action: policy.tool.clone(),
+                        body: Some(ApprovalBody::input(arguments)),
+                        paths: Vec::new(),
+                        reason,
+                    }),
                     subject: Some(subject),
                 };
                 let wake = self.sessions.get_mut(&id).unwrap().ask(turn, ask).await?;
@@ -144,10 +156,17 @@ impl Tree {
         match session.view.approval(&root.view, &intent, Gate::Allow)? {
             Decision::Proceed => {}
             Decision::Declined(_) => return Err(Rejection::Denied.into()),
-            Decision::Ask(subject) => {
+            Decision::Ask { subject, reason } => {
                 let ask = Ask::Approval {
                     call: intent.call,
                     description: format!("{} {}", intent.policy.tool, input.prompt),
+                    request: Some(ApprovalRequest {
+                        kind: RequestKind::Permission,
+                        action: intent.policy.tool,
+                        body: Some(ApprovalBody::input(input.prompt)),
+                        paths: Vec::new(),
+                        reason,
+                    }),
                     subject: Some(subject),
                 };
                 return self
@@ -172,7 +191,12 @@ impl Tree {
         Ok(None)
     }
 
-    pub(super) async fn commit_dispatch(&mut self, id: SessionId, turn: Turn, event: Event) -> Result<()> {
+    pub(super) async fn commit_dispatch(
+        &mut self,
+        id: SessionId,
+        turn: Turn,
+        event: Event,
+    ) -> Result<()> {
         let change = miumiu_core::decide::decide_in_tree(
             &self.sessions[&id].view,
             &self.sessions[&self.root].view,

@@ -836,3 +836,21 @@ async fn oversized_reply_and_terminal_error_preserve_ids_and_framing() {
         }
     ));
 }
+
+#[test]
+fn approval_details_round_trip_with_both_grant_scopes() {
+    for session_grant in [false, true] {
+        round_trip(Ask::Approval {
+            call: Uuid::nil(),
+            description: "Run".into(),
+            request: Some(ApprovalRequest {
+                kind: RequestKind::Command,
+                action: "shell".into(),
+                body: Some(ApprovalBody::Command("ls".into())),
+                paths: vec!["/work".into()],
+                reason: ApprovalReason::AgentRequest,
+            }),
+            session_grant,
+        });
+    }
+}

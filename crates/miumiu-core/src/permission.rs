@@ -4,7 +4,7 @@
 //! may not run (`exposes`). An agent outside the daemon asks for each
 //! operation it means to make, and `agent_disposition` answers it.
 use crate::{
-    profiles,
+    entry::Execution, profiles,
     tool::{ApprovalClass, ToolEffectContract},
     EffectClass, FeatureSnapshot,
 };
@@ -18,6 +18,16 @@ pub enum RequestKind {
     Command,
     FileChange,
     Permission,
+}
+
+impl RequestKind {
+    pub fn of_builtin(execution: Execution, class: ApprovalClass) -> Self {
+        match (execution, class) {
+            (_, ApprovalClass::WorkspaceEdit) => Self::FileChange,
+            (Execution::Shell, _) => Self::Command,
+            _ => Self::Permission,
+        }
+    }
 }
 
 /// How far an attempt may act without asking, from asking before every

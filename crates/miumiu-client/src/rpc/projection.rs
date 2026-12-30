@@ -156,6 +156,27 @@ pub(super) fn entry(e: Entry) -> Reply<view::Entry> {
     })
 }
 
+fn approval(request: ApprovalRequest) -> view::ApprovalRequest {
+    view::ApprovalRequest {
+        kind: match request.kind {
+            RequestKind::Command => view::RequestKind::Command,
+            RequestKind::FileChange => view::RequestKind::FileChange,
+            RequestKind::Permission => view::RequestKind::Permission,
+        },
+        action: request.action,
+        body: request.body.map(|body| match body {
+            ApprovalBody::Command(text) => view::ApprovalBody::Command(text),
+            ApprovalBody::Input(text) => view::ApprovalBody::Input(text),
+        }),
+        paths: request.paths,
+        reason: match request.reason {
+            ApprovalReason::Policy => view::ApprovalReason::Policy,
+            ApprovalReason::Reapproval => view::ApprovalReason::Reapproval,
+            ApprovalReason::AgentRequest => view::ApprovalReason::AgentRequest,
+        },
+    }
+}
+
 pub(super) fn gate(g: Gate) -> view::Gate {
     view::Gate {
         id: g.id,
@@ -165,7 +186,17 @@ pub(super) fn gate(g: Gate) -> view::Gate {
         revision: g.revision,
         closed: g.closed,
         ask: match g.ask {
-            Ask::Approval { call, description } => view::Ask::Approval { call, description },
+            Ask::Approval {
+                call,
+                description,
+                request,
+                session_grant,
+            } => view::Ask::Approval {
+                call,
+                description,
+                request: request.map(approval),
+                session_grant,
+            },
             Ask::Question { text } => view::Ask::Question { text },
             Ask::ConfirmEffect { call, claim } => view::Ask::ConfirmEffect { call, claim },
         },

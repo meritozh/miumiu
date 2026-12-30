@@ -281,6 +281,27 @@ pub fn session_event(frame: wire::SessionFrame) -> Reply<StreamEvent> {
     }))
 }
 
+fn approval(request: wire::ApprovalRequest) -> ApprovalRequest {
+    ApprovalRequest {
+        kind: match request.kind {
+            wire::RequestKind::Command => RequestKind::Command,
+            wire::RequestKind::FileChange => RequestKind::FileChange,
+            wire::RequestKind::Permission => RequestKind::Permission,
+        },
+        action: request.action,
+        body: request.body.map(|body| match body {
+            wire::ApprovalBody::Command(text) => ApprovalBody::Command(text),
+            wire::ApprovalBody::Input(text) => ApprovalBody::Input(text),
+        }),
+        paths: request.paths,
+        reason: match request.reason {
+            wire::ApprovalReason::Policy => ApprovalReason::Policy,
+            wire::ApprovalReason::Reapproval => ApprovalReason::Reapproval,
+            wire::ApprovalReason::AgentRequest => ApprovalReason::AgentRequest,
+        },
+    }
+}
+
 pub fn inbox_event(frame: wire::InboxFrame) -> StreamEvent {
     let gates = frame
         .data
@@ -294,7 +315,17 @@ pub fn inbox_event(frame: wire::InboxFrame) -> StreamEvent {
             revision: g.revision,
             closed: g.closed,
             ask: match g.ask {
-                wire::Ask::Approval { call, description } => Ask::Approval { call, description },
+                wire::Ask::Approval {
+                    call,
+                    description,
+                    request,
+                    session_grant,
+                } => Ask::Approval {
+                    call,
+                    description,
+                    request: request.map(approval),
+                    session_grant,
+                },
                 wire::Ask::Question { text } => Ask::Question { text },
                 wire::Ask::ConfirmEffect { call, claim } => Ask::ConfirmEffect { call, claim },
             },
