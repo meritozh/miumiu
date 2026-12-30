@@ -76,12 +76,21 @@ type ModelItem =
   | { kind: "reasoning"; summary: string[] }
   | { kind: "toolCall"; call: string; name: string };
 
+export interface Usage {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  totalTokens: number | null;
+  cachedInputTokens: number | null;
+  cacheWriteTokens: number | null;
+  reasoningTokens: number | null;
+}
+
 export type Entry = { seq: number; turn: number; atMs: number } & (
   | { kind: "input"; receiptId: string; parts: Part[] }
-  | { kind: "model"; items: ModelItem[] }
+  | { kind: "model"; items: ModelItem[]; usage: Usage }
   | { kind: "intent"; call: string; tool: string; target: string }
   | { kind: "outcome"; call: string; status: string; text: string; blob: string | null }
-  | { kind: "turnEnd"; outcome: Outcome }
+  | { kind: "turnEnd"; outcome: Outcome; usage: Usage }
   | { kind: "child"; brief: string }
   | { kind: "childEnd"; summary: string; artifacts: string[] }
   | { kind: "compaction"; summary: string }
