@@ -224,7 +224,9 @@ impl Kernel {
             memory_visible_from,
             session_root: id,
             kind: SessionKind::Chat,
-            disclose_memory: open.disclose_memory && matches!(open.agent, AgentRef::Builtin { .. }),
+            disclose_memory: open.disclose_memory
+                && matches!(open.agent, AgentRef::Builtin { .. })
+                && open.features.contains_feature_id(KNOWLEDGE_MEMORY),
             agent: open.agent,
             project: open.project,
             cwd: open.cwd,
