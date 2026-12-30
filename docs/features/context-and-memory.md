@@ -11,6 +11,8 @@
 | Observed | 蒸馏仅引用你的输入 |
 | Inferred | 蒸馏引用了工具结果，或模型调用了 `remember` |
 
+后台蒸馏要求模型用你的主要语言撰写记忆提议，并按每条来源消息的本地时间将“明天”等相对时间换算为明确日期（见 `src/memory/distill.rs`）。
+
 分类为 Personal（个人）、Feedback（纠正与做法）、Project（项目约定）、Knowledge（知识）。作用域可以是全局或指定项目，Project 必须选择项目。分级与范围规则见 `crates/miumiu-core/src/alignment.rs`，写入校验见 `crates/mmdb/src/store/memory.rs`。
 
 ## 模型何时能看到
