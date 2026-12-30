@@ -337,20 +337,34 @@ async fn a_session_grant_covers_no_command_that_does_not_say_what_it_runs() {
     );
     let (kernel, agent) = start(dir.path(), script);
     let id = kernel.open(expert(dir.path())).await.unwrap();
-    let mut subjects = std::collections::BTreeSet::new();
-    for (i, decision) in [
-        Answer::AcceptForSession,
-        Answer::Decline,
-        Answer::AcceptForSession,
-        Answer::AcceptForSession,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (key, text) = decide(&kernel, &agent, id, i as u64 + 1, decision).await;
-        assert!(text.contains("Run command"));
-        assert!(subjects.insert(key));
+    for (turn, decision) in [
+        (1, Answer::Accept),
+        (2, Answer::Decline),
+        (3, Answer::Accept),
+    ] {
+        kernel
+            .submit(id, input("do it", WhenBusy::Reject))
+            .await
+            .unwrap();
+        let (gate, row) = control::approval(&mut kernel.inbox(None)).await;
+        assert!(matches!(row.gate.ask, Ask::Approval { subject: None, .. }));
+        assert!(matches!(
+            kernel
+                .answer(gate, row.gate.revision, Answer::AcceptForSession)
+                .await,
+            Err(Error::Rejected(Rejection::InvalidAnswer))
+        ));
+        kernel
+            .answer(gate, row.gate.revision, decision)
+            .await
+            .unwrap();
+        ended(
+            &through_turn(&mut kernel.watch(id, None), turn).await,
+            Outcome::Completed,
+        );
     }
+    let (_, text) = decide(&kernel, &agent, id, 4, Answer::AcceptForSession).await;
+    assert!(text.contains("Run command"));
     granted(&submit(&kernel, id, "again", 5).await);
     assert_eq!(
         agent.seen.lock().unwrap().permissions,

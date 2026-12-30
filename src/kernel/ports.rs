@@ -193,7 +193,7 @@ pub struct AskedApproval {
     pub id: String,
     pub digest: String,
     pub kind: RequestKind,
-    pub subject: String,
+    pub subject: Option<String>,
     pub description: String,
 }
 

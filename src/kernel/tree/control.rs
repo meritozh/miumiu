@@ -57,14 +57,10 @@ impl Tree {
         if answer.is_closed() || session.tasks.token().is_cancelled() {
             return Err(Rejection::StaleGate.into());
         }
-        let subject =
-            *blake3::keyed_hash(&intent.policy.boundary, ask.subject.as_bytes()).as_bytes();
-        if self.sessions[&self.root]
-            .view
-            .state
-            .grants
-            .contains(&subject)
-        {
+        let subject = ask.subject.as_deref().map(|value| {
+            *blake3::keyed_hash(&intent.policy.boundary, value.as_bytes()).as_bytes()
+        });
+        if subject.is_some_and(|key| self.sessions[&self.root].view.state.grants.contains(&key)) {
             let event = Event::External(miumiu_core::entry::ExternalUpdate::Decided {
                 id: ask.id,
                 description: ask.description,
@@ -84,7 +80,7 @@ impl Tree {
         let gate = Ask::Approval {
             call: intent.call,
             description: ask.description,
-            subject: Some(subject),
+            subject,
         };
         self.sessions
             .get_mut(&id)

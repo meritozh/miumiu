@@ -215,7 +215,7 @@ impl<'a> Calls<'a> {
                 let asked = AskedApproval {
                     digest: digest(self.session, &id, call, &paths),
                     kind: request_kind(call.kind()),
-                    subject: subject(attempt, &request_id, call, &paths),
+                    subject: identifies(call).then(|| subject(attempt, call, &paths)),
                     id: request_id,
                     description,
                 };
@@ -390,16 +390,9 @@ fn digest(session: &v2::SessionId, id: &v2::ToolCallId, call: &Call, paths: &[Pa
 /// for the session matches the same request again: the agent, the kind, the
 /// workspace it runs in, the paths, the input and the title, but neither the
 /// session nor the call. Consent in one workspace does not cover the
-/// same command in a different workspace (§3.3). A request
-/// that does not say what it acts on is about itself alone, by the attempt
-/// and the id the host gave the request (`request`), never by the agent's
-/// id for the call, which a later turn of the session may reuse: the
-/// owner's acceptance for the session then covers no other request.
-fn subject(attempt: &Attempt<'_>, request: &str, call: &Call, paths: &[PathBuf]) -> String {
-    let fact = match identifies(call) {
-        true => json!([attempt.cwd, paths, call.raw_input, call.title]),
-        false => json!(["itself", attempt.attempt_id, request]),
-    };
+/// same command in a different workspace (§3.3).
+fn subject(attempt: &Attempt<'_>, call: &Call, paths: &[PathBuf]) -> String {
+    let fact = json!([attempt.cwd, paths, call.raw_input, call.title]);
     format!(
         "{}:{}:{}",
         attempt.agent,

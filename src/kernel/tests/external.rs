@@ -170,7 +170,8 @@ async fn losing_the_insertion_commit_never_replays_a_writable_prompt() {
 #[tokio::test]
 async fn external_requests_need_a_live_verdict_and_widening_is_quarantined() {
     let dir = tempfile::tempdir().unwrap();
-    let ask = Asking::about("shell", v2::ToolKind::Execute, &[]);
+    let mut ask = Asking::about("shell", v2::ToolKind::Execute, &[]);
+    ask.request = v2::CommandPermissionSubject::new("ls", dir.path().to_owned()).into();
     let (drivers, agent) = peer(
         dir.path(),
         Script::answering([Prompted::Ask(vec![ask]), Prompted::Widen("auto")]),

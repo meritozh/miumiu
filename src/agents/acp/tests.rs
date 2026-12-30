@@ -185,7 +185,7 @@ impl Rig {
                     Observed::ContextUsage { used, size } => format!("context {used}/{size}"),
                     Observed::Decided { id, allowed, .. } => format!("{} {id}", if allowed { "allowed" } else { "refused" }),
                     Observed::Permission { ask: request, answer } => {
-                        let line = format!("asked {:?} {} subject {}", request.kind, request.description, request.subject);
+                        let line = format!("asked {:?} {} subject {}", request.kind, request.description, request.subject.as_deref().unwrap_or("one-time"));
                         match (stopping, verdicts.next()) {
                             (Stopping::OnceAsked, _) => {
                                 stop.cancel();
