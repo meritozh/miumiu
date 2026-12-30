@@ -3,6 +3,10 @@ use crate::tools::confinement::Access;
 use crate::tools::process::{Invocation, Program};
 use crate::tools::sandbox::Sandbox;
 use crate::tools::types::{NoToolEffect, Tool, ToolEffectContract, ToolHandler, ToolInvocationContext};
+use miumiu_core::capabilities::{
+    CatalogListing, RejectedSkill, ScriptRow, ScriptState, SkillRow, SkillsCapability, ToolState,
+    ToolTable,
+};
 use miumiu_core::profiles::{FeatureId, EXTENSION_SKILLS};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -135,23 +139,118 @@ fn parse_loose_frontmatter(raw: &str) -> (LooseSkillFrontmatter, &str) {
 
 const SKILL_READ_NAME: &str = "skill_read";
 
-pub(crate) fn guidance(packages: &[SkillPackage]) -> String {
-    const BUDGET_BYTES: usize = 4096;
-    let mut text = format!("Available skills. Call {SKILL_READ_NAME}(name) for instructions before use.");
-    for package in packages {
-        let description = package.description.split_whitespace().collect::<Vec<_>>().join(" ");
-        let entry = format!("\n- {}: {}", package.name, description);
-        let remaining = BUDGET_BYTES - text.len();
-        if entry.len() > remaining {
+/// The catalog and the registered handlers come from one load at startup.
+#[derive(Default)]
+pub struct SkillCatalog {
+    pub(crate) packages: Vec<SkillPackage>,
+    diagnostics: Vec<SkillLoadDiagnostic>,
+    confines_processes: bool,
+}
+
+impl SkillCatalog {
+    pub(crate) fn new(report: SkillLoadReport, confines_processes: bool) -> Self {
+        Self {
+            packages: report.packages,
+            diagnostics: report.diagnostics,
+            confines_processes,
+        }
+    }
+
+    /// Stop at the first entry that does not fit, even when a later one is shorter.
+    fn listing(&self) -> (String, Vec<CatalogListing>) {
+        const BUDGET_BYTES: usize = 4096;
+        let mut text =
+            format!("Available skills. Call {SKILL_READ_NAME}(name) for instructions before use.");
+        let mut states = vec![CatalogListing::Omitted; self.packages.len()];
+        for (package, state) in self.packages.iter().zip(&mut states) {
+            let description = package
+                .description
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let entry = format!("\n- {}: {}", package.name, description);
+            let remaining = BUDGET_BYTES - text.len();
+            if entry.len() <= remaining {
+                text.push_str(&entry);
+                *state = CatalogListing::Listed;
+                continue;
+            }
             if remaining >= package.name.len() + 8 {
                 text.push_str(&entry[..entry.floor_char_boundary(remaining - 3)]);
                 text.push('…');
+                *state = CatalogListing::Truncated;
             }
             break;
         }
-        text.push_str(&entry);
+        (text, states)
     }
-    text
+
+    pub(crate) fn guidance(&self) -> String {
+        self.listing().0
+    }
+
+    pub fn capabilities(&self, table: &mut ToolTable, granted: bool) -> SkillsCapability {
+        let instructions = if granted {
+            table.take(SKILL_READ_NAME)
+        } else {
+            ToolState::Ungranted
+        };
+        let skills = self
+            .packages
+            .iter()
+            .zip(self.listing().1)
+            .map(|(package, catalog)| SkillRow {
+                name: package.name.clone(),
+                source: package.root_path.clone(),
+                described: !package.description.trim().is_empty(),
+                catalog,
+                scripts: package
+                    .scripts
+                    .iter()
+                    .map(|script| ScriptRow {
+                        name: script.name.clone(),
+                        state: self.script_state(package, script, table, granted),
+                    })
+                    .collect(),
+            })
+            .collect();
+        let rejected = self
+            .diagnostics
+            .iter()
+            .map(|diagnostic| RejectedSkill {
+                source: diagnostic.path.clone(),
+                reason: diagnostic.error.clone(),
+            })
+            .collect();
+        SkillsCapability {
+            instructions,
+            skills,
+            rejected,
+        }
+    }
+
+    fn script_state(
+        &self,
+        package: &SkillPackage,
+        script: &SkillScript,
+        table: &mut ToolTable,
+        granted: bool,
+    ) -> ScriptState {
+        if !script.executable {
+            return ScriptState::NotExecutable;
+        }
+        if !granted {
+            return ScriptState::Tool(ToolState::Ungranted);
+        }
+        if !self.confines_processes {
+            return ScriptState::Unconfined;
+        }
+        ScriptState::Tool(table.take(&script_tool_name(package, script)))
+    }
+}
+
+fn script_tool_name(package: &SkillPackage, script: &SkillScript) -> String {
+    crate::tools::registry::extension_tool_name("skill", &[&package.id, &script.name])
 }
 
 pub(crate) struct SkillRead(BTreeMap<String, String>);
@@ -230,10 +329,8 @@ pub fn script_tools(packages: &[SkillPackage], sandbox: &Arc<Sandbox>) -> Vec<To
     let mut registrations = Vec::new();
     for package in packages {
         for script in package.scripts.iter().filter(|script| script.executable) {
-            let tool_name =
-                crate::tools::registry::extension_tool_name("skill", &[&package.id, &script.name]);
             registrations.push(Tool {
-                name: tool_name,
+                name: script_tool_name(package, script),
                 description: format!("Run skill script {} from {}", script.name, package.name),
                 input_schema: serde_json::json!({
                     "type": "object",
@@ -322,6 +419,41 @@ impl ToolHandler for SkillScriptHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_keeps_the_prompt_budget_and_distinguishes_script_restrictions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("scripts")).unwrap();
+        let script = root.join("scripts/run.sh");
+        std::fs::write(&script, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let description = "界".repeat(1500);
+        std::fs::write(
+            root.join("SKILL.md"),
+            format!("---\nname: Demo\ndescription: {description}\n---\nprivate body"),
+        )
+        .unwrap();
+        let report = load_skill_roots(&[root.display().to_string()]);
+        let catalog = SkillCatalog::new(report, false);
+        let prefix =
+            "Available skills. Call skill_read(name) for instructions before use.\n- Demo: ";
+        let expected = format!("{prefix}{}…", "界".repeat((4096 - prefix.len() - 3) / 3));
+        assert_eq!(catalog.guidance(), expected);
+
+        let mode = Default::default();
+        let mut table = ToolTable::classify(&[], Some(&[]), &mode, &mode);
+        let granted = catalog.capabilities(&mut table, true);
+        assert_eq!(granted.skills[0].catalog, CatalogListing::Truncated);
+        assert_eq!(granted.skills[0].scripts[0].state, ScriptState::Unconfined);
+        let restricted = catalog.capabilities(&mut table, false);
+        assert_eq!(restricted.instructions, ToolState::Ungranted);
+        assert_eq!(
+            restricted.skills[0].scripts[0].state,
+            ScriptState::Tool(ToolState::Ungranted)
+        );
+    }
 
     #[test]
     fn skill_files_are_bounded_and_names_are_unambiguous() {

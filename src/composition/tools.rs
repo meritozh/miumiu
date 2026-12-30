@@ -1,6 +1,6 @@
 //! Build the kernel's tool host and the skill catalog used by its prompt.
 use crate::{
-    skills::{self, SkillLoadReport},
+    skills::{self, SkillCatalog},
     tools::{
         host::SessionToolHost, implementations::search_tools::search_tools, registry::ToolRegistry,
         sandbox::Sandbox,
@@ -14,14 +14,17 @@ pub fn session_tools(
     registry: Arc<ToolRegistry>,
     policy: Arc<Sandbox>,
     skill_roots: &[String],
-) -> anyhow::Result<(SessionToolHost, SkillLoadReport)> {
-    let (skills, instructions) = skills::load_with_instructions(skill_roots);
+) -> anyhow::Result<(SessionToolHost, SkillCatalog)> {
+    let (report, instructions) = skills::load_with_instructions(skill_roots);
+    super::host::report_diagnostics(&report);
+    let confines_processes = policy.confines_processes();
+    let skills = SkillCatalog::new(report, confines_processes);
     let mut shared = search_tools();
     if !skills.packages.is_empty() {
         shared.push(instructions.tool());
         // Scripts run inside their package with the shared confinement
         // policy. Only file and shell handlers take the session workspace.
-        if policy.confines_processes() {
+        if confines_processes {
             shared.extend(skills::script_tools(&skills.packages, &policy));
         }
     }

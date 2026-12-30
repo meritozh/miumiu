@@ -124,8 +124,8 @@ impl PromptRuntime {
         )
     }
 
-    pub(crate) fn register_skills(&self, packages: &[crate::skills::SkillPackage]) -> anyhow::Result<()> {
-        let guidance = crate::skills::guidance(packages);
+    pub(crate) fn register_skills(&self, skills: &crate::skills::SkillCatalog) -> anyhow::Result<()> {
+        let guidance = skills.guidance();
         self.add(
             "feature/skills",
             25,

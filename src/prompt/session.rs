@@ -1,7 +1,7 @@
 //! Stable inputs to a builtin session head. Time and other turn-specific
 //! context belong in entries. The owner card is a separate head field.
 use super::{PromptRequest, PromptRuntime, PromptTarget, MEMORY_PROMPT_GUIDANCE};
-use crate::skills::SkillPackage;
+use crate::skills::SkillCatalog;
 use miumiu_core::workspace::ProjectRecord;
 use miumiu_core::profiles::{FeatureId, FeatureSnapshot, KNOWLEDGE_MEMORY};
 use std::path::Path;
@@ -9,11 +9,11 @@ use std::path::Path;
 pub struct SessionPrompts(PromptRuntime);
 
 impl SessionPrompts {
-    pub fn new(orders: &[serde_json::Value], skills: &[SkillPackage]) -> anyhow::Result<Self> {
+    pub fn new(orders: &[serde_json::Value], skills: &SkillCatalog) -> anyhow::Result<Self> {
         let prompts = PromptRuntime::new();
         prompts.register_base(orders)?;
         prompts.register_project(PromptTarget::System)?;
-        if !skills.is_empty() {
+        if !skills.packages.is_empty() {
             prompts.register_skills(skills)?;
         }
         prompts.add(
@@ -57,8 +57,9 @@ mod tests {
             "---\nname: Demo\ndescription: Check citations\n---\nprivate body",
         )
         .unwrap();
-        let skills = crate::skills::load_skill_roots(&[tmp.path().display().to_string()]);
-        let prompts = SessionPrompts::new(&[json!("Be precise")], &skills.packages).unwrap();
+        let report = crate::skills::load_skill_roots(&[tmp.path().display().to_string()]);
+        let skills = SkillCatalog::new(report, false);
+        let prompts = SessionPrompts::new(&[json!("Be precise")], &skills).unwrap();
         let mut project = ProjectRecord {
             id: "demo".into(),
             name: "Example".into(),
@@ -91,7 +92,7 @@ mod tests {
         for omitted in ["web_search", "Demo", "skill_read", "call recall", "recalled memories"] {
             assert!(!limited.contains(omitted));
         }
-        let empty = SessionPrompts::new(&[], &[])
+        let empty = SessionPrompts::new(&[], &SkillCatalog::default())
             .unwrap()
             .system(&full, cwd, None);
         assert!(!empty.contains("skill_read") && !empty.contains("Project:"));

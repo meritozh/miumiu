@@ -46,7 +46,7 @@ pub struct Composition {
     sandbox: Arc<Sandbox>,
     features: FeatureSnapshot,
     prompts: SessionPrompts,
-    skills: Vec<crate::skills::SkillPackage>,
+    skills: crate::skills::SkillCatalog,
     mcp: McpRuntimeServices,
 }
 
@@ -81,8 +81,7 @@ impl Composition {
         let tools = Arc::new(ToolRegistry::new());
         let roots = host::skill_roots(paths, &config);
         let (tool_host, skills) = session_tools(tools.clone(), sandbox.clone(), &roots)?;
-        host::report_diagnostics(&skills);
-        let prompts = SessionPrompts::new(&config.standing_orders, &skills.packages)?;
+        let prompts = SessionPrompts::new(&config.standing_orders, &skills)?;
         let drivers = bindings(&config, &features, &sandbox, &router, tool_host, alignment);
         #[cfg(test)]
         let drivers = {
@@ -112,7 +111,7 @@ impl Composition {
             sandbox,
             features,
             prompts,
-            skills: skills.packages,
+            skills,
             mcp,
         };
         app.start_background(tools, upkeep);
@@ -168,7 +167,7 @@ impl Composition {
     }
 
     pub fn skills(&self) -> &[crate::skills::SkillPackage] {
-        &self.skills
+        &self.skills.packages
     }
 
     pub async fn mcp_status(&self) -> Vec<crate::mcp::client::McpConnectionStatus> {
