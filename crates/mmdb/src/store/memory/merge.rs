@@ -5,15 +5,15 @@ use super::*;
 impl ReadView {
     /// Read the members and their current validity from one snapshot.
     pub fn merge_basis(&self, memory: &Memory) -> Result<Vec<(Memory, bool)>> {
-        memory
-            .merges
-            .iter()
-            .map(|basis| {
-                let member = self.memory(basis.id)?.ok_or(StoreError::Gone)?;
-                let current = basis.holds(&member);
-                Ok((member, current))
-            })
-            .collect()
+        let mut basis = Vec::with_capacity(memory.merges.len());
+        for member_ref in &memory.merges {
+            let Some(member) = self.memory(member_ref.id)? else {
+                continue;
+            };
+            let current = member_ref.holds(&member);
+            basis.push((member, current));
+        }
+        Ok(basis)
     }
 }
 
@@ -29,7 +29,9 @@ impl Writer<'_> {
             &BTreeSet::new(),
             &mut self.events,
         )?;
-        self.storage.fence_merge(tx, &restored);
+        if !restored.is_empty() {
+            self.storage.fence_merge(tx, &restored);
+        }
         self.forget(tx, fact, Why::Unmerged)
     }
 

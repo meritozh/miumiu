@@ -369,10 +369,21 @@ impl Store {
             Mutation::ClearDistilled => {
                 let mut count = 0;
                 for row in storage.engine.read_tx().iter(&spaces.facts) {
-                    let fact: Fact = decode(&row.value()?)?;
-                    if fact.item.tier.owner().is_none() && !fact.item.forgotten {
-                        write.forget(&mut tx, fact, Why::Cleared)?;
-                        count += 1;
+                    let mut fact: Fact = decode(&row.value()?)?;
+                    if fact.item.tier.owner().is_none() {
+                        if !fact.item.forgotten {
+                            write.forget(&mut tx, fact, Why::Cleared)?;
+                            count += 1;
+                        } else if fact.superseded_by.is_some() {
+                            // Cleared unconfirmed suggestions stay retired so a
+                            // later purge or undo cannot revive them.
+                            fact.superseded_by = None;
+                            tx.insert(
+                                &spaces.facts,
+                                fact.item.id.as_bytes(),
+                                serde_json::to_vec(&fact)?,
+                            );
+                        }
                     }
                 }
                 Applied::Count(count)

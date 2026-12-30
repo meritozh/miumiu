@@ -50,7 +50,20 @@ impl Storage {
             let id = ordered_id(&row.key()?)?;
             let fact: Fact = get(tx, &self.spaces.facts, id.as_bytes())?
                 .ok_or(StoreError::Corrupt("missing review memory"))?;
-            if fact.item.merges.iter().any(|basis| ids.contains(&basis.id)) {
+            if fact.item.merges.is_empty()
+                || !fact.item.merges.iter().any(|basis| ids.contains(&basis.id))
+            {
+                continue;
+            }
+            let mut active = true;
+            for basis in &fact.item.merges {
+                let member: Option<Fact> = get(tx, &self.spaces.facts, basis.id.as_bytes())?;
+                if !member.is_some_and(|m| basis.holds(&m.item)) {
+                    active = false;
+                    break;
+                }
+            }
+            if active {
                 return Ok(true);
             }
         }

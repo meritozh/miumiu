@@ -594,3 +594,48 @@ fn a_forgotten_confirmed_merge_cannot_be_undone() {
     ));
     assert!(item(&db, a.id).forgotten);
 }
+
+#[test]
+fn clearing_suggestions_prevents_purge_or_undo_from_reviving_archived_proposals() {
+    for use_undo in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Store::create(dir.path().join("db")).unwrap();
+        let owner_fact = save(&db, 1, add(Personal, "owner survivor"));
+        let proposal = one(&db, &settled(&db, 1), source(Personal, "cleared proposal", vec![1]));
+        let round = settled(&db, 2);
+        let merged = one(&db, &round, merge(&[&owner_fact, &proposal], "combined"));
+        let merged = save(&db, 2, confirm(&merged));
+        db.commit_memory(&Mutation::ClearDistilled, 50).unwrap();
+        if use_undo {
+            save(&db, 3, unmerge(&merged));
+        } else {
+            db.purge(&[(sid(2), round.state.version)]).unwrap();
+        }
+        let view = db.snapshot();
+        assert!(!item(&db, owner_fact.id).forgotten);
+        assert!(item(&db, proposal.id).forgotten);
+        assert!(view.model_memory(proposal.id, None).unwrap().is_none());
+    }
+}
+
+#[test]
+fn an_outdated_pending_merge_does_not_block_updates_to_its_other_members() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::create(dir.path().join("db")).unwrap();
+    let a = save(&db, 1, add(Personal, "owner one"));
+    let b = one(&db, &settled(&db, 1), source(Personal, "pending two", vec![1]));
+    one(&db, &settled(&db, 2), merge(&[&a, &b], "stale merge"));
+    save(&db, 2, revise(&a, "owner one edited"));
+    let revised = propose(
+        &db,
+        &settled(&db, 3),
+        vec![DistilledChange::Revise {
+            id: b.id,
+            expected: b.revision,
+            text: "pending two updated".into(),
+            sources: vec![1],
+        }],
+    );
+    assert_eq!(revised.changed, [b.id]);
+    assert_eq!(revised.redundant, 0);
+}
