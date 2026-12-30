@@ -1,6 +1,6 @@
 # 内核与单库提交
 
-会话树负责命令排序，Committer 负责串行写入，MMDB 负责事务原子性。数据库位于数据根的 `state-v2/mmdb-v9`。`ReadView` 固定跨分区快照。路径、独占租约与格式拒绝逻辑见 `crates/plugin-config/src/paths.rs`、`crates/mmdb/src/store/mod.rs` 和 `src/composition/reset.rs`。
+会话树负责命令排序，Committer 负责串行写入，MMDB 负责事务原子性。数据库位于数据根的 `state-v2/mmdb-v10`。`ReadView` 固定跨分区快照。路径、独占租约与格式拒绝逻辑见 `crates/plugin-config/src/paths.rs`、`crates/mmdb/src/store/mod.rs` 和 `src/composition/reset.rs`。
 
 ## 一次提交
 
@@ -17,5 +17,7 @@
 ## 记忆与删除
 
 `crates/mmdb/src/store/memory.rs` 在同一事务更新当前事实、来源、索引和无正文事件。`crates/mmdb/src/store/memory/index.rs` 按类别和范围组织检索，复核页按提交顺序倒排。`src/kernel/memory.rs` 在同一快照读取事件和当前事实，向[对齐端口](../plans/2026-12-p3-alignment-port.md)提供筛选后的输入。
+
+MMDB v10 的 `session_terms` 分区保存标题与 Owner 正文的倒排索引，以及按会话删除词项所需的正向索引。每份日志独立维护词项，追加、改名和分叉复制与原记录同事务提交。过期移除正文词项，清除同时移除标题词项。查询在固定快照内按日志匹配，再按根会话去重，只为返回的正文命中读取摘录。见 `crates/mmdb/src/store/search.rs`。
 
 `crates/mmdb/src/store/purge.rs` 区分过期与清除。过期保留事实，清除追溯任一历史来源，删除关联事实并撤回相关会话头的整张卡片。`src/kernel/builtin.rs` 与 `src/kernel/tree/memory.rs` 检查可见性变化，防止继续按旧快照派发。
