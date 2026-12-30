@@ -109,7 +109,8 @@ impl Turn {
         if self.full {
             return;
         }
-        let Some(record) = self.evidence(row.entry, distillable) else {
+        let seq = row.seq;
+        let Some(record) = self.evidence(row, distillable) else {
             return;
         };
         if record.text.trim().is_empty() {
@@ -122,15 +123,15 @@ impl Turn {
             return;
         }
         self.candidates.bytes += record.text.len();
-        self.candidates.records.push((row.seq, record));
+        self.candidates.records.push((seq, record));
     }
 
     fn evidence(
         &mut self,
-        entry: Entry,
+        row: Record,
         distillable: &impl Fn(&str) -> bool,
     ) -> Option<DistillRecord> {
-        let (source, mut text) = match entry {
+        let (source, mut text) = match row.entry {
             Entry::Input {
                 author: Author::Owner,
                 parts,
@@ -189,8 +190,13 @@ impl Turn {
             }
             _ => return None,
         };
+        let at = i64::try_from(row.at_ms)
+            .ok()
+            .and_then(chrono::DateTime::from_timestamp_millis)?
+            .with_timezone(&chrono::Local)
+            .fixed_offset();
         text.truncate(text.floor_char_boundary(RECORD_BYTES));
-        Some(DistillRecord { source, text })
+        Some(DistillRecord { source, at, text })
     }
 }
 
@@ -201,18 +207,21 @@ mod tests {
 
     #[test]
     fn only_owner_decline_reasons_are_user_evidence() {
+        let at_ms = 1_767_000_000_000;
         let evidence = |by, answer| {
+            let entry = Entry::Verdict {
+                gate: GateId(uuid::Uuid::nil()),
+                by,
+                answer,
+            };
             Turn::default().evidence(
-                Entry::Verdict {
-                    gate: GateId(uuid::Uuid::nil()),
-                    by,
-                    answer,
-                },
+                Record { seq: 1, turn: 1, at_ms, entry },
                 &|_| false,
             )
         };
         let reason = Answer::DeclineWithReason("read only".into());
         let record = evidence(Actor::Owner, reason.clone()).unwrap();
+        assert_eq!(record.at.timestamp_millis(), at_ms as i64);
         assert_eq!(record.source, DistillSource::User);
         assert_eq!(record.text, "read only");
         assert!(evidence(Actor::Owner, Answer::Decline).is_none());

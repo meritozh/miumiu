@@ -9,7 +9,7 @@ use crate::{
         registry::Registry,
         router::LlmRouter,
     },
-    memory::MemoryUpkeep,
+    memory::{distill::AT_FORMAT, MemoryUpkeep},
     tools::{implementations::search_tools::search_tools, registry::ToolRegistry},
 };
 use miumiu_core::memory::{DistillationErrorKind, DistillationFailure, DistillationHealth};
@@ -212,12 +212,17 @@ async fn only_completed_visible_evidence_can_change_facts_across_reopen() {
     let rows = through_turn(&mut kernel.watch(id, Some(failed)), 2).await;
     let end = rows.last().unwrap().seq;
     worker.run_once(&kernel, IDLE).await.unwrap();
+    let at = chrono::DateTime::from_timestamp_millis(TestClock.now_ms() as i64)
+        .unwrap()
+        .with_timezone(&chrono::Local)
+        .format(AT_FORMAT)
+        .to_string();
     assert_eq!(
         shown(&model, 0)["records"],
         json!([
-            {"n":1,"from":"user","text":"I like tea"},
-            {"n":2,"from":"tool","tool":"echo","text":"block"},
-            {"n":3,"from":"assistant","text":"terminal"}
+            {"n":1,"from":"user","at":at,"text":"I like tea"},
+            {"n":2,"from":"tool","tool":"echo","at":at,"text":"block"},
+            {"n":3,"from":"assistant","at":at,"text":"terminal"}
         ])
     );
     let items = kernel.memories(None, None, 10).await.unwrap().memories;
@@ -363,9 +368,11 @@ async fn split_windows_bound_unicode_and_skip_sessions_without_memory() {
         let input = shown(&model, i);
         let records = input["records"].as_array().unwrap();
         assert_eq!(records.len(), 4);
-        assert!(records
-            .iter()
-            .all(|r| r["text"].as_str().unwrap().len() <= 8192));
+        for r in records {
+            assert!(r["text"].as_str().unwrap().len() <= 8192);
+            let at = chrono::DateTime::parse_from_str(r["at"].as_str().unwrap(), AT_FORMAT).unwrap();
+            assert_eq!(at.timestamp(), 0);
+        }
         assert!(records[0]["text"]
             .as_str()
             .unwrap()

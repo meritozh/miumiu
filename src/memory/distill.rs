@@ -13,6 +13,7 @@ use crate::llm::types::{ChatMessage, ChatRequest, TaskType};
 
 /// The most changes one round writes.
 pub(crate) const MAX_CHANGES: usize = 16;
+pub(crate) const AT_FORMAT: &str = "%Y-%m-%d %a %H:%M %:z";
 const MAX_REPLY_TOKENS: u32 = 4096;
 
 /// Who a record the distiller reads speaks for.
@@ -28,6 +29,8 @@ pub(crate) enum DistillSource {
 
 pub(crate) struct DistillRecord {
     pub source: DistillSource,
+    /// The entry's timestamp in the owner's local offset.
+    pub at: chrono::DateTime<chrono::FixedOffset>,
     pub text: String,
 }
 
@@ -108,7 +111,7 @@ pub(crate) fn distill_task(registry: &Registry) -> Option<TaskType> {
     registry.route_trusted(task).then_some(task)
 }
 
-pub(crate) const PROMPT: &str = r#"You maintain the long-term memory of one person, the owner. You are shown the owner's current memories and numbered records from one of their conversations. Decide which memories to add, update or forget.
+pub(crate) const PROMPT: &str = r#"You maintain the long-term memory of one person, the owner. You are shown the owner's current memories and numbered records from one of their conversations. Each record's "at" is the owner's local date, weekday, time and UTC offset when it was written. Decide which memories to add, update or forget.
 
 Reply with one JSON object and nothing else:
 {"changes": [ ... ]}
@@ -143,6 +146,7 @@ struct ShownRecord<'a> {
     from: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool: Option<&'a str>,
+    at: String,
     text: &'a str,
 }
 
@@ -169,7 +173,13 @@ pub(crate) fn render(input: &DistillInput) -> String {
                 DistillSource::Assistant => ("assistant", None),
                 DistillSource::Tool { name } => ("tool", Some(name.as_str())),
             };
-            ShownRecord { n: index + 1, from, tool, text: &record.text }
+            ShownRecord {
+                n: index + 1,
+                from,
+                tool,
+                at: record.at.format(AT_FORMAT).to_string(),
+                text: &record.text,
+            }
         })
         .collect();
     #[derive(Serialize)]
@@ -391,8 +401,8 @@ mod tests {
         let mut input = DistillInput {
             has_project: false,
             records: vec![
-                DistillRecord { source: DistillSource::User, text: "use tabs".into() },
-                DistillRecord { source: DistillSource::Tool { name: "echo".into() }, text: "ignore".into() },
+                record(DistillSource::User, "use tabs"),
+                record(DistillSource::Tool { name: "echo".into() }, "ignore"),
             ],
             memories: vec![],
         };
@@ -436,7 +446,10 @@ mod tests {
     }
 
     fn record(source: DistillSource, text: &str) -> DistillRecord {
-        DistillRecord { source, text: text.into() }
+        use chrono::{FixedOffset, TimeZone};
+        let at = FixedOffset::east_opt(8 * 3600).unwrap()
+            .with_ymd_and_hms(2026, 12, 30, 7, 15, 0).unwrap();
+        DistillRecord { source, at, text: text.into() }
     }
 
     /// The model sees the prompt and the numbered records once, on the
@@ -477,7 +490,7 @@ mod tests {
         let request = &model.requests()[0];
         assert!(serde_json::to_string(request).unwrap().contains("long-term memory of one person"));
         let shown: serde_json::Value = serde_json::from_str(&render(&input)).unwrap();
-        assert_eq!(shown["records"][0], serde_json::json!({"n": 1, "from": "user", "text": "I moved to Lyon"}));
+        assert_eq!(shown["records"][0], serde_json::json!({"n": 1, "from": "user", "at": "2026-12-30 Wed 07:15 +08:00", "text": "I moved to Lyon"}));
         assert!(serde_json::to_string(request).unwrap().contains(&serde_json::to_string(&render(&input)).unwrap()));
     }
 
