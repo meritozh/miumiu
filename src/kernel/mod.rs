@@ -158,6 +158,17 @@ pub struct Kernel {
     trees: tree::Trees,
 }
 
+fn definable(spec: &SessionSpec, offers: Vec<ports::ToolOffer>) -> Vec<ports::ToolOffer> {
+    offers
+        .into_iter()
+        .filter(|t| exposes(&t.effect, &spec.mode_ceiling))
+        .filter(|t| {
+            !matches!(spec.kind, SessionKind::Child { .. })
+                || t.effect.approval != miumiu_core::tool::ApprovalClass::Child
+        })
+        .collect()
+}
+
 impl Kernel {
     /// Take exclusive ownership. No caller shares the MMDB write handle.
     pub fn start(store: impl Store + 'static, drivers: Drivers) -> Result<Self> {
@@ -255,15 +266,8 @@ impl Kernel {
         card: Option<miumiu_core::alignment::OwnerCard>,
     ) -> Result<SessionHead> {
         let tools = match spec.agent {
-            AgentRef::Builtin { .. } => drivers
-                .tools
-                .snapshot(&spec)?
+            AgentRef::Builtin { .. } => definable(&spec, drivers.tools.snapshot(&spec)?)
                 .into_iter()
-                .filter(|t| exposes(&t.effect, &spec.mode_ceiling))
-                .filter(|t| {
-                    !matches!(spec.kind, SessionKind::Child { .. })
-                        || t.effect.approval != miumiu_core::tool::ApprovalClass::Child
-                })
                 .map(|t| t.definition)
                 .collect(),
             AgentRef::External { .. } => Vec::new(),
