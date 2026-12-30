@@ -55,6 +55,7 @@ fn chat(cwd: &Path) -> OpenSession {
         },
         project: None,
         cwd: cwd.to_owned(),
+        agents_files: Vec::new(),
         mode: EffectiveMode::default(),
         features: standard_snapshot(),
         model: Model {

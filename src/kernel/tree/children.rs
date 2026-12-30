@@ -67,6 +67,7 @@ impl Tree {
                 return Ok(Next::Refused("unknown agent profile"));
             }
             spec.agent = AgentRef::External { profile };
+            spec.agents_files.clear();
             (
                 external::child_brief(&caller.view, &spec, &request.task)?,
                 String::new(),

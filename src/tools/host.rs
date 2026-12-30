@@ -199,6 +199,7 @@ mod tests {
                 route: "test".into(),
             },
             cwd: sandbox.root().to_owned(),
+            agents_files: Vec::new(),
             project: None,
             mode_ceiling: EffectiveMode {
                 interaction: InteractionMode::Plan,

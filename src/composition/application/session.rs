@@ -61,6 +61,7 @@ impl Composition {
                     },
                     project,
                     cwd,
+                    agents_files: Vec::new(),
                     mode,
                     features,
                     model: Model {
@@ -89,6 +90,7 @@ impl Composition {
             },
             project,
             cwd,
+            agents_files: Vec::new(),
             mode,
             features,
             model,

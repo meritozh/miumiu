@@ -104,6 +104,7 @@ fn head(id: SessionId) -> SessionHead {
                 profile: "scripted".into(),
             },
             cwd: "/project".into(),
+            agents_files: Vec::new(),
             mode_ceiling: Default::default(),
             features: Default::default(),
             model: Model {

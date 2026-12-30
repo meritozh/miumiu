@@ -22,8 +22,8 @@ use miumiu_core::{
     permission::{exposes, resolve, Asked, Bound, DriverModes, EffectiveMode, Reach, Runner},
     profiles::KNOWLEDGE_MEMORY,
     session::{
-        AgentRef, GateId, GateRevision, HeadError, Model, ReceiptId, Seq, SessionHead, SessionId,
-        SessionKind, SessionSpec,
+        AgentRef, AgentsFile, GateId, GateRevision, HeadError, Model, ReceiptId, Seq, SessionHead,
+        SessionId, SessionKind, SessionSpec,
     },
     FeatureSnapshot,
 };
@@ -88,6 +88,7 @@ pub struct OpenSession {
     pub agent: AgentRef,
     pub project: Option<String>,
     pub cwd: PathBuf,
+    pub agents_files: Vec<AgentsFile>,
     pub mode: EffectiveMode,
     pub features: FeatureSnapshot,
     pub model: Model,
@@ -241,6 +242,7 @@ impl Kernel {
             agent: open.agent,
             project: open.project,
             cwd: open.cwd,
+            agents_files: open.agents_files,
             mode_ceiling: open.mode,
             features: open.features,
             model: open.model,

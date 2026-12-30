@@ -52,6 +52,23 @@ pub struct Model {
     pub reasoning_effort: Option<ReasoningEffort>,
 }
 
+/// A root-relative instruction path at open. Bodies live only in the system blob.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentsFile {
+    pub path: String,
+    pub state: AgentsFileState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AgentsFileState {
+    Loaded,
+    TooLarge,
+    Refused,
+    Unreadable,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSpec {
     pub id: SessionId,
@@ -62,6 +79,8 @@ pub struct SessionSpec {
     pub project: Option<String>,
     /// Already canonicalized by the host.
     pub cwd: PathBuf,
+    #[serde(default)]
+    pub agents_files: Vec<AgentsFile>,
     pub mode_ceiling: EffectiveMode,
     pub features: FeatureSnapshot,
     /// Frozen host authorization to disclose personal memory to this route.
@@ -254,6 +273,7 @@ pub(crate) fn test_head() -> SessionHead {
         },
         project: None,
         cwd: "/project".into(),
+        agents_files: Vec::new(),
         mode_ceiling: EffectiveMode::default(),
         disclose_memory: true,
         memory_visible_from: 1,
@@ -283,6 +303,16 @@ pub(crate) fn test_head() -> SessionHead {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v10_session_spec_without_agents_files_keeps_an_empty_list() {
+        let head = test_head();
+        let mut old = serde_json::to_value(head.spec()).unwrap();
+        old.as_object_mut().unwrap().remove("agents_files").unwrap();
+        let spec: SessionSpec = serde_json::from_value(old).unwrap();
+        assert!(spec.agents_files.is_empty());
+        assert_eq!(&spec, head.spec());
+    }
 
     #[test]
     fn frozen_prompt_is_canonical_and_verifies_all_three_blobs() {
