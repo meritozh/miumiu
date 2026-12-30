@@ -192,7 +192,8 @@ impl Turn {
         };
         let at = i64::try_from(row.at_ms)
             .ok()
-            .and_then(chrono::DateTime::from_timestamp_millis)?
+            .and_then(chrono::DateTime::from_timestamp_millis)
+            .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
             .with_timezone(&chrono::Local)
             .fixed_offset();
         text.truncate(text.floor_char_boundary(RECORD_BYTES));
