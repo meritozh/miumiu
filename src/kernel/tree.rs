@@ -24,6 +24,7 @@ use miumiu_core::{
     session::{
         AgentRef, CallId, GateId, GateRevision, ReceiptId, Seq, SessionHead, SessionId, Turn,
     },
+    AgentOptionValue,
 };
 use std::{
     collections::BTreeMap,
@@ -49,6 +50,7 @@ enum Action {
     Purge(Option<PreviewDigest>, Reply<PurgeReport>),
     ExpireSession(u64, Reply<()>),
     ChangeMode(Asked, Reply<()>),
+    SetAgentOption(String, Option<AgentOptionValue>, Reply<()>),
     Stop(Reply<()>),
     Expire(Turn, Option<GateId>),
     Answer(GateId, GateRevision, Answer, Reply<()>),
@@ -105,6 +107,15 @@ impl Mailbox {
 
     pub async fn change_mode(&self, mode: Asked) -> Result<()> {
         self.request(|reply| Action::ChangeMode(mode, reply)).await
+    }
+
+    pub async fn set_agent_option(
+        &self,
+        option: String,
+        value: Option<AgentOptionValue>,
+    ) -> Result<()> {
+        self.request(|reply| Action::SetAgentOption(option, value, reply))
+            .await
     }
 
     pub async fn stop(&self) -> Result<()> {
@@ -305,6 +316,14 @@ impl Tree {
                     let s = self.sessions.get_mut(&id).unwrap();
                     let _ = reply.send(s.change_mode(mode).await);
                 }
+                Action::SetAgentOption(option, value, reply) => {
+                    let s = self.sessions.get_mut(&id).unwrap();
+                    let _ = reply.send(
+                        s.apply(Command::SetAgentOption { option, value })
+                            .await
+                            .map(drop),
+                    );
+                }
                 Action::Stop(reply) => {
                     let _ = reply.send(self.stop(id).await);
                 }
@@ -401,6 +420,7 @@ impl Action {
             | Self::Stop(tx)
             | Self::ExpireSession(_, tx)
             | Self::ChangeMode(_, tx)
+            | Self::SetAgentOption(_, _, tx)
             | Self::Answer(_, _, _, tx)
             | Self::Resolve(_, _, _, tx)
             | Self::Withdraw(_, tx)

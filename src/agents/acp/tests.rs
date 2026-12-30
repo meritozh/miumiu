@@ -12,9 +12,10 @@ use miumiu_core::{
     brief::Disclosure,
     permission::{DriverModes, EffectiveMode, InteractionMode, Reach, RuntimeMode},
     session::EffectKey,
+    AgentOptionValue,
 };
 use plugin_config::{AcpModes, CustomAgent};
-use std::path::{Path, PathBuf};
+use std::{collections::BTreeMap, path::{Path, PathBuf}};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -155,6 +156,7 @@ impl Rig {
     async fn run(&self, run: Run) -> (ExternalEnd, Vec<String>) {
         let spec = ExternalSpec {
             target: ExternalTarget {profile: "scripted".into(), cwd: self.workspace(), mode: run.mode},
+            options: BTreeMap::new(),
             probe: self.probe().await,
             key: EffectKey(uuid::Uuid::from_u128(1)),
             reach: run.reach,
@@ -178,6 +180,16 @@ impl Rig {
                             stop.cancel();
                         }
                         format!("accepted {} as {}", binding.native_thread_id, binding.turn_id)
+                    }
+                    Observed::Options { options } => {
+                        let pairs = options.into_iter().map(|option| {
+                            let value = match option.value {
+                                AgentOptionValue::Choice(value) => value,
+                                AgentOptionValue::Toggle(value) => value.to_string(),
+                            };
+                            format!("{}={value}", option.id)
+                        }).collect::<Vec<_>>();
+                        format!("options {}", pairs.join(" "))
                     }
                     Observed::Draft { text } => format!("draft {text}"),
                     Observed::Usage { .. } => "usage".into(),
@@ -245,6 +257,7 @@ async fn the_durable_permit_precedes_the_keyed_prompt_and_plan_has_no_mcp() {
     let rig = Rig::new(Script::answering([answer(vec!["only once"])]), entry(None));
     let spec = ExternalSpec {
         target: ExternalTarget {profile: "scripted".into(), cwd: rig.workspace(), mode: planned()},
+        options: BTreeMap::new(),
         probe: rig.probe().await,
         key: EffectKey(uuid::Uuid::new_v4()),
         reach: ALL,

@@ -9,9 +9,11 @@ use miumiu_core::{
     permission::{EffectiveMode, Reach},
     session::{EffectKey, SessionSpec, ToolDefinition},
     tool::ToolEffectContract,
+    AgentOption, AgentOptionValue,
 };
 use mmdb::{CommitCursor, ReadView, StoreError};
 use std::{
+    collections::BTreeMap,
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -152,6 +154,7 @@ pub struct Probe {
 
 pub struct ExternalSpec {
     pub target: ExternalTarget,
+    pub options: BTreeMap<String, AgentOptionValue>,
     pub probe: Probe,
     pub reach: Reach,
     pub key: EffectKey,
@@ -215,6 +218,9 @@ pub enum Observed {
     Accepted {
         binding: NativeBinding,
         message_id: String,
+    },
+    Options {
+        options: Vec<AgentOption>,
     },
     Draft {
         text: String,

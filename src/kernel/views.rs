@@ -6,13 +6,16 @@ use miumiu_core::{
     decide::{Rejection, TurnState},
     entry::Record,
     session::{AgentRef, BlobRef, GateId, HeadRecord, ReceiptId, Seq, SessionId, Turn},
+    AgentOptionValue,
 };
 use mmdb::{store::GateProjection, ReadView, SessionSearch, StoreError};
+use std::collections::BTreeMap;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct SessionSummary {
     pub head: HeadRecord,
     pub mode: miumiu_core::permission::EffectiveMode,
+    pub agent_options: BTreeMap<String, AgentOptionValue>,
     pub root: SessionId,
     pub title: Option<String>,
     /// Compare this version when expiring a previously inspected tree.
@@ -171,6 +174,7 @@ fn summary(
     };
     Ok(SessionSummary {
         mode: state.mode.unwrap_or(head.spec.mode_ceiling),
+        agent_options: state.agent_options.clone(),
         head,
         root,
         title: db.title(id)?,

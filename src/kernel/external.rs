@@ -16,10 +16,10 @@ use miumiu_core::{
     },
     permission::{acts_unasked, InteractionMode, Reach},
     session::{AgentRef, BlobRef, CallId, Digest, EffectKey, SessionKind, SessionSpec, Turn},
-    EffectClass,
+    AgentOptionValue, EffectClass,
 };
 use mmdb::CommitCursor;
-use std::{panic::AssertUnwindSafe, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, panic::AssertUnwindSafe, sync::Arc, time::Duration};
 use tokio::{
     sync::{mpsc, watch},
     time::Instant,
@@ -30,6 +30,7 @@ use uuid::Uuid;
 pub(super) struct Worker {
     turn: Turn,
     session: SessionSpec,
+    options: BTreeMap<String, AgentOptionValue>,
     input: Result<Disclosure>,
     previous: Option<Continuation>,
     self_contained: bool,
@@ -201,6 +202,7 @@ impl Worker {
         let session = view.effective_spec();
         Self {
             input: first_prompt(view, &session),
+            options: view.state.agent_options.clone(),
             session,
             turn: turn.id,
             previous: Continuation::from_view(view, epoch),
@@ -267,6 +269,7 @@ impl Worker {
         };
         let mut spec = ExternalSpec {
             target,
+            options: std::mem::take(&mut self.options),
             reach,
             probe,
             key: EffectKey(Uuid::new_v4()),
@@ -455,6 +458,7 @@ impl Exchange {
                 return Err(Rejection::CallMismatch.into())
             }
             _ if !self.accepted => return Err(Rejection::CallMismatch.into()),
+            Observed::Options { options } => ExternalUpdate::ConfigOptions { options },
             Observed::Draft { text } => {
                 if worker.stop.is_cancelled() {
                     return Ok(());

@@ -54,6 +54,38 @@ pub(super) fn answer(text: &'static str) -> Prompted {
 }
 
 #[tokio::test]
+async fn an_agent_option_survives_restart_and_is_invalid_on_builtin() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store");
+    let (drivers, agent) = peer(dir.path(), Script::answering([]));
+    let kernel = Kernel::start(mmdb::Store::create(&path).unwrap(), drivers).unwrap();
+    let id = kernel.open(expert(dir.path())).await.unwrap();
+    let builtin = kernel.open(chat(dir.path())).await.unwrap();
+    let choice = AgentOptionValue::Choice("fast".into());
+    assert!(matches!(
+        kernel
+            .set_agent_option(builtin, "model".into(), Some(choice.clone()))
+            .await,
+        Err(Error::Rejected(Rejection::InvalidInput))
+    ));
+    kernel
+        .set_agent_option(id, "model".into(), Some(choice.clone()))
+        .await
+        .unwrap();
+    let kernel = kernel.reopen(path).await.unwrap();
+    let summary = kernel.head(id).await.unwrap();
+    assert_eq!(summary.agent_options["model"], choice);
+    assert_eq!(summary.through, 0);
+    kernel
+        .set_agent_option(id, "model".into(), None)
+        .await
+        .unwrap();
+    assert!(kernel.head(id).await.unwrap().agent_options.is_empty());
+    assert!(agent.seen.lock().unwrap().new_sessions.is_empty());
+    kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_keyed_brief_and_the_insertion_survive_reopen_without_resending() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store");

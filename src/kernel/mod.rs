@@ -25,7 +25,7 @@ use miumiu_core::{
         AgentRef, AgentsFile, GateId, GateRevision, HeadError, Model, ReceiptId, Seq, SessionHead,
         SessionId, SessionKind, SessionSpec,
     },
-    FeatureSnapshot,
+    AgentOptionValue, FeatureSnapshot,
 };
 pub use mmdb::store::{Setting, SettingKey};
 use mmdb::{store_format::StoreEraId, StoreError};
@@ -392,6 +392,19 @@ impl Kernel {
 
     pub async fn change_mode(&self, session: SessionId, mode: Asked) -> Result<()> {
         self.mailbox(session).await?.change_mode(mode).await
+    }
+
+    /// Subsequent external attempts use this choice. None clears the override.
+    pub async fn set_agent_option(
+        &self,
+        session: SessionId,
+        option: String,
+        value: Option<AgentOptionValue>,
+    ) -> Result<()> {
+        self.mailbox(session)
+            .await?
+            .set_agent_option(option, value)
+            .await
     }
 
     pub async fn stop(&self, session: SessionId) -> Result<()> {
