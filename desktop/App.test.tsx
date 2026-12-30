@@ -8,6 +8,7 @@ const memory = (id: string, memoryClass: string, tier: string, text: string, rev
 });
 
 interface StubOptions {
+  search?: (query: string) => string | Promise<string>;
   capabilities?: (id: string) => string | Promise<string>;
   extraMemories?: ReturnType<typeof memory>[];
   outdatedMember?: string;
@@ -291,6 +292,8 @@ function createNativeStubs(opts: StubOptions) {
           bootstrap.sessions = [session("sess-2", "Fresh chat")];
           return "null";
         },
+        "MiuMiuNative.searchSessions": (raw: string) =>
+          opts.search?.(JSON.parse(raw).query) ?? JSON.stringify(fixture.sessionSearch),
         "MiuMiuNative.listSessions": () => JSON.stringify(bootstrap.sessions),
         "MiuMiuNative.sessionCapabilities": opts.capabilities ?? (() => JSON.stringify(fixture.capabilities)),
         "MiuMiuNative.session": (id: string) => JSON.stringify(bootstrap.sessions.find(s => s.head.id === id)),
@@ -572,6 +575,71 @@ test("a delayed Inspector response cannot replace the next session's capabilitie
   await app.wait(0);
   expect(app.texts()).toContain(externalNotice);
   expect(app.shows("id:inspector-capabilities-details")).toBe(false);
+});
+
+test("sidebar search keeps its query when opening a hit and clears back to projects", async () => {
+  const id = fixture.sessionSearch.hits[0].sessionId;
+  const { app, stubs } = await openApp({ needsSetup: false, extraSessions: [session(id, "Release")] });
+  await app.type("id:sidebar-search", "deploy");
+  await app.waitFor(`id:search-excerpt-${id}`);
+  expect(app.texts()).toContain("deploy to staging");
+  expect(app.shows("id:new-project-btn")).toBe(false);
+  await app.press(`id:search-row-${id}`);
+  expect(stubs.getLoadedSessions().at(-1)).toBe(id);
+  expect(app.shows(`id:search-row-${id}`)).toBe(true);
+  await app.press("id:sidebar-search-clear");
+  await app.waitFor("id:new-project-btn");
+  expect(app.shows("id:sidebar-search-clear")).toBe(false);
+});
+
+test("a delayed prefix reply cannot replace a newer session search", async () => {
+  let release!: (value: string) => void;
+  const delayed = new Promise<string>(resolve => { release = resolve; });
+  const empty = JSON.stringify({ hits: [], truncated: false });
+  const { app } = await openApp({
+    needsSetup: false,
+    search: query => {
+      if (query === "dep") return delayed;
+      if (query !== "deploy") return empty;
+      return JSON.stringify({ hits: [{ sessionId: "sess-1", titleMatch: true, excerpt: null }], truncated: true });
+    },
+  });
+  await app.type("id:sidebar-search", "dep");
+  expect(app.shows("id:sidebar-search-empty")).toBe(false);
+  await app.type("id:sidebar-search", "loy");
+  await app.waitFor("id:sidebar-search-truncated");
+  release(empty);
+  await app.wait(0);
+  expect(app.shows("id:search-row-sess-1")).toBe(true);
+  expect(app.shows("id:search-excerpt-sess-1")).toBe(false);
+});
+
+test("a sessions hint refreshes live search and drops a purged hit", async () => {
+  let refreshed = false;
+  const { app } = await openApp({
+    needsSetup: false,
+    search: () => JSON.stringify({
+      hits: [{ ...fixture.sessionSearch.hits[0], sessionId: "sess-1" }], truncated: refreshed,
+    }),
+  });
+  await app.type("id:sidebar-search", "deploy");
+  await app.waitFor("id:search-row-sess-1");
+  await app.press("id:purge-session-btn");
+  await app.press("id:purge-confirm-btn");
+  await app.waitFor("id:purge-dialog", { state: "gone" });
+  refreshed = true;
+  await app.host.send("inbox", inbox([], 1, 2));
+  await app.waitFor("id:sidebar-search-truncated");
+  await app.waitFor("id:sidebar-search-empty");
+  expect(app.shows("id:search-row-sess-1")).toBe(false);
+});
+
+test("Chinese sidebar search localizes the placeholder and empty result", async () => {
+  const { app } = await openApp({
+    needsSetup: false, locale: "zh-CN", search: () => JSON.stringify({ hits: [], truncated: false }),
+  });
+  await app.type("text:搜索会话", "部署");
+  await app.waitFor("未找到与“部署”匹配的会话");
 });
 
 test("ready workspace renders sidebar, toggles inspector, and opens settings", async () => {

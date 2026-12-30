@@ -55,6 +55,17 @@ export interface RouteConfig {
   reasoningEffort?: ReasoningEffort | null;
 }
 
+export interface SessionSearchHit {
+  sessionId: string;
+  titleMatch: boolean;
+  excerpt: string | null;
+}
+
+export interface SessionSearch {
+  hits: SessionSearchHit[];
+  truncated: boolean;
+}
+
 export interface DaemonBootstrap {
   runtimeModes: import("./watch").RuntimeMode[];
   features?: string[];

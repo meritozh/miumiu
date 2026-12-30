@@ -104,6 +104,12 @@ onboarding:
   submitA11y: "Save and Continue"
 
 sidebar:
+  search:
+    placeholder: "Search sessions"
+    clear: "Clear search"
+    empty: "No sessions found for “%{query}”"
+    truncated: "Some matches may be missing. Try a more specific search."
+    rowA11y: "%{title}, %{excerpt}"
   attention:
     needsOwner: "Needs you"
     working: "Running"

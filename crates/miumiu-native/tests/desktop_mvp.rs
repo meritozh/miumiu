@@ -616,6 +616,22 @@ fn changes_from_another_client_update_layout_expiry_and_removal() {
 }
 
 #[test]
+fn sidebar_search_crosses_the_native_boundary() {
+    run(
+        |_| {},
+        |app, peer| {
+            app.wait_type("id:sidebar-search", "deploy");
+            app.wait_for(&format!("id:search-excerpt-{SID}")).unwrap();
+            assert!(peer.lock().unwrap().requests.iter().any(|(kind, body)| {
+                kind == "search" && body == &json!({"query": "deploy", "limit": 20})
+            }));
+            app.wait_press("id:sidebar-search-clear");
+            app.wait_for("id:new-project-btn").unwrap();
+        },
+    );
+}
+
+#[test]
 fn setup_create_project_change_model_and_filter_workspace_through_native_bindings() {
     run(
         |p| p.setup = true,

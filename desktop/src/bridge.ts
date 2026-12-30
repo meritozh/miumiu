@@ -5,7 +5,7 @@ import { LAYOUT_FORMAT, type LayoutDoc } from "./layout/doc";
 import { excerpt, type Entry, type GateCommand, type InboxFrame, type Mode, type Session, type SessionFrame } from "./watch";
 import type {
   AttachmentRef, DaemonBootstrap, LaunchState, MemoryClass, MemoryDetail, MemoryPage,
-  MemoryQuery, MemoryView, ProjectRecord, RouteConfig, SessionCapabilities, SessionImage, SessionPurgePreview,
+  MemoryQuery, MemoryView, ProjectRecord, RouteConfig, SessionCapabilities, SessionImage, SessionPurgePreview, SessionSearch,
   SettingsSnapshot, Gateway, MagpieOverride, SubmitSetupRequest, UpdateSettingsRequest,
   UpdateSettingsResponse,
 } from "./types";
@@ -109,6 +109,7 @@ export const bridge = {
 
   watchSession: (id: string, callback: Listener<SessionFrame>) => api.watchSession(id, null, listen(callback)),
   watchInbox: (callback: Listener<InboxFrame>) => api.watchInbox(null, listen(callback)),
+  searchSessions: (query: string) => decode<SessionSearch>(api.searchSessions(JSON.stringify({ query, limit: 20 }))),
   listSessions: () => decode<Session[]>(api.listSessions()),
   async openSession(options?: Options, fork?: ForkRequest) {
     const id = await decode<string>(api.openSession(JSON.stringify({ fork, options })));

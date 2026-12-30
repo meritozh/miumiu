@@ -104,6 +104,12 @@ onboarding:
   submitA11y: "保存并继续"
 
 sidebar:
+  search:
+    placeholder: "搜索会话"
+    clear: "清空搜索"
+    empty: "未找到与“%{query}”匹配的会话"
+    truncated: "可能还有其他结果，请输入更具体的关键词。"
+    rowA11y: "%{title}，%{excerpt}"
   attention:
     needsOwner: "等你处理"
     working: "运行中"

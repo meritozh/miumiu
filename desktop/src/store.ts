@@ -22,7 +22,7 @@ import type {
   AppearanceMode, ArtifactRef, AttachmentRef, DaemonBootstrap, DistillationFailure, DistillationHealth,
   DistillationState, EnrichedTurn,
   LanguageSetting, MemoryClass, MemoryDetail, MemoryView, ModelInfo, ProjectRecord,
-  Gateway, ReasoningEffort, RouteConfig, SessionCapabilities, SessionPurgePreview, SettingsSnapshot,
+  Gateway, ReasoningEffort, RouteConfig, SessionCapabilities, SessionPurgePreview, SessionSearch, SettingsSnapshot,
   SubmitSetupRequest, UpdateSettingsRequest,
 } from "./types";
 
@@ -220,6 +220,18 @@ export const activeProject = computed<ProjectRecord | null>(() => {
 export const activeWorkspaceRoot = computed(() => {
   return activeSession()?.head.workspaceRoot || activeProject()?.workspaceRoot || workspaceRoot() || ".";
 });
+export const sessionQuery = signal("");
+export const sessionSearch = signal<(SessionSearch & { query: string }) | null>(null);
+export const searchRows = computed(() => {
+  const result = sessionSearch();
+  if (!result || result.query !== sessionQuery()) return [];
+  const byId = new Map(sessions().map(s => [s.head.id, s]));
+  return result.hits.flatMap(({ sessionId, excerpt }) => {
+    const session = byId.get(sessionId);
+    return session ? [{ session, excerpt }] : [];
+  });
+});
+
 export const ungroupedSessions = computed(() => sessions().filter((s) => !projects().some(p => p.id === s.head.projectId)));
 export const selectableModels = computed(() => magpie()?.models ?? []);
 export const activeBranchOrigin = computed(() => {
@@ -372,6 +384,7 @@ let stopSession: (() => void) | undefined;
 let sessionGeneration = 0;
 let inboxGeneration = 0;
 let sessionRead = 0;
+let searchRead = 0;
 let projectRead = 0;
 let memoryRead = 0;
 let settingsRead = 0;
@@ -588,6 +601,21 @@ function adoptSessions(rows: Session[], initial = false) {
   }
 }
 
+export async function searchSessions(text: string) {
+  sessionQuery.set(text);
+  const read = ++searchRead;
+  if (!text.trim()) {
+    sessionSearch.set(null);
+    return;
+  }
+  try {
+    const result = await bridge.searchSessions(text);
+    if (read === searchRead) sessionSearch.set({ query: text, ...result });
+  } catch (err) {
+    if (read === searchRead) showError(err);
+  }
+}
+
 async function refreshSessions() {
   const read = ++sessionRead;
   const rows = await bridge.listSessions();
@@ -612,7 +640,10 @@ async function refreshHints(frame: InboxFrame, previous: Hints | undefined) {
   const hints = frame.data.hints;
   const changed = (key: keyof Hints) => frame.previous === null || previous?.[key] !== hints[key];
   const jobs: Promise<unknown>[] = [];
-  if (changed("sessions")) jobs.push(refreshSessions());
+  if (changed("sessions")) {
+    jobs.push(refreshSessions());
+    if (sessionQuery().trim()) jobs.push(searchSessions(sessionQuery()));
+  }
   if (changed("projects")) jobs.push(refreshProjects());
   if (changed("settings")) jobs.push(refreshSettings());
   if (changed("ui")) jobs.push(persistence.read());
@@ -717,6 +748,9 @@ export function cleanupStore(): void {
   sessionGeneration++;
   historyGeneration++;
   sessionRead++;
+  searchRead++;
+  sessionQuery.set("");
+  sessionSearch.set(null);
   projectRead++;
   settingsRead++;
   memoryRead++;
