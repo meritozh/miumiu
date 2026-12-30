@@ -8,7 +8,7 @@ import { layoutPersistence } from "./layout/persistence";
 import { defaultLayout, openPanel, togglePanel, visible, type LayoutDoc } from "./layout/doc";
 import { batch, computed, lifecycle as appLifecycle, linkedSignal, locale, setColorScheme, signal } from "nsh";
 import { setLocale, t } from "nsh/i18n";
-import { bridge, type Agent, type CoreStatus, type Options } from "./bridge";
+import { bridge, type Agent, type CoreStatus, type Options, type SessionMemory } from "./bridge";
 import {
   attentionOf, attentionSections, markSeen, reconcileSeen, type SeenTurns, type SessionAttention,
 } from "./sessionAttention";
@@ -112,6 +112,7 @@ export const editingRunId = signal<string | null>(null);
 export const editingText = signal("");
 
 export const grantedFeatures = signal<readonly string[]>([]);
+export const incognitoAvailable = computed(() => grantedFeatures().includes("knowledge/memory"));
 
 // Layout & drawers
 export const layout = signal(defaultLayout([]));
@@ -229,6 +230,17 @@ const pendingRoute = linkedSignal<RouteConfig | null>(() => {
   activeSessionId();
   return null;
 });
+const pendingMemory = linkedSignal<SessionMemory>(() => {
+  activeSessionId();
+  return "profile";
+});
+
+function sessionMemory(session: Session | null): SessionMemory {
+  if (!session) return pendingMemory();
+  return session.head.memory ? "profile" : "off";
+}
+
+export const composerMemory = computed(() => sessionMemory(activeSession()));
 
 export const composerRoute = computed<RouteConfig | null>(() => {
   const session = activeSession();
@@ -858,9 +870,16 @@ async function openChat(...args: Parameters<typeof bridge.openSession>) {
   return session;
 }
 
+function memoryOption(memory: SessionMemory): Pick<Options, "memory"> {
+  return memory === "off" ? { memory } : {};
+}
+
 function newChatOptions(extra: Partial<Options> = {}): Options {
   const route = pendingRoute();
-  return { projectId: null, ...extra, ...(route ? { agent: { kind: "pinned", ...route } as const } : {}) };
+  return {
+    projectId: null, ...extra, ...memoryOption(pendingMemory()),
+    ...(route ? { agent: { kind: "pinned", ...route } as const } : {}),
+  };
 }
 
 export async function createNewChat(projectId?: string | null): Promise<void> {
@@ -1212,12 +1231,25 @@ function agentOf({ head }: Session): Agent {
   return { kind: "pinned", model, reasoningEffort };
 }
 
-function openBranch(session: Session | null, agent: Agent, mode: Mode | undefined = session?.mode) {
+function openBranch(session: Session | null, agent: Agent, mode: Mode | undefined = session?.mode, memory?: "off") {
   return openChat({
     projectId: session?.head.projectId ?? null,
+    ...memoryOption(memory ?? sessionMemory(session)),
     agent,
     mode: mode && { runtime: mode.runtime, interaction: mode.interaction },
   }, session ? { session: session.head.id, at: null } : undefined);
+}
+
+export async function changeSessionMemory(memory: SessionMemory) {
+  if (!incognitoAvailable() || activeSessionExpired()) return;
+  const session = activeSession();
+  if (!session) {
+    pendingMemory.set(memory);
+    return;
+  }
+  if (session.head.memory && memory === "off") {
+    await withErrorToast(() => openBranch(session, agentOf(session), session.mode, memory));
+  }
 }
 
 export async function changeMode(mode: Partial<Mode>) {

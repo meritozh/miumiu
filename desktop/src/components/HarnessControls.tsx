@@ -1,9 +1,13 @@
 import { Overlay, signal, Text, View, type ViewRef } from "nsh";
 import { t } from "nsh/i18n";
 import { modeChipLabel, modeHint, modeLabel, modeNotice } from "../harnessLabels";
-import { activeSession, activeSessionExpired, candidates, changeAgent, changeMode, refreshCandidates, runtimeModes } from "../store";
+import {
+  activeSession, activeSessionExpired, candidates, changeAgent, changeSessionMemory, changeMode,
+  composerMemory, incognitoAvailable, refreshCandidates, runtimeModes,
+} from "../store";
+import type { SessionMemory } from "../bridge";
 import type { RuntimeMode } from "../watch";
-import { CheckIcon } from "./Icons";
+import { CheckIcon, IncognitoIcon, MemoryIcon } from "./Icons";
 import { accentBlue } from "./ui";
 
 const CHIP_CLASS =
@@ -112,6 +116,67 @@ export function ModePicker() {
         </Overlay>
       </If>
     </View>
+  );
+}
+
+export function MemoryPicker() {
+  const open = signal(false);
+  let anchor: ViewRef | undefined;
+  const choose = (memory: SessionMemory) => {
+    open.set(false);
+    void changeSessionMemory(memory);
+  };
+  return (
+    <If when={incognitoAvailable()}>
+      <View>
+        <View
+          ref={(el) => { anchor = el; }}
+          testID="memory-picker-btn"
+          role="button"
+          accessibilityLabel={t("harness.memoryPicker")}
+          class={`${CHIP_CLASS} gap-1.5`}
+          disabled={activeSessionExpired()}
+          onPress={() => open.update((v) => !v)}
+        >
+          <If when={composerMemory() === "off"} else={<MemoryIcon size={14} />}>
+            <IncognitoIcon size={14} />
+            <Text testID="memory-incognito-label" class="text-[12px] font-medium text-foreground">
+              {t("harness.memory.off")}
+            </Text>
+          </If>
+        </View>
+        <If when={open()}>
+          <Overlay
+            anchor={anchor}
+            placement="top"
+            align="end"
+            offset={8}
+            margin={12}
+            onPressOutside={() => open.set(false)}
+            onCancel={() => open.set(false)}
+          >
+            <View testID="memory-picker-popover" class="w-[330px] rounded-2xl border border-border bg-popover p-3 gap-1 shadow-lg">
+              <OptionRow
+                testID="memory-option-on"
+                title={t("harness.memory.on")}
+                hint={t("harness.memory.onHint")}
+                current={composerMemory() === "profile"}
+                disabled={activeSession()?.head.memory === false}
+                onPress={() => choose("profile")}
+              />
+              <OptionRow
+                testID="memory-option-off"
+                title={t("harness.memory.off")}
+                hint={t("harness.memory.offHint")}
+                current={composerMemory() === "off"}
+                onPress={() => choose("off")}
+              />
+              <Text class="text-[11px] text-muted-foreground px-1 pt-2">{t("harness.memoryForkHint")}</Text>
+            </View>
+          </Overlay>
+        </If>
+      </View>
+    </If>
   );
 }
 

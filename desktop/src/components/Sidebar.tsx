@@ -5,6 +5,7 @@ import {
   activeSessionId,
   attentionSectionList,
   chatsExpanded,
+  incognitoAvailable,
   isProjectExpanded,
   openNextGate,
   sessionAttention,
@@ -27,6 +28,7 @@ import {
   ChevronRightIcon,
   ComposeIcon,
   FolderIcon,
+  IncognitoIcon,
   MemoryIcon,
   MoreIcon,
   PlusIcon,
@@ -76,6 +78,11 @@ function SessionRow(props: { session: Session; place: "attention" | "list"; inde
       <If when={props.place === "list" && (props.depth ?? 0) > 0}>
         <View testID={`session-branch-${id()}`}
           class={`${BRANCH_INSET[props.depth ?? 0]} mr-2 w-[2px] self-stretch rounded-full bg-sidebar-border`} />
+      </If>
+      <If when={incognitoAvailable() && !props.session.head.memory}>
+        <View testID={`${prefix}-incognito-${id()}`} accessibilityLabel={t("sidebar.incognito")} class="mr-1.5">
+          <IncognitoIcon size={12} color={isSelected() ? "#e5e7eb" : undefined} />
+        </View>
       </If>
       <Text
         class={`line-clamp-1 text-[13px] flex-1 ${

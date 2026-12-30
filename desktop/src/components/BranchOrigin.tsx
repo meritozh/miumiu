@@ -7,6 +7,8 @@ import { Button } from "./ui";
 
 function changeLabel(change: BranchChange) {
   switch (change.kind) {
+    case "memory":
+      return t("chat.branch.incognito");
     case "effort":
       return t("chat.branch.switched", {
         from: formatReasoningEffort(change.from), to: formatReasoningEffort(change.to),

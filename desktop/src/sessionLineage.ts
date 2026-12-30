@@ -7,6 +7,7 @@ export type BranchChange =
   | { kind: "agent"; from: string; to: string }
   | { kind: "model"; from: string; to: string }
   | { kind: "effort"; from: ReasoningEffort | null; to: ReasoningEffort | null }
+  | { kind: "memory"; from: boolean; to: boolean }
   | { kind: "mode"; from: Mode; to: Mode };
 export interface BranchOrigin {
   source: Session | null;
@@ -84,6 +85,9 @@ export function branchOrigin(session: Session, all: Session[], models: ModelInfo
   }
   if (from.ceiling.runtime !== to.ceiling.runtime || from.ceiling.interaction !== to.ceiling.interaction) {
     changes.push({ kind: "mode", from: from.ceiling, to: to.ceiling });
+  }
+  if (from.memory !== to.memory) {
+    changes.push({ kind: "memory", from: from.memory, to: to.memory });
   }
   return { source, sourceRunning: source.state === "running" || source.state === "stopping", changes };
 }

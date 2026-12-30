@@ -125,6 +125,7 @@ sidebar:
   settings: "Settings"
   untitledChatA11y: "Untitled Chat"
   expired: "Expired"
+  incognito: "Incognito chat"
   pending: "Pending"
   pendingA11y: "Requests waiting for you: %{count}. Open a chat that has one."
   sessionPending: "%{count} waiting"
@@ -180,6 +181,13 @@ harness:
     auto: "Asks only before what can't be undone, where the harness has a reviewer to judge it."
     fullAccess: "Never asks."
   modePicker: "Mode"
+  memoryPicker: "Chat memory"
+  memory:
+    on: "Use memory"
+    onHint: "MiuMiu can use saved memories and learn from this chat."
+    off: "Incognito"
+    offHint: "MiuMiu won’t use saved memories or learn from this chat. Chat history is still saved."
+  memoryForkHint: "Switching to Incognito branches at the last finished turn. To use memory again, start a new chat."
   runtimeModes: "Runtime mode"
   modeForkHint: "Granting more access than this chat originally allowed starts a branch at the last finished turn."
   plan: "Plan"
@@ -216,6 +224,7 @@ topBar:
 
 chat:
   branch:
+    incognito: "Switched to Incognito"
     from: "Branched from %{title}"
     fromEarlier: "Branched from an earlier chat"
     switched: "Switched from %{from} to %{to}"

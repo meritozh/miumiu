@@ -23,8 +23,10 @@ type ProjectEdit = { name?: string; workspaceRoot?: string | null; instructions?
 type ForkRequest = { session: string; at: number | null };
 type ModeChange = { kind: "applied" } | { kind: "needsBranch"; mode: Mode };
 export type Agent = { kind: "builtin" } | { kind: "external"; profile: string } | ({ kind: "pinned" } & RouteConfig);
+export type SessionMemory = "profile" | "off";
 export type Options = {
   projectId: string | null;
+  memory?: SessionMemory;
   mode?: Partial<Mode>;
   agent?: Agent;
 };

@@ -125,6 +125,7 @@ sidebar:
   settings: "设置"
   untitledChatA11y: "未命名对话"
   expired: "已过期"
+  incognito: "无痕对话"
   pending: "待处理"
   pendingA11y: "等你回答的请求：%{count} 个。打开有请求的对话。"
   sessionPending: "%{count} 待处理"
@@ -180,6 +181,13 @@ harness:
     auto: "只在不可撤销的操作之前问，要 harness 有替你判断的审阅者。"
     fullAccess: "从不询问。"
   modePicker: "模式"
+  memoryPicker: "对话记忆"
+  memory:
+    on: "使用记忆"
+    onHint: "MiuMiu 可以使用已有记忆，也可以从本次对话中学习。"
+    off: "无痕"
+    offHint: "MiuMiu 不读取记忆，也不从本次对话中学习。对话记录仍会保存。"
+  memoryForkHint: "切换到无痕模式会从最近完成的轮次创建分支。如需重新使用记忆，请新建对话。"
   runtimeModes: "运行模式"
   modeForkHint: "超出本次对话最初授予的权限时，会从最近完成的轮次创建分支。"
   plan: "计划"
@@ -216,6 +224,7 @@ topBar:
 
 chat:
   branch:
+    incognito: "已切换到无痕模式"
     from: "从「%{title}」创建的分支"
     fromEarlier: "从较早的对话创建的分支"
     switched: "从 %{from} 切换到 %{to}"

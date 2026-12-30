@@ -6,7 +6,7 @@ function session(id: string, source?: string): Session {
   const ceiling: Mode = { runtime: "auto", interaction: "default" };
   return {
     head: {
-      id, parent: null, projectId: null, workspaceRoot: "/", agent: "test", ceiling, visibleFrom: 0,
+      id, parent: null, projectId: null, workspaceRoot: "/", agent: "test", memory: true, ceiling, visibleFrom: 0,
       route: { binding: "default", model: "old", reasoningEffort: null },
       forkedFrom: source ? { session: source, at: 1 } : null,
     },
@@ -55,6 +55,16 @@ test("branch origin distinguishes roots, missing sources and live sources", () =
       source: src, sourceRunning: state === "running" || state === "stopping", changes: [],
     });
   }
+});
+
+test("only the branch that drops memory announces Incognito", () => {
+  const src = session("a");
+  const branch = session("b", "a");
+  branch.head.memory = false;
+  expect(branchOrigin(branch, [src], [])?.changes).toEqual([{ kind: "memory", from: true, to: false }]);
+  const next = session("c", "b");
+  next.head.memory = false;
+  expect(branchOrigin(next, [branch], [])?.changes).toEqual([]);
 });
 
 test("branch changes use immutable heads, resolve names and suppress route changes across agents", () => {

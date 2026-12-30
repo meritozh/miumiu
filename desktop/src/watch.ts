@@ -23,6 +23,7 @@ export interface Head {
   projectId: string | null;
   workspaceRoot: string;
   agent: string;
+  memory: boolean;
   ceiling: Mode;
   visibleFrom: number;
 }

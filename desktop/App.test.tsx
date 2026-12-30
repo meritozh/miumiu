@@ -101,6 +101,7 @@ function createNativeStubs(opts: StubOptions) {
   const authenticated = !opts.unconfigured;
   const route = opts.unconfigured || opts.onlineWithoutRoute ? null : { model: "gpt-4o" };
   const first = session("sess-1", "New Chat", 1);
+  first.head.memory = !opts.grants || "knowledge/memory" in opts.grants;
   const initial = opts.bootstrapChatRoute !== undefined ? opts.bootstrapChatRoute : route;
   first.head.route = initial ? { binding: "default", model: initial.model, reasoningEffort: opts.bootstrapChatRoute?.reasoningEffort ?? null } : null;
   first.pending = opts.pending ?? [];
@@ -305,6 +306,7 @@ function createNativeStubs(opts: StubOptions) {
             branch.mode = { ...source.mode };
           } else {
             const agent = request.options?.agent;
+            branch.head.memory = bootstrap.features.includes("knowledge/memory") && request.options?.memory !== "off";
             branch.head.agent = agent?.profile ?? "builtin";
             const selected = agent?.kind === "pinned" ? agent : bootstrap.chatRoute;
             branch.head.route = branch.head.agent === "builtin" && selected ? {
@@ -518,10 +520,107 @@ test("ready workspace renders sidebar, toggles inspector, and opens settings", a
   expect(app.shows("id:settings-back-btn")).toBe(true);
 });
 
-test("a profile without a memory grant has no Memories entry", async () => {
+test("a profile without a memory grant has no Memories entry or Incognito controls", async () => {
   const { app } = await openApp({ needsSetup: false, grants: { "workspace/read": { configDigest: "test" } } });
   await app.waitFor("id:new-chat-btn");
   expect(app.shows("id:memories-btn")).toBe(false);
+  expect(app.shows("id:memory-picker-btn")).toBe(false);
+  expect(app.shows("id:session-incognito-sess-1")).toBe(false);
+});
+
+test("Incognito is a reversible draft choice until the first message opens a chat", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false, onlineWithoutRoute: true });
+  await app.waitFor("id:memory-picker-btn");
+  await app.press("id:memory-picker-btn");
+  await app.press("id:memory-option-off");
+  await app.waitFor("id:memory-incognito-label");
+  await app.press("id:memory-picker-btn");
+  expect(app.enabled("id:memory-option-on")).toBe(true);
+  await app.press("id:memory-option-on");
+  expect(app.shows("id:memory-incognito-label")).toBe(false);
+  await app.press("id:memory-picker-btn");
+  await app.press("id:memory-option-off");
+  await app.press("id:model-picker-btn");
+  await app.press("id:model-option-gpt-4o");
+  expect(stubs.opened).toEqual([]);
+  await app.type("id:composer-input", "hello");
+  await app.press("id:send-btn");
+  await app.waitFor("id:session-incognito-fork-1");
+  expect(stubs.opened).toEqual([{
+    options: { projectId: null, memory: "off", agent: { kind: "pinned", model: "gpt-4o", reasoningEffort: null } },
+  }]);
+  expect(stubs.getSentMessages()[0].sessionId).toBe("fork-1");
+  await app.press("id:memory-picker-btn");
+  await app.waitFor("Use memory");
+  expect(app.enabled("id:memory-option-on")).toBe(false);
+});
+
+test("an external chat takes the Incognito draft and a fresh draft resets to the profile", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false, onlineWithoutRoute: true, locale: "zh-CN" });
+  await app.press("id:memory-picker-btn");
+  await app.waitFor("使用记忆");
+  await app.press("id:memory-option-off");
+  await app.waitFor("无痕");
+  await app.press("id:harness-picker-btn");
+  await app.press("id:harness-option-reviewer");
+  await app.waitFor("id:session-incognito-fork-1");
+  expect(stubs.opened).toEqual([{
+    options: { projectId: null, memory: "off", agent: { kind: "external", profile: "reviewer" } },
+  }]);
+  await app.press("id:new-chat-btn");
+  await app.waitFor("id:model-picker-btn");
+  expect(app.shows("id:memory-incognito-label")).toBe(false);
+});
+
+test("switching a chat to Incognito branches once and keeps the original available", async () => {
+  const { app, stubs } = await openApp({ needsSetup: false });
+  await app.press("id:memory-picker-btn");
+  await app.press("id:memory-option-off");
+  await app.waitFor("id:branch-origin-change-memory");
+  await app.waitFor("id:session-incognito-fork-1");
+  expect(app.texts()).toContain("Switched to Incognito");
+  expect(app.texts()).toContain("Incognito");
+  expect(stubs.opened).toEqual([{
+    fork: { session: "sess-1", at: null },
+    options: {
+      projectId: null, memory: "off", agent: { kind: "builtin" },
+      mode: { runtime: "approval-required", interaction: "default" },
+    },
+  }]);
+  await app.press("id:memory-picker-btn");
+  expect(app.enabled("id:memory-option-on")).toBe(false);
+  await app.press("id:memory-option-off");
+  expect(stubs.opened.length).toBe(1);
+  await app.press("id:branch-origin-open");
+  await app.waitFor("id:memory-incognito-label", { state: "gone" });
+  expect(app.shows("id:session-incognito-sess-1")).toBe(false);
+});
+
+test("Incognito persists across effort, permission and agent branches", async () => {
+  const original = session("private", "Private");
+  original.head.memory = false;
+  original.head.route = { binding: "default", model: "gpt-4.1", reasoningEffort: null };
+  const wider = { runtime: "full-access", interaction: "default" };
+  const { app, stubs } = await openApp({ needsSetup: false, extraSessions: [original], branchMode: wider });
+  await app.press("id:session-row-private");
+  await app.waitFor("id:memory-incognito-label");
+  await app.press("id:model-picker-btn");
+  await app.press("id:effort-xhigh");
+  await app.waitFor("id:session-incognito-fork-1");
+  await app.press("id:mode-picker-btn");
+  await app.press("id:mode-option-full-access");
+  await app.waitFor("id:session-incognito-fork-2");
+  await app.press("id:harness-picker-btn");
+  await app.press("id:harness-option-reviewer");
+  await app.waitFor("id:session-incognito-fork-3");
+  expect(app.shows("id:branch-origin-change-memory")).toBe(false);
+  const agent = { kind: "pinned", model: "gpt-4.1", reasoningEffort: "xhigh" };
+  const options = { projectId: null, memory: "off", agent, mode: wider };
+  expect(stubs.opened).toEqual([
+    { fork: { session: "private", at: null }, options: { ...options, mode: { runtime: "approval-required", interaction: "default" } } },
+    { fork: { session: "fork-1", at: null }, options },
+    { fork: { session: "fork-2", at: null }, options: { ...options, agent: { kind: "external", profile: "reviewer" } } },
+  ]);
 });
 
 test("Settings saves effort alone and warns about matching default sessions", async () => {
@@ -667,6 +766,7 @@ test("an expired session is marked, shows why it is empty, and takes no message"
   );
   expect(app.texts()).toContain("This session expired, so it can't take new messages.");
   expect(app.enabled("id:composer-input")).toBe(false);
+  expect(app.enabled("id:memory-picker-btn")).toBe(false);
   expect(app.enabled("id:send-btn")).toBe(false);
   expect(stubs.getSentMessages().length).toBe(0);
 

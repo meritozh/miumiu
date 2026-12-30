@@ -337,6 +337,7 @@ impl Peer {
         }
         if !body["options"].is_null() {
             fork["head"]["projectId"] = body["options"]["projectId"].clone();
+            fork["head"]["memory"] = json!(body["options"]["memory"] != "off");
             let agent = &body["options"]["agent"];
             fork["head"]["route"] = match agent["kind"].as_str() {
                 Some("external") => {
@@ -637,6 +638,23 @@ fn setup_create_project_change_model_and_filter_workspace_through_native_binding
             let agent = &p.requests[2].1["options"]["agent"];
             assert_eq!(agent["kind"], "pinned");
             assert_eq!(agent["model"], "second");
+        },
+    );
+}
+
+#[test]
+fn incognito_branch_crosses_the_native_boundary() {
+    run(
+        |_| {},
+        |app, peer| {
+            app.wait_press("id:memory-picker-btn");
+            app.wait_press("id:memory-option-off");
+            app.wait_for("id:branch-origin-change-memory").unwrap();
+            app.wait_for(&format!("id:session-incognito-{FORK}")).unwrap();
+            let p = peer.lock().unwrap();
+            assert_eq!(p.requests[0].0, "open");
+            assert_eq!(p.requests[0].1["fork"], json!({"session":SID,"at":null}));
+            assert_eq!(p.requests[0].1["options"]["memory"], "off");
         },
     );
 }
