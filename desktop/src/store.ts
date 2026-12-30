@@ -22,7 +22,7 @@ import type {
   AppearanceMode, ArtifactRef, AttachmentRef, DaemonBootstrap, DistillationFailure, DistillationHealth,
   DistillationState, EnrichedTurn,
   LanguageSetting, MemoryClass, MemoryDetail, MemoryView, ModelInfo, ProjectRecord,
-  Gateway, ReasoningEffort, RouteConfig, SessionPurgePreview, SettingsSnapshot,
+  Gateway, ReasoningEffort, RouteConfig, SessionCapabilities, SessionPurgePreview, SettingsSnapshot,
   SubmitSetupRequest, UpdateSettingsRequest,
 } from "./types";
 
@@ -132,13 +132,13 @@ export function changeLayout(next: LayoutDoc): void {
 
 function adoptLayout(next: LayoutDoc): void {
   const loadMemory = !memoriesOpen() && visible(next, "memories");
-  const loadFiles = !inspectorOpen() && visible(next, "inspector");
+  const loadInspector = !inspectorOpen() && visible(next, "inspector");
   batch(() => {
     layout.set(next);
     markReading();
   });
   if (loadMemory) void loadMemories();
-  if (loadFiles) void refreshWorkspaceFiles();
+  if (loadInspector) refreshInspector();
 }
 
 export function resetLayout(): void {
@@ -526,7 +526,7 @@ function applyFrame(frame: SessionFrame) {
     if (frame.previous === null || entries.length) renderHistory();
     streamingText.set(draft?.text ?? "");
   });
-  if (inspectorOpen() && entries.some(e => e.kind === "turnEnd")) void refreshWorkspaceFiles();
+  if (inspectorOpen() && entries.some(e => e.kind === "turnEnd")) refreshInspector();
 }
 
 function follow(id: string | null) {
@@ -538,6 +538,8 @@ function follow(id: string | null) {
   imageLoadingPaths.clear();
   batch(() => {
     activeSessionId.set(id);
+    sessionCapabilities.set(null);
+    sessionCapabilitiesLoading.set(false);
     markReading();
     turns.set([]);
     olderBefore.set(null);
@@ -560,7 +562,7 @@ function follow(id: string | null) {
     }
     applyFrame(frame);
   });
-  if (inspectorOpen()) void refreshWorkspaceFiles();
+  if (inspectorOpen()) refreshInspector();
 }
 
 function roots(rows: Session[]) {
@@ -1260,6 +1262,7 @@ export async function changeMode(mode: Partial<Mode>) {
     const result = await bridge.changeMode(session.head.id, mode);
     if (generation !== sessionGeneration) return;
     if (result.kind === "needsBranch") return openBranch(session, agentOf(session), result.mode);
+    if (inspectorOpen()) void refreshCapabilities();
     await refreshSessions();
   });
 }
@@ -1329,6 +1332,34 @@ export const openArtifact = (path: string, reveal = false) =>
 
 export function toggleInspector(): void {
   changeLayout(togglePanel(layout(), "inspector", grantedFeatures()));
+}
+
+export const sessionCapabilities = signal<SessionCapabilities | null>(null);
+export const sessionCapabilitiesLoading = signal(false);
+let capabilityRead = 0;
+
+function refreshInspector() {
+  void refreshWorkspaceFiles();
+  void refreshCapabilities();
+}
+
+export async function refreshCapabilities(): Promise<void> {
+  const id = activeSessionId();
+  if (!id || activeSessionExpired()) return;
+  const generation = sessionGeneration;
+  const read = ++capabilityRead;
+  const current = () => generation === sessionGeneration && read === capabilityRead && id === activeSessionId();
+  sessionCapabilitiesLoading.set(true);
+  try {
+    const view = await bridge.sessionCapabilities(id);
+    if (current()) sessionCapabilities.set(view);
+  } catch (error) {
+    if (!current()) return;
+    sessionCapabilities.set(null);
+    showError(error);
+  } finally {
+    if (current()) sessionCapabilitiesLoading.set(false);
+  }
 }
 
 export async function refreshWorkspaceFiles(queryOverride?: string): Promise<void> {

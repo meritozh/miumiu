@@ -208,3 +208,42 @@ export interface SessionPurgePreview {
   blocked: string[];
   digest: string;
 }
+
+export type ToolState = "callable" | "refusedByMode" | "changed" | "unavailable" | "nextSession" | "hiddenByMode" | "ungranted";
+export interface ToolRow { name: string; state: ToolState }
+export type CatalogListing = "listed" | "truncated" | "omitted";
+export type ScriptState = "notExecutable" | "unconfined" | { tool: ToolState };
+export interface ScriptRow { name: string; state: ScriptState }
+export interface SkillRow {
+  name: string;
+  source: string;
+  described: boolean;
+  catalog: CatalogListing;
+  scripts: ScriptRow[];
+}
+export interface RejectedSkill { source: string; reason: string }
+export interface SkillsCapability { instructions: ToolState; skills: SkillRow[]; rejected: RejectedSkill[] }
+export interface McpServerRow { server: string; connected: boolean; tools: ToolRow[] }
+export type OntologyFault = "schemaMismatch" | "conflict";
+export type OntologyCapability = "unconfigured" | "ungranted" | "connecting" | "retrying"
+  | { disabled: OntologyFault } | { ready: ToolRow[] };
+export interface BuiltinCapabilities {
+  bound: boolean;
+  tools: ToolRow[];
+  skills: SkillsCapability;
+  mcp: McpServerRow[];
+  ontology: OntologyCapability;
+}
+export type AgentCapabilities = { builtin: BuiltinCapabilities } | { external: { profile: string; configured: boolean } };
+export interface ProfileGrant { id: string; revision: number; current: boolean }
+export interface FeatureRow { feature: string; granted: boolean }
+export interface MemoryAccess { reads: boolean; learns: boolean }
+export type EffectiveMode = import("./watch").Mode & { requested: import("./watch").RuntimeMode | null; fallback: boolean };
+export interface SessionCapabilities {
+  profile: ProfileGrant;
+  features: FeatureRow[];
+  ceiling: EffectiveMode;
+  mode: EffectiveMode;
+  memory: MemoryAccess;
+  agent: AgentCapabilities;
+}

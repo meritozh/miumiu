@@ -224,6 +224,11 @@ impl Peer {
                     .collect(),
             ),
             Request::OpenSession(body) => self.open(json!(convert::open(body))),
+            Request::SessionCapabilities { session_id } => {
+                assert!(self.bootstrap["sessions"].as_array().unwrap().iter()
+                    .any(|s| s["head"]["id"] == json!(session_id)));
+                Response::SessionCapabilities(decode(&fixture()["capabilities"]))
+            }
             Request::GetSession { session_id } => {
                 let row = self.bootstrap["sessions"]
                     .as_array()
@@ -626,6 +631,8 @@ fn setup_create_project_change_model_and_filter_workspace_through_native_binding
             app.wait_for("Other model").unwrap();
             app.wait_press("id:inspector-toggle-btn");
             app.wait_for("notes.md").unwrap();
+            app.wait_press("id:inspector-capabilities-details");
+            app.wait_for("read_file · Callable").unwrap();
             app.wait_type("id:inspector-file-search", "pdf");
             app.wait_for_gone("notes.md", Duration::from_secs(3))
                 .unwrap();

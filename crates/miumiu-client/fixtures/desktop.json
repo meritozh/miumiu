@@ -42,7 +42,7 @@
     ],
     "ceiling": { "runtime": "approval-required", "interaction": "default", "requested": null, "fallback": false },
     "mode": { "runtime": "approval-required", "interaction": "default", "requested": null, "fallback": false },
-    "memory": { "reads": true, "learns": false },
+    "memory": { "reads": false, "learns": true },
     "agent": { "external": { "profile": "acp-demo", "configured": true } }
   },
   "memoryReview": {

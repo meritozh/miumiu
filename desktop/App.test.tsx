@@ -8,6 +8,7 @@ const memory = (id: string, memoryClass: string, tier: string, text: string, rev
 });
 
 interface StubOptions {
+  capabilities?: (id: string) => string | Promise<string>;
   extraMemories?: ReturnType<typeof memory>[];
   outdatedMember?: string;
   failMemoryPage?: string;
@@ -291,6 +292,7 @@ function createNativeStubs(opts: StubOptions) {
           return "null";
         },
         "MiuMiuNative.listSessions": () => JSON.stringify(bootstrap.sessions),
+        "MiuMiuNative.sessionCapabilities": opts.capabilities ?? (() => JSON.stringify(fixture.capabilities)),
         "MiuMiuNative.session": (id: string) => JSON.stringify(bootstrap.sessions.find(s => s.head.id === id)),
         "MiuMiuNative.openSession": (raw: string) => {
           const request = JSON.parse(raw);
@@ -497,6 +499,79 @@ test("settings can clear a saved gateway key without disclosing it", async () =>
   await app.press("id:save-settings-btn");
   await app.waitFor("Settings saved.");
   expect(stubs.getSettingsUpdates()[0].magpie).toEqual({ clearApiKey: true });
+});
+
+const capabilityHint = "Changes apply to new sessions. Branch or open a new chat.";
+const externalNotice = "The external harness runs its own tools, skills and MCP servers. MiuMiu neither defines nor forwards them.";
+
+test("Inspector expands builtin grants and provider states and refreshes memory access", async () => {
+  let view = fixture.capabilities;
+  const { app } = await openApp({ needsSetup: false, capabilities: () => JSON.stringify(view) });
+  await app.press("id:inspector-toggle-btn");
+  await app.waitFor(capabilityHint);
+  await app.press("id:inspector-capabilities-details");
+  await app.waitFor("read_file · Callable");
+  for (const line of ["Read workspace", "Guide · guide · Listed", "check.sh · Callable",
+    "Rejected · duplicate · duplicate skill name", "remote · Connected", "mcp__remote__echo · Next session",
+    "lookup · Definition changed", "Memory reads · On / Learning · Off"]) {
+    expect(app.texts()).toContain(line);
+  }
+  view = { ...view, memory: { reads: false, learns: false } };
+  await app.press("id:inspector-capabilities-refresh");
+  await app.waitFor("Memory reads · Off / Learning · Off");
+});
+
+test("external sessions show frozen grants and a stale profile hint without builtin tools", async () => {
+  const external = fixture.externalCapabilities;
+  const { app } = await openApp({ needsSetup: false, capabilities: () => JSON.stringify({
+    ...external, profile: { ...external.profile, current: false },
+  }) });
+  await app.press("id:inspector-toggle-btn");
+  await app.waitFor(externalNotice);
+  expect(app.texts()).toContain("Read workspace");
+  expect(app.texts()).toContain(capabilityHint);
+  expect(app.texts()).toContain("Memory reads · Off / Learning · On");
+  expect(app.shows("id:inspector-capabilities-details")).toBe(false);
+  expect(app.shows("Core tools")).toBe(false);
+});
+
+test("mode and turn refreshes supersede an older read of the same session", async () => {
+  let release!: (value: string) => void;
+  const delayed = new Promise<string>(resolve => { release = resolve; });
+  let response: string | Promise<string> = delayed;
+  const { app } = await openApp({ needsSetup: false, capabilities: () => response });
+  await app.press("id:inspector-toggle-btn");
+  await app.waitFor("Loading capabilities…");
+  const plan = { ...fixture.capabilities, mode: { ...fixture.capabilities.mode, interaction: "plan" } };
+  response = JSON.stringify(plan);
+  await app.press("id:mode-picker-btn");
+  await app.press("id:mode-plan-toggle");
+  const current = "Ceiling · Approval required / Current · Plan · Approval required";
+  await app.waitFor(current);
+  release(JSON.stringify(fixture.capabilities));
+  await app.wait(0);
+  expect(app.texts()).toContain(current);
+  response = JSON.stringify({ ...plan, memory: { reads: true, learns: true } });
+  await app.host.send("watch-sess-1", fixture.snapshot);
+  await app.host.send("watch-sess-1", fixture.delta);
+  await app.waitFor("Memory reads · On / Learning · On");
+});
+
+test("a delayed Inspector response cannot replace the next session's capabilities", async () => {
+  let release!: (value: string) => void;
+  const delayed = new Promise<string>(resolve => { release = resolve; });
+  const { app } = await openApp({
+    needsSetup: false, extraSessions: [otherChat],
+    capabilities: id => id === "sess-1" ? delayed : JSON.stringify(fixture.externalCapabilities),
+  });
+  await app.press("id:inspector-toggle-btn");
+  await app.waitFor("Loading capabilities…");
+  await app.press("id:session-row-sess-2");
+  await app.waitFor(externalNotice);
+  release(JSON.stringify(fixture.capabilities));
+  await app.wait(0);
+  expect(app.texts()).toContain(externalNotice);
+  expect(app.shows("id:inspector-capabilities-details")).toBe(false);
 });
 
 test("ready workspace renders sidebar, toggles inspector, and opens settings", async () => {

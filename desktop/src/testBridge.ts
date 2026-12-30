@@ -32,7 +32,7 @@ bridge.watchSession = (id, listener) => subscription<SessionFrame>(`watch-${id}`
 
 // Module stand-ins send only an error message. Restore the structured fields
 // that the real JsError carries, without parsing server text in production.
-for (const name of ["readLayout", "putLayout", "deleteLayout", "submitGate", "purgeSession",
+for (const name of ["sessionCapabilities", "readLayout", "putLayout", "deleteLayout", "submitGate", "purgeSession",
   "editMemory", "confirmMemory", "undoMerge", "forgetMemory"] as const) {
   const call = bridge[name] as (...args: unknown[]) => Promise<unknown>;
   Object.assign(bridge, {

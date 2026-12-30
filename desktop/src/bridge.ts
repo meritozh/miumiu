@@ -5,7 +5,7 @@ import { LAYOUT_FORMAT, type LayoutDoc } from "./layout/doc";
 import { excerpt, type Entry, type GateCommand, type InboxFrame, type Mode, type Session, type SessionFrame } from "./watch";
 import type {
   AttachmentRef, DaemonBootstrap, LaunchState, MemoryClass, MemoryDetail, MemoryPage,
-  MemoryQuery, MemoryView, ProjectRecord, RouteConfig, SessionImage, SessionPurgePreview,
+  MemoryQuery, MemoryView, ProjectRecord, RouteConfig, SessionCapabilities, SessionImage, SessionPurgePreview,
   SettingsSnapshot, Gateway, MagpieOverride, SubmitSetupRequest, UpdateSettingsRequest,
   UpdateSettingsResponse,
 } from "./types";
@@ -114,6 +114,7 @@ export const bridge = {
     const id = await decode<string>(api.openSession(JSON.stringify({ fork, options })));
     return decode<Session>(api.session(id));
   },
+  sessionCapabilities: (id: string) => decode<SessionCapabilities>(api.sessionCapabilities(id)),
   async sessionImage(id: string, image: SessionImage) {
     const encoded = await decode<string>(api.sessionBlob(id, image.blob));
     return `data:${image.mime};base64,${encoded}`;

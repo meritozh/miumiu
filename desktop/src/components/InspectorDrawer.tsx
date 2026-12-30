@@ -17,7 +17,8 @@ import {
   workspaceFiles,
 } from "../store";
 import { FileDocIcon } from "./Icons";
-import { accentBlue, Button } from "./ui";
+import { SessionCapabilities } from "./SessionCapabilities";
+import { accentBlue } from "./ui";
 
 function resolveWorkspacePath(file: string): string {
   if (file.startsWith("/")) return file;
@@ -148,6 +149,10 @@ export function InspectorDrawer() {
                   </Each>
                 </View>
               </If>
+            </Section>
+
+            <Section title={t("inspector.capabilities.title")}>
+              <SessionCapabilities />
             </Section>
           </View>
         </Scroll>
