@@ -1,4 +1,8 @@
 {
+  "sessionSearch": {
+    "hits": [{ "sessionId": "01940101-0000-7000-8000-000000000001", "titleMatch": false, "excerpt": "deploy to staging" }],
+    "truncated": false
+  },
   "capabilities": {
     "profile": { "id": "standard", "revision": 4, "current": true },
     "features": [

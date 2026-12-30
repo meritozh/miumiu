@@ -314,6 +314,31 @@ fn session_commands_use_shared_payloads_and_surface_gate_conflicts() {
 }
 
 #[test]
+fn search_sessions_round_trips_query_and_hits() {
+    let fake = Fake::commands(|request| {
+        let Request::SearchSessions(q) = request else {
+            panic!("unexpected request")
+        };
+        assert_eq!(q.query, "deploy");
+        assert_eq!(q.limit, None);
+        Ok(Response::SessionSearch(
+            serde_json::from_value(fixture()["sessionSearch"].clone()).unwrap(),
+        ))
+    });
+    exercise(
+        fake,
+        r#"
+        const search = JSON.parse(await api.searchSessions(JSON.stringify({query: "deploy"})));
+        const [hit] = search.hits;
+        result.set([session === hit.sessionId, hit.titleMatch, hit.excerpt, search.truncated].join(" "));
+    "#,
+        |app| {
+            app.wait_for("true false deploy to staging false").unwrap();
+        },
+    );
+}
+
+#[test]
 fn layout_and_memory_edits_preserve_the_displayed_revisions() {
     let fake = Fake::commands(|request| {
         Ok(match request {

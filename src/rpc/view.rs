@@ -45,6 +45,21 @@ fn head(head: HeadRecord) -> wire::Head {
     }
 }
 
+pub(super) fn search(result: mmdb::SessionSearch) -> wire::SessionSearch {
+    wire::SessionSearch {
+        hits: result
+            .hits
+            .into_iter()
+            .map(|hit| wire::SessionSearchHit {
+                session_id: hit.root.0,
+                title_match: hit.title,
+                excerpt: hit.excerpt,
+            })
+            .collect(),
+        truncated: result.truncated,
+    }
+}
+
 pub(super) fn session(row: SessionSummary) -> wire::Session {
     wire::Session {
         head: head(row.head),

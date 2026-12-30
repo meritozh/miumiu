@@ -375,6 +375,30 @@ fn input(text: &str) -> wire::rpc::Input {
 }
 
 #[tokio::test]
+async fn session_search_tracks_rename_and_purge() {
+    let server = Server::start([]).await;
+    let (a, b) = (&server.a, &server.b);
+    let id = a.open(&wire::Open::default()).await.unwrap();
+    let mut query = wire::SessionSearchQuery {
+        query: "dep".into(),
+        limit: None,
+    };
+    a.set_title(id, Some("Deployment".into())).await.unwrap();
+    let result = b.search_sessions(&query).await.unwrap();
+    assert_eq!(result.hits.len(), 1);
+    assert_eq!(result.hits[0].session_id, id);
+    assert!(result.hits[0].title_match);
+    a.set_title(id, Some("Release".into())).await.unwrap();
+    assert!(b.search_sessions(&query).await.unwrap().hits.is_empty());
+    query.query = "release".into();
+    assert_eq!(b.search_sessions(&query).await.unwrap().hits.len(), 1);
+    let preview = a.preview_purge(id).await.unwrap();
+    assert!(a.purge(id, preview.digest).await.unwrap().purged);
+    assert!(b.search_sessions(&query).await.unwrap().hits.is_empty());
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn frozen_media_and_history_survive_a_fork_and_digest_confirmed_purge() {
     use base64::{engine::general_purpose::STANDARD, Engine};
     use miumiu_core::permission::InteractionMode;

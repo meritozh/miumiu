@@ -22,7 +22,7 @@ pub use miumiu_core::session::SessionId;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 pub const EXIT_LEASE_BUSY: i32 = 75;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +141,7 @@ pub enum Request {
     },
     WorkspaceFiles(crate::WorkspaceFilesQuery),
     ListSessions,
+    SearchSessions(crate::SessionSearchQuery),
     OpenSession(Open),
     GetSession {
         session_id: Uuid,
@@ -238,6 +239,7 @@ pub enum Response {
     },
     WorkspaceFiles(crate::WorkspaceFiles),
     Sessions(Vec<Session>),
+    SessionSearch(crate::SessionSearch),
     SessionOpened(Uuid),
     SessionCapabilities(Box<miumiu_core::capabilities::SessionCapabilities>),
     Session(Session),

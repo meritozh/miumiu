@@ -113,6 +113,14 @@ fn all_client_frames_and_commands() {
         },
         WorkspaceFiles(Default::default()),
         ListSessions,
+        SearchSessions(crate::SessionSearchQuery {
+            query: "dep".into(),
+            limit: None,
+        }),
+        SearchSessions(crate::SessionSearchQuery {
+            query: "deploy".into(),
+            limit: Some(20),
+        }),
         OpenSession(Open {
             fork: Some(crate::ForkRequest {
                 session: id,
@@ -379,6 +387,14 @@ fn all_response_payloads() {
             files: vec!["a".into()],
         }),
         Response::Sessions(vec![]),
+        Response::SessionSearch(crate::SessionSearch {
+            hits: vec![crate::SessionSearchHit {
+                session_id: id,
+                title_match: true,
+                excerpt: None,
+            }],
+            truncated: false,
+        }),
         Response::SessionOpened(id),
         Response::SessionCapabilities(serde_json::from_value(
             serde_json::from_str::<serde_json::Value>(include_str!("../../fixtures/desktop.json"))

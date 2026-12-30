@@ -169,6 +169,15 @@ impl RpcClient {
         Ok(Revision { revision: v })
     }
 
+    pub async fn search_sessions(&self, query: &SessionSearchQuery) -> Reply<SessionSearch> {
+        let Response::SessionSearch(v) =
+            self.request(Request::SearchSessions(query.clone())).await?
+        else {
+            return Err(unexpected());
+        };
+        Ok(v)
+    }
+
     pub async fn sessions(&self) -> Reply<Vec<Session>> {
         let Response::Sessions(v) = self.request(Request::ListSessions).await? else {
             return Err(unexpected());

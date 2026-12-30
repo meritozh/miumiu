@@ -22,6 +22,17 @@ pub(crate) async fn all(app: &Composition) -> Result<Vec<wire::Session>, RpcErro
         .collect())
 }
 
+pub(crate) async fn search(
+    app: &Composition,
+    query: wire::SessionSearchQuery,
+) -> Reply<wire::SessionSearch> {
+    Ok(view::search(
+        app.kernel()
+            .search_sessions(query.query, query.limit.unwrap_or(20))
+            .await?,
+    ))
+}
+
 pub(crate) async fn read(app: &Composition, id: Uuid) -> Reply<wire::Session> {
     Ok(view::session(app.kernel().head(SessionId(id)).await?))
 }

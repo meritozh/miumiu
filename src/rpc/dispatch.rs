@@ -119,6 +119,7 @@ pub(super) async fn ready(app: &Composition, request: Request) -> Reply<Response
                 .map(convert::session)
                 .collect(),
         ),
+        SearchSessions(q) => Response::SessionSearch(sessions::search(app, q).await?),
         OpenSession(body) => {
             Response::SessionOpened(sessions::open(app, convert::open(body)).await?)
         }

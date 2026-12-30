@@ -188,6 +188,13 @@ impl MiuMiuNative {
         )
     }
 
+    /// Search local session titles and Owner-visible text.
+    pub fn search_sessions(query_json: String) -> Later<String> {
+        rpc::request(query_json, |client, query| async move {
+            client.search_sessions(&query).await
+        })
+    }
+
     /// List WorkspaceFiles scoped by WorkspaceFilesQuery.
     pub fn workspace_files(query_json: String) -> Later<String> {
         rpc::request(query_json, |client, query| async move {

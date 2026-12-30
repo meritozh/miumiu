@@ -223,6 +223,10 @@ impl Peer {
                     .map(convert::session)
                     .collect(),
             ),
+            Request::SearchSessions(q) => {
+                self.record("search", json!(q));
+                Response::SessionSearch(decode(&fixture()["sessionSearch"]))
+            }
             Request::OpenSession(body) => self.open(json!(convert::open(body))),
             Request::SessionCapabilities { session_id } => {
                 assert!(self.bootstrap["sessions"].as_array().unwrap().iter()
