@@ -21,7 +21,7 @@ MiuMiu 是用 Rust 编写的模块化个人智能体。各项能力在编译期�
 ### Layout
 
 - `crates/miumiu-core/` 定义会话、条目、权限和模型等领域类型及纯决策逻辑，不依赖异步运行时、数据库或 HTTP 客户端。
-- `src/kernel/` 驱动会话树、审批、取消和恢复。Committer 将持久化变更串行提交到 `crates/mmdb/` 的单个 v9 数据库（格式见 `crates/mmdb/src/store/mod.rs`）。
+- `src/kernel/` 驱动会话树、审批、取消和恢复。Committer 将持久化变更串行提交到 `crates/mmdb/` 的单个 v10 数据库（格式见 `crates/mmdb/src/store/mod.rs`）。
 - `crates/miumiu-core/src/alignment.rs` 定义分级与 `AlignmentProvider`。内核在 `src/kernel/mod.rs` 冻结卡片，在 `src/kernel/tree/memory.rs` 发布增量。`src/memory/` 提供默认 FactCard、蒸馏与过期维护。
 - `src/ontology/` 在内核启动后通过 Streamable HTTP 发现可选的本体 MCP 工具。需配置 `ontology` 并授予 `knowledge/ontology`，见 `src/composition/application.rs`。
 - `src/composition/` 在编译期静态装配内核、模型、工具和外部 ACP 智能体，管理后台任务与有序停机。

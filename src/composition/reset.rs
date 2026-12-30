@@ -72,7 +72,11 @@ impl StateLease<'_> {
             state.display()
         );
         let mut leases = Vec::new();
-        for store in [PathBuf::from(&paths.store_dir), state.join("mmdb-v8")] {
+        for store in [
+            PathBuf::from(&paths.store_dir),
+            state.join("mmdb-v9"),
+            state.join("mmdb-v8"),
+        ] {
             if store.try_exists()? {
                 leases.push(
                     StoreLease::acquire(store)
@@ -137,14 +141,30 @@ mod tests {
     }
 
     #[test]
-    fn v8_store_and_capability_require_an_explicit_reset_to_v9() {
+    fn v9_store_requires_an_explicit_reset_after_its_lease_is_released() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
+        paths.bootstrap_directories().unwrap();
+        let legacy = Path::new(&paths.state_dir).join("mmdb-v9");
+        fs::create_dir(&legacy).unwrap();
+        let err = check_store_formats(&paths).unwrap_err().to_string();
+        assert!(err.contains("mmdb-v10") && err.contains("Confirm reset"));
+        let lease = StoreLease::acquire(&legacy).unwrap();
+        assert!(retire_state(&paths).is_err());
+        assert!(legacy.is_dir());
+        drop(lease);
+        assert!(retire_state(&paths).unwrap().join("mmdb-v9").is_dir());
+    }
+
+    #[test]
+    fn v8_store_and_capability_require_an_explicit_reset_to_v10() {
         let temp = tempfile::tempdir().unwrap();
         let paths = RuntimePaths::resolve(temp.path().to_str().unwrap());
         paths.bootstrap_directories().unwrap();
         let state = Path::new(&paths.state_dir);
         fs::write(state.join("memory-operator-v8.capability"), "legacy").unwrap();
         let err = check_store_formats(&paths).unwrap_err().to_string();
-        assert!(err.contains("mmdb-v9") && err.contains("Confirm reset"));
+        assert!(err.contains("mmdb-v10") && err.contains("Confirm reset"));
         fs::create_dir(state.join("mmdb-v8")).unwrap();
         assert!(check_store_formats(&paths).is_err());
         assert!(!Path::new(&paths.store_dir).exists());

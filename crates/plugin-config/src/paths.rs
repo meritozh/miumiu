@@ -36,7 +36,7 @@ impl RuntimePaths {
             root: normalized.to_string(),
             config: s(&root_path.join("config.json")),
             state_dir: s(&state_dir),
-            store_dir: s(&state_dir.join("mmdb-v9")),
+            store_dir: s(&state_dir.join("mmdb-v10")),
             data_dir: s(&data_dir),
             agents_dir: s(&root_path.join("agents")),
             run_dir: s(&run_dir),
@@ -83,7 +83,7 @@ mod tests {
                 paths.skills_dir.as_str(),
             ],
             [
-                "/tmp/miumiu", "/tmp/miumiu/config.json", "/tmp/miumiu/state-v2", "/tmp/miumiu/state-v2/mmdb-v9",
+                "/tmp/miumiu", "/tmp/miumiu/config.json", "/tmp/miumiu/state-v2", "/tmp/miumiu/state-v2/mmdb-v10",
                 "/tmp/miumiu/data",
                 "/tmp/miumiu/agents", "/tmp/miumiu/run",
                 "/tmp/miumiu/run/daemon.log",

@@ -172,7 +172,7 @@ async fn setup_ready_commands_streams_and_restart_share_one_durable_state() {
     assert!(data.chat_route.is_some() && !data.magpie.models.is_empty());
     assert!(!Path::new(&paths.run_dir).join("miumiu.pid").exists());
     assert!(!Path::new(&paths.state_dir)
-        .join("memory-operator-v9.capability")
+        .join("memory-operator-v10.capability")
         .exists());
 
     let mut inbox = client
@@ -285,7 +285,7 @@ async fn setup_ready_commands_streams_and_restart_share_one_durable_state() {
 async fn legacy_reset_requires_confirmation_and_retains_the_lease_through_setup() {
     let (_dir, paths) = root();
     paths.bootstrap_directories().unwrap();
-    let legacy = Path::new(&paths.state_dir).join("mmdb-v8");
+    let legacy = Path::new(&paths.state_dir).join("mmdb-v9");
     fs::create_dir(&legacy).unwrap();
     fs::write(legacy.join("proof"), "keep").unwrap();
     let (child, client) = connect(&paths).await;
@@ -313,7 +313,7 @@ async fn legacy_reset_requires_confirmation_and_retains_the_lease_through_setup(
         .unwrap()
         .path();
     assert_eq!(
-        fs::read_to_string(old.join("mmdb-v8/proof")).unwrap(),
+        fs::read_to_string(old.join("mmdb-v9/proof")).unwrap(),
         "keep"
     );
     assert!(!Path::new(&paths.store_dir).exists());

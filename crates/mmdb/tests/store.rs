@@ -32,7 +32,7 @@ fn snapshot_keeps_the_exclusive_lease_until_its_last_read() {
     let snapshot = store.snapshot();
     let era = snapshot.era().clone();
     assert_eq!(
-        require_managed_store(&root, "mmdb-v9")
+        require_managed_store(&root, "mmdb-v10")
             .unwrap()
             .manifest()
             .store_era_id(),
@@ -65,7 +65,7 @@ fn open_rejects_legacy_incomplete_and_wrong_era_roots() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("store");
     std::fs::create_dir(&root).unwrap();
-    StoreManifest::new("mmdb-v8", Default::default())
+    StoreManifest::new("mmdb-v9", Default::default())
         .unwrap()
         .write_new(&root)
         .unwrap();

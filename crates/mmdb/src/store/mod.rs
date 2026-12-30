@@ -1,4 +1,4 @@
-//! Exclusive mmdb-v9 store. A ReadView pins one cross-keyspace snapshot
+//! Exclusive mmdb-v10 store. A ReadView pins one cross-keyspace snapshot
 //! and the lease, so reopening requires dropping all views of the old era.
 mod blobs;
 mod commit;
@@ -25,7 +25,7 @@ use std::{fs, io, path::Path, sync::Arc};
 pub use read::ReadView;
 pub use settings::{Setting, SettingKey};
 
-pub const STORE_FORMAT_ID: &str = "mmdb-v9";
+pub const STORE_FORMAT_ID: &str = "mmdb-v10";
 const IDENTITY: &[u8] = b"identity";
 const VISIBILITY: &[u8] = b"visibility";
 const HINTS: &[u8] = b"change-hints";
@@ -62,7 +62,7 @@ pub enum StoreError {
     Io(#[from] io::Error),
     #[error("store encoding: {0}")]
     Codec(#[from] serde_json::Error),
-    #[error("corrupt mmdb-v9 store: {0}")]
+    #[error("corrupt mmdb-v10 store: {0}")]
     Corrupt(&'static str),
     #[error("invalid change: {0}")]
     Invalid(&'static str),
@@ -147,6 +147,7 @@ struct Storage {
 
 struct Spaces {
     sessions: Space,
+    session_terms: Space,
     log: Space,
     turns: Space,
     gates: Space,
@@ -171,6 +172,7 @@ impl Spaces {
         };
         Ok(Self {
             sessions: space("sessions")?,
+            session_terms: space("session_terms")?,
             log: space("log")?,
             turns: space("turns")?,
             gates: space("gates")?,
