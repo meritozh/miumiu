@@ -136,6 +136,7 @@ pub enum Applied {
 pub struct ProposalResult {
     pub changed: Vec<Uuid>,
     pub fenced: usize,
+    pub redundant: usize,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -305,6 +306,7 @@ impl Store {
         let mut write = Writer {
             events: Vec::new(),
             fenced: 0,
+            redundant: 0,
             storage,
             cursor,
             now_ms,
@@ -348,7 +350,7 @@ impl Store {
             } => {
                 write.remember(&mut tx, *source, *class, text)?;
                 // A skipped model proposal has no watermark to advance.
-                if write.fenced != 0 {
+                if write.events.is_empty() {
                     return Ok((None, write.proposals()));
                 }
                 write.proposals()
@@ -363,6 +365,7 @@ impl Store {
 
 struct Writer<'a> {
     fenced: usize,
+    redundant: usize,
     events: Vec<MemoryEvent>,
     storage: &'a Storage,
     cursor: CommitCursor,
@@ -374,6 +377,7 @@ impl Writer<'_> {
         Applied::Proposals(ProposalResult {
             changed: self.events.iter().map(MemoryEvent::fact).collect(),
             fenced: self.fenced,
+            redundant: self.redundant,
         })
     }
 
@@ -604,6 +608,15 @@ impl Writer<'_> {
             self.fenced += 1;
             return Ok(());
         }
+        // Include a revision's own posting: rewriting it to the same
+        // statement must not change its evidence, tier or revision.
+        if self
+            .storage
+            .same_statement(tx, target.class(), target.scope(), &text, &[])?
+        {
+            self.redundant += 1;
+            return Ok(());
+        }
         self.save(tx, target, text, sources, provenance).map(drop)
     }
 
@@ -715,6 +728,13 @@ impl Target {
         match self {
             Self::Add(class, _) => *class,
             Self::Revise(fact) => fact.item.class,
+        }
+    }
+
+    fn scope(&self) -> &Scope {
+        match self {
+            Self::Add(_, scope) => scope,
+            Self::Revise(fact) => &fact.item.scope,
         }
     }
 }

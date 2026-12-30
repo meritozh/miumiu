@@ -635,3 +635,65 @@ async fn memory_delta_waits_for_the_next_owner_turn_and_never_repeats_a_withdraw
     assert!(removed.through() > first.through());
     kernel.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn duplicate_model_remember_succeeds_without_a_cursor() {
+    use crate::kernel::memory::ModelMemory;
+    let dir = tempfile::tempdir().unwrap();
+    let echo = Arc::new(Echo::read());
+    let model = MockModel::from_stream_turns([
+        vec![Mock::tool_call(
+            "a",
+            "echo",
+            serde_json::json!({"text":"block"}),
+        )],
+        vec![Mock::text("ok")],
+    ]);
+    let kernel = Kernel::start(
+        mmdb::Store::create(dir.path().join("store")).unwrap(),
+        Drivers {
+            tools: echo.clone(),
+            ..drivers(dir.path(), model)
+        },
+    )
+    .unwrap();
+    let mut open = chat(dir.path());
+    open.disclose_memory = true;
+    let id = kernel.open(open).await.unwrap();
+    kernel
+        .submit(id, input("tea", WhenBusy::Reject))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), echo.entered.notified())
+        .await
+        .unwrap();
+    let head = kernel.head(id).await.unwrap().head;
+    let memory =
+        ModelMemory::for_turn(&kernel.reader, &kernel.writer, &head.spec, Some(1), 1).unwrap();
+    assert!(memory
+        .remember("green tea".into(), Personal)
+        .await
+        .unwrap()
+        .contains("proposed"));
+    let before = kernel.inbox(None).next().await.unwrap().cursor;
+    assert_eq!(
+        memory
+            .remember(" GREEN\u{3000}Tea ".into(), Personal)
+            .await
+            .unwrap(),
+        "Already in memory; nothing proposed."
+    );
+    assert_eq!(kernel.inbox(None).next().await.unwrap().cursor, before);
+    assert_eq!(
+        kernel
+            .memories(None, None, 10)
+            .await
+            .unwrap()
+            .memories
+            .len(),
+        1
+    );
+    echo.release.notify_one();
+    through_turn(&mut kernel.watch(id, None), 1).await;
+    kernel.shutdown().await.unwrap();
+}

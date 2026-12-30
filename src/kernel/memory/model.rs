@@ -146,6 +146,7 @@ impl<'a> ModelMemory<'a> {
         match result.changed.as_slice() {
             [id] => Ok(format!("[inferred] {id} proposed for Owner review.")),
             [] if result.fenced == 1 => Err(Rejection::Denied.into()),
+            [] if result.redundant == 1 => Ok("Already in memory; nothing proposed.".into()),
             _ => Err(mmdb::StoreError::Corrupt("invalid model proposal count").into()),
         }
     }

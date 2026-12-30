@@ -8,6 +8,7 @@ const MATCH_POSTINGS: usize = 4096;
 const MAX_QUERY_BYTES: usize = 4096;
 const MAX_MATCH_BYTES: usize = 64 * 1024;
 const ORDER: &[u8] = b"memory-order/";
+const KNOWLEDGE: &[u8] = b"knowledge";
 
 fn class_tag(class: FactClass) -> u8 {
     match class {
@@ -33,20 +34,49 @@ fn partition(class: FactClass, scope: &Scope) -> Vec<u8> {
 impl Storage {
     // Keys are scope digest || term digest || fact UUID. Tag phrase and
     // token streams separately even when the query is one word.
-    fn terms(&self, text: &str, partition: &[u8]) -> Vec<[u8; 64]> {
-        let digest = |bytes: &[u8]| blake3::keyed_hash(&self.identity.digest_key, bytes);
+    fn term_prefix(&self, partition: &[u8]) -> impl Fn(u8, &str) -> [u8; 64] + '_ {
+        let digest = move |bytes: &[u8]| blake3::keyed_hash(&self.identity.digest_key, bytes);
         let scope = digest(partition);
-        let term = |kind, token: &str| {
+        move |kind, token: &str| {
             let mut prefix = [0; 64];
             prefix[..32].copy_from_slice(scope.as_bytes());
             prefix[32..].copy_from_slice(digest(&[&[kind], token.as_bytes()].concat()).as_bytes());
             prefix
-        };
+        }
+    }
+
+    fn terms(&self, text: &str, partition: &[u8]) -> Vec<[u8; 64]> {
+        let term = self.term_prefix(partition);
         let phrase = normalize_statement(text);
         let mut terms = vec![term(1, &phrase)];
         let tokens = tokenize(text).into_iter().collect::<BTreeSet<_>>();
         terms.extend(tokens.iter().map(|word| term(0, word)));
         terms
+    }
+
+    /// Every live global knowledge fact posts to KNOWLEDGE, even tool claims
+    /// withheld from recall. Other classes and scopes use the scoped posting.
+    /// Read the writer's view so earlier changes in this round count too.
+    pub(super) fn same_statement(
+        &self,
+        tx: &Tx<'_>,
+        class: FactClass,
+        scope: &Scope,
+        text: &str,
+        except: &[Uuid],
+    ) -> Result<bool> {
+        let stream = match (class, scope) {
+            (FactClass::Knowledge, Scope::Global) => KNOWLEDGE,
+            _ => &partition(class, scope),
+        };
+        let phrase = self.term_prefix(stream)(1, &normalize_statement(text));
+        for row in tx.prefix(&self.spaces.postings, phrase) {
+            let id = Uuid::from_bytes(fixed(&row.key()?[phrase.len()..])?);
+            if !except.contains(&id) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn keys(&self, fact: &Fact, mut visit: impl FnMut(&Space, Vec<u8>)) {
@@ -66,7 +96,7 @@ impl Storage {
             }
         };
         if item.class == FactClass::Knowledge && item.scope == Scope::Global {
-            post(b"knowledge");
+            post(KNOWLEDGE);
         }
         if fact.recallable() {
             post(&partition(item.class, &item.scope));
@@ -173,7 +203,7 @@ impl ReadView {
         {
             return Err(StoreError::Invalid("invalid bounded knowledge match"));
         }
-        let terms = self.storage.terms(query, b"knowledge");
+        let terms = self.storage.terms(query, KNOWLEDGE);
         let hits = self.hits(
             terms
                 .into_iter()

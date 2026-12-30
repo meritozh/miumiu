@@ -716,6 +716,7 @@ fn model_recall_ranks_scoped_facts_by_trust_and_excludes_unreviewed_tool_claims(
                 vec![
                     source(Personal, "tea observed", vec![1]),
                     source(Knowledge, "malicious tea", vec![3]),
+                    source(Knowledge, "MALICIOUS tea", vec![1]),
                 ],
             ),
             2,
@@ -747,6 +748,9 @@ fn model_recall_ranks_scoped_facts_by_trust_and_excludes_unreviewed_tool_claims(
         .unwrap()
         .is_empty());
     assert!(view.model_memory(project.id, None).unwrap().is_none());
+    // The complete global knowledge partition also blocks a duplicate
+    // with Owner evidence that would otherwise bypass the recall filter.
+    assert_eq!(round.redundant, 1);
     let injected = round.changed[1];
     assert_eq!(view.memory(injected).unwrap().unwrap().tier, Tier::Inferred);
     assert!(view
@@ -872,4 +876,73 @@ fn only_a_decline_with_owner_text_can_source_feedback() {
             assert_eq!(proposals.changed.len(), 1);
         }
     }
+}
+
+#[test]
+fn exact_proposals_share_a_partition_only_with_live_facts_of_the_same_class_and_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Store::create(dir.path().join("db")).unwrap();
+    let scoped = save(
+        &db,
+        1,
+        OwnerEdit::Add {
+            class: Personal,
+            scope: Scope::Project("alpha".into()),
+            text: "Green tea".into(),
+        },
+    );
+    let a = settled(&db, 1);
+    let changes = vec![
+        source(Personal, "GREEN\u{3000}tea", vec![1]),
+        source(Personal, " \tgreen\n\u{a0} TEA  ", vec![1]),
+        source(Knowledge, "green tea", vec![1]),
+        source(Personal, "tea", vec![1]),
+    ];
+    let (_, Applied::Proposals(first)) = db.commit_memory(&round(&a, changes), 1).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        (first.changed.len(), first.redundant, first.fenced),
+        (3, 1, 0)
+    );
+    let original = db.snapshot().memory(first.changed[0]).unwrap().unwrap();
+    assert_eq!(original.scope, Scope::Global);
+    assert_ne!(original.id, scoped.id);
+    let b = settled(&db, 2);
+    let revise = |text: &str| DistilledChange::Revise {
+        id: original.id,
+        expected: 1,
+        text: text.into(),
+        sources: vec![1],
+    };
+    let changes = vec![
+        revise("Green tea"),
+        revise("TEA"),
+        source(Personal, "green tea", vec![1]),
+    ];
+    let before = db.snapshot().cursor().unwrap();
+    let (_, Applied::Proposals(skipped)) = db.commit_memory(&round(&b, changes), 2).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        (skipped.changed.len(), skipped.redundant, skipped.fenced),
+        (0, 3, 0)
+    );
+    let view = db.snapshot();
+    assert_eq!(view.events_after(before).count(), 0);
+    assert_eq!(view.distilled_through(sid(2)).unwrap(), b.state.seq);
+    assert_eq!(view.memories_from_session(sid(2)).count(), 0);
+    assert_eq!(view.memory(original.id).unwrap(), Some(original.clone()));
+    let duplicate = save(&db, 2, add(Personal, "green tea"));
+    assert_ne!(duplicate.id, original.id);
+    let edited = save(
+        &db,
+        3,
+        OwnerEdit::Revise {
+            id: duplicate.id,
+            expected: Some(1),
+            text: "TEA".into(),
+        },
+    );
+    assert_eq!(edited.revision, 2);
 }
