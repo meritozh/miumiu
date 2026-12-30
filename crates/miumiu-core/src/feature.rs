@@ -166,6 +166,17 @@ impl FeatureSnapshot {
         self.grants.contains_key(feature)
     }
 
+    pub fn without(
+        &self,
+        profile_id: impl Into<String>,
+        feature: &str,
+    ) -> Result<Self, FeatureProfileError> {
+        let retained: Vec<_> = self.grants.keys().map(FeatureId::as_str)
+            .filter(|id| *id != feature)
+            .collect();
+        self.attenuate(profile_id, &retained)
+    }
+
     pub fn attenuate(
         &self,
         profile_id: impl Into<String>,
@@ -319,6 +330,18 @@ mod tests {
         assert!(attenuated.contains_feature_id("workspace/read"));
         assert!(!attenuated.contains_feature_id("network/web"));
         assert_eq!(attenuated.grants["workspace/read"], parent.grants["workspace/read"]);
+    }
+
+    #[test]
+    fn without_removes_exactly_one_grant() {
+        let parent = snapshot("main", &[
+            ("workspace/read", json!({"root": "primary"})),
+            ("network/web", Value::Null),
+            ("orchestration/delegate", Value::Null),
+        ]);
+        let child = parent.without("child", "orchestration/delegate").unwrap();
+        assert_eq!(child, parent.attenuate("child", &["workspace/read", "network/web"]).unwrap());
+        child.ensure_attenuates(&parent).unwrap();
     }
 
     #[test]

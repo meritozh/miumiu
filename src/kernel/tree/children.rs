@@ -4,6 +4,7 @@ use crate::kernel::Kernel;
 use miumiu_core::{
     decide::{delegate, return_child},
     permission::{InteractionMode, RuntimeMode},
+    profiles::ORCHESTRATION_DELEGATE,
     session::SessionKind,
 };
 
@@ -48,16 +49,9 @@ impl Tree {
         if request.plan {
             spec.mode_ceiling.interaction = InteractionMode::Plan;
         }
-        let retained: Vec<_> = spec
-            .features
-            .grants
-            .keys()
-            .map(|id| id.as_str())
-            .filter(|name| *name != miumiu_core::profiles::ORCHESTRATION_DELEGATE)
-            .collect();
         spec.features = spec
             .features
-            .attenuate("child", &retained)
+            .without("child", ORCHESTRATION_DELEGATE)
             .map_err(|_| Rejection::Denied)?;
         spec.id = id;
         spec.disclose_memory = false;
