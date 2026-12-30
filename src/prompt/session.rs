@@ -33,13 +33,19 @@ impl SessionPrompts {
         features: &FeatureSnapshot,
         cwd: &Path,
         project: Option<&ProjectRecord>,
+        agents: &str,
     ) -> String {
         let request = PromptRequest {
             session_id: String::new(),
             project: project.cloned(),
         };
         let base = self.0.render(features, &request).system;
-        format!("{base}\n\nContext:\n- Workspace: {}", cwd.display())
+        let mut system = format!("{base}\n\nContext:\n- Workspace: {}", cwd.display());
+        if !agents.is_empty() {
+            system.push_str("\n\n");
+            system.push_str(agents);
+        }
+        system
     }
 }
 
@@ -70,9 +76,12 @@ mod tests {
         };
         let full = standard_snapshot();
         let cwd = tmp.path();
-        let frozen = prompts.system(&full, cwd, Some(&project));
-        assert_eq!(prompts.system(&full, cwd, Some(&project)), frozen);
-        assert!(frozen.contains(&format!("Workspace: {}", cwd.display())));
+        let frozen = prompts.system(&full, cwd, Some(&project), "local instructions");
+        assert_eq!(
+            prompts.system(&full, cwd, Some(&project), "local instructions"),
+            frozen
+        );
+        assert!(frozen.ends_with(&format!("Workspace: {}\n\nlocal instructions", cwd.display())));
         assert!(frozen.contains("Be precise") && frozen.contains("Use local sources"));
         assert!(frozen.contains("web_search") && frozen.contains("Demo: Check citations"));
         assert!(frozen.contains("opening memory card") && frozen.contains("call recall"));
@@ -86,7 +95,8 @@ mod tests {
             assert!(!frozen.contains(omitted));
         }
         project.instructions = Some("Changed instructions".into());
-        let limited = prompts.system(&FeatureSnapshot::default(), cwd, Some(&project));
+        let limited = prompts.system(&FeatureSnapshot::default(), cwd, Some(&project), "");
+        assert!(limited.ends_with(&format!("Workspace: {}", cwd.display())));
         assert!(limited.contains("Be precise") && limited.contains("Changed instructions"));
         assert!(!frozen.contains("Changed instructions"));
         for omitted in ["web_search", "Demo", "skill_read", "call recall", "recalled memories"] {
@@ -94,7 +104,7 @@ mod tests {
         }
         let empty = SessionPrompts::new(&[], &SkillCatalog::default())
             .unwrap()
-            .system(&full, cwd, None);
+            .system(&full, cwd, None, "");
         assert!(!empty.contains("skill_read") && !empty.contains("Project:"));
     }
 }

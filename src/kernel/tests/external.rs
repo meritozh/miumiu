@@ -302,6 +302,11 @@ async fn an_external_child_sends_only_the_committed_source_pinned_brief() {
     let kernel = Kernel::start(store, drivers).unwrap();
     private_fact(&kernel).await;
     let mut open = control::required(dir.path());
+    open.system.push_str("workspace-marker");
+    open.agents_files.push(AgentsFile {
+        path: "AGENTS.md".into(),
+        state: miumiu_core::session::AgentsFileState::Loaded,
+    });
     open.disclose_memory = true;
     let id = kernel.open(open).await.unwrap();
     let mut watch = kernel.watch(id, None);
@@ -339,9 +344,11 @@ async fn an_external_child_sends_only_the_committed_source_pinned_brief() {
     assert_eq!(value["goal"]["text"], "review");
     assert_eq!(value["goal"]["pin"]["purpose"], "Task");
     assert!(!text.contains("private wake"));
+    assert!(!text.contains("workspace-marker"));
     assert_eq!(agent.seen.lock().unwrap().prompts, [text]);
     assert!(records.iter().any(|r|matches!(&r.entry,Entry::ChildEnd {summary,..} if summary=="Unverified external report\nresult")));
     let page = kernel.watch(child, None).next().await.unwrap();
+    assert!(page.head.unwrap().spec.agents_files.is_empty());
     assert!(page
         .records
         .iter()

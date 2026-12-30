@@ -4,7 +4,7 @@ use crate::llm::providers::{mock::MockStreamEvent as Mock, wire::check_encoders}
 use miumiu_core::{
     decide::{Submission, WhenBusy},
     entry::{Author, Entry, Outcome, Part},
-    session::{ReceiptId, Seq, SessionId},
+    session::{AgentsFileState, ReceiptId, Seq, SessionId},
 };
 
 pub(super) async fn turn(kernel: &Kernel, id: SessionId, after: Seq, question: &str) -> Seq {
@@ -31,6 +31,87 @@ pub(super) async fn turn(kernel: &Kernel, id: SessionId, after: Seq, question: &
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn workspace_instructions_are_frozen_across_reopen_and_warm_forks_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = fixture(&dir, config());
+    let model = MockModel::from_stream_turns([vec![Mock::text("warm")], vec![Mock::text("cold")]]);
+    let app = start(&paths, &model).await;
+    let project = app
+        .create_project(
+            "Example".into(),
+            Some(app.workspace().display().to_string()),
+            None,
+        )
+        .await
+        .unwrap()
+        .record;
+    let cwd = app.workspace().join("sub");
+    fs::create_dir(&cwd).unwrap();
+    fs::write(app.workspace().join("AGENTS.md"), "project-marker").unwrap();
+    fs::write(cwd.join("AGENTS.md"), "old-marker").unwrap();
+    let options = || SessionOptions {
+        project: Some(&project),
+        workspace: Some(&cwd),
+        ..Default::default()
+    };
+    let open = app.prepare_session(options()).await.unwrap();
+    assert_eq!(open.agents_files.len(), 2);
+    assert_eq!(open.agents_files[1].path, "sub/AGENTS.md");
+    let outside = dir.path().join("unrelated");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("AGENTS.md"), "standalone-marker").unwrap();
+    fs::write(dir.path().join("AGENTS.md"), "ancestor-marker").unwrap();
+    let standalone = app
+        .prepare_session(SessionOptions {
+            workspace: Some(&outside),
+            ..options()
+        })
+        .await
+        .unwrap();
+    assert!(standalone.system.contains("standalone-marker"));
+    assert!(!standalone.system.contains("ancestor-marker"));
+    assert!(!standalone.system.contains("project-marker"));
+    let original = app.kernel().open(open).await.unwrap();
+    app.shutdown().await.unwrap();
+
+    fs::write(cwd.join("AGENTS.md"), "new-marker").unwrap();
+    fs::write(cwd.parent().unwrap().join("AGENTS.md"), [0xff]).unwrap();
+    let app = start(&paths, &model).await;
+    let kernel = app.kernel();
+    let warm = kernel.fork(original, 0).await.unwrap();
+    let cold = kernel
+        .fork_with(original, 0, app.prepare_session(options()).await.unwrap())
+        .await
+        .unwrap();
+    let warm_head = kernel.head(warm).await.unwrap().head;
+    let cold_head = kernel.head(cold).await.unwrap().head;
+    assert_eq!(
+        warm_head.spec.agents_files[0].state,
+        AgentsFileState::Loaded
+    );
+    assert_eq!(
+        cold_head.spec.agents_files[0].state,
+        AgentsFileState::Unreadable
+    );
+    turn(kernel, warm, 0, "warm").await;
+    turn(kernel, cold, 0, "cold").await;
+    let requests = model.requests();
+    let warm = requests[0].system.as_deref().unwrap();
+    let cold = requests[1].system.as_deref().unwrap();
+    assert!(
+        warm.contains("project-marker")
+            && warm.contains("old-marker")
+            && !warm.contains("new-marker")
+    );
+    assert!(
+        cold.contains("new-marker")
+            && !cold.contains("project-marker")
+            && !cold.contains("old-marker")
+    );
+    app.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -194,8 +275,11 @@ async fn a_second_provider_sees_only_eligible_facts_and_cannot_bypass_framing() 
             .await
             .unwrap();
     let kernel = app.kernel();
+    fs::write(app.workspace().join("AGENTS.md"), "child-marker").unwrap();
     let open = app.prepare_session(Default::default()).await.unwrap();
     let instructions = open.system.clone();
+    let files = open.agents_files.clone();
+    fs::remove_file(app.workspace().join("AGENTS.md")).unwrap();
     for (class, scope, text) in [
         (FactClass::Personal, Scope::Global, "private"),
         (FactClass::Knowledge, Scope::Global, "knowledge"),
@@ -228,6 +312,19 @@ async fn a_second_provider_sees_only_eligible_facts_and_cannot_bypass_framing() 
     assert_eq!(requests[0].system, requests[2].system);
     let child = requests[1].system.as_deref().unwrap();
     assert_eq!(child, instructions);
+    assert!(child.contains("child-marker"));
+    let rows = kernel.watch(id, None).next().await.unwrap().records;
+    let child_id = rows
+        .iter()
+        .find_map(|r| match r.entry {
+            Entry::Child { session, .. } => Some(session),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        kernel.head(child_id).await.unwrap().head.spec.agents_files,
+        files
+    );
     assert_eq!(
         requests[0].messages.last().unwrap().text_estimate(),
         format!("{CARD_HEADER}\ncustom change")

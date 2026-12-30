@@ -206,6 +206,7 @@ async fn runtime_profile_and_route_trust_limit_builtin_cards_and_exclude_externa
         .await
         .unwrap();
     assert!(!pinned.disclose_memory);
+    fs::write(app.workspace().join("AGENTS.md"), "builtin only").unwrap();
     let external = app
         .prepare_session(SessionOptions {
             agent: SessionAgent::External("review"),
@@ -214,9 +215,11 @@ async fn runtime_profile_and_route_trust_limit_builtin_cards_and_exclude_externa
         .await
         .unwrap();
     assert!(external.system.is_empty() && !external.disclose_memory);
+    assert!(external.agents_files.is_empty());
     let external_id = app.kernel().fork_with(id, 0, external).await.unwrap();
     let head = app.kernel().head(external_id).await.unwrap().head;
     assert!(head.owner_card.is_none());
+    assert!(head.spec.agents_files.is_empty());
     assert_eq!(head.system, BlobRef::of(b""));
     assert_eq!(head.tools, BlobRef::of(b"[]"));
     app.shutdown().await.unwrap();

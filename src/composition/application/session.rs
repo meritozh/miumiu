@@ -1,13 +1,13 @@
 //! Prepare the host-controlled fields for both open and cold fork. A
 //! transport supplies the selected project and agent, never prompt bytes.
 use super::Composition;
-use crate::kernel::OpenSession;
+use crate::{kernel::OpenSession, prompt::agents};
 use anyhow::{ensure, Result};
 use miumiu_core::llm::{ReasoningEffort, RouteConfig};
 use miumiu_core::{
     agents::BUILTIN,
     permission::{Asked, DriverModes},
-    profiles::{SessionMemory, KNOWLEDGE_MEMORY},
+    profiles::{SessionMemory, KNOWLEDGE_MEMORY, WORKSPACE_READ},
     session::{AgentRef, Model},
     workspace::ProjectRecord,
 };
@@ -36,11 +36,11 @@ pub struct SessionOptions<'a> {
 impl Composition {
     pub async fn prepare_session(&self, options: SessionOptions<'_>) -> Result<OpenSession> {
         ensure!(!self.stop.is_cancelled(), "composition is stopping");
-        let cwd = self.session_workspace(
-            options
-                .workspace
-                .or_else(|| options.project?.workspace_root.as_deref().map(Path::new)),
-        )?;
+        let project_root = options
+            .project
+            .and_then(|p| p.workspace_root.as_deref())
+            .map(Path::new);
+        let cwd = self.session_workspace(options.workspace.or(project_root))?;
         let features = options.memory.features(&self.features)?;
         let profile = match options.agent {
             SessionAgent::External(id) => Some(id),
@@ -83,14 +83,24 @@ impl Composition {
         };
         let (model, trusted) = self.router.session_binding(pinned.as_ref())?;
         let disclose_memory = trusted && features.contains_feature_id(KNOWLEDGE_MEMORY);
-        let system = self.prompts.system(&features, &cwd, options.project);
+        let docs = if features.contains_feature_id(WORKSPACE_READ) {
+            let root = project_root
+                .filter(|root| cwd.starts_with(root))
+                .unwrap_or(&cwd);
+            agents::load(&self.sandbox, root, &cwd)
+        } else {
+            Default::default()
+        };
+        let system = self
+            .prompts
+            .system(&features, &cwd, options.project, &docs.text);
         Ok(OpenSession {
             agent: AgentRef::Builtin {
                 route: BUILTIN.into(),
             },
             project,
             cwd,
-            agents_files: Vec::new(),
+            agents_files: docs.files,
             mode,
             features,
             model,

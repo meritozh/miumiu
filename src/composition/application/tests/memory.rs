@@ -317,6 +317,8 @@ async fn untrusted_pinned_chat_has_no_disclosure_but_trusted_upkeep_still_distil
         r#"{"changes":[{"op":"add","class":"personal","text":"tea","sources":[1]}]}"#,
     )]]);
     let app = start_with_routes(&paths, &distiller, &chat).await;
+    let sentinel = "workspace-only-marker";
+    fs::write(app.workspace().join("AGENTS.md"), sentinel).unwrap();
     let kernel = app.kernel();
     let (id, through) = chat_without_disclosure(
         &app,
@@ -347,6 +349,14 @@ async fn untrusted_pinned_chat_has_no_disclosure_but_trusted_upkeep_still_distil
         .await
         .unwrap();
     assert_eq!(distiller.request_count(), 1);
+    assert!(chat.requests()[0]
+        .system
+        .as_deref()
+        .unwrap()
+        .contains(sentinel));
+    for request in distiller.requests() {
+        assert!(!serde_json::to_string(&request).unwrap().contains(sentinel));
+    }
     assert_eq!(kernel.distilled_through(id).await.unwrap(), through);
     assert!(kernel
         .memories(None, None, 10)

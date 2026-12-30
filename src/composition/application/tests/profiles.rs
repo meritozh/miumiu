@@ -29,9 +29,15 @@ async fn check_runtime_profile(id: &str, grants: &[&str], expected: &[&str]) {
 
     let model = MockModel::from_stream_turns([vec![Mock::text("done")]]);
     let app = start(&paths, &model).await;
+    let sentinel = "workspace-profile-marker";
+    fs::write(app.workspace().join("AGENTS.md"), sentinel).unwrap();
     assert_eq!(app.skills.packages.len(), 1);
     assert_eq!(app.mcp.manager.list_tools().await.len(), 1);
     let open = app.prepare_session(Default::default()).await.unwrap();
+    assert_eq!(
+        open.agents_files.len(),
+        usize::from(grants.contains(&WORKSPACE_READ))
+    );
     assert_eq!(
         open.features,
         app.config().agents.default_snapshot().unwrap()
@@ -41,6 +47,10 @@ async fn check_runtime_profile(id: &str, grants: &[&str], expected: &[&str]) {
     let view = super::capabilities::builtin(&app, session).await;
     app.shutdown().await.unwrap();
     let requests = model.requests();
+    assert_eq!(
+        requests[0].system.as_deref().unwrap().contains(sentinel),
+        grants.contains(&WORKSPACE_READ)
+    );
     let tools = requests[0]
         .tools
         .iter()

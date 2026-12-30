@@ -1,3 +1,4 @@
+pub(crate) mod agents;
 mod session;
 pub use session::SessionPrompts;
 
