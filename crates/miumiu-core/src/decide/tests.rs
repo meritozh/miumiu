@@ -885,10 +885,17 @@ fn legacy_approvals_have_no_details() {
 }
 
 #[test]
-fn approval_body_stops_before_a_split_character() {
-    let prefix = "x".repeat(MAX_APPROVAL_BODY_BYTES - 1);
-    assert_eq!(
-        ApprovalBody::command(format!("{prefix}好")),
-        ApprovalBody::Command(prefix)
-    );
+fn approval_body_marks_truncation_preserves_tail_and_respects_utf8() {
+    let prefix = "x".repeat(MAX_APPROVAL_BODY_BYTES);
+    let tail = "; rm -rf ~";
+    let ApprovalBody::Command(text) = ApprovalBody::command(format!("{prefix}好{tail}")) else {
+        panic!("expected command body");
+    };
+    assert!(text.len() <= MAX_APPROVAL_BODY_BYTES);
+    assert!(text.contains("truncated"));
+    assert!(text.starts_with("xxxx"));
+    assert!(text.ends_with(tail));
+
+    let short = "echo 好";
+    assert_eq!(ApprovalBody::command(short), ApprovalBody::Command(short.into()));
 }

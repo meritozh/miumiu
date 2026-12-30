@@ -168,7 +168,14 @@ impl<'a> Calls<'a> {
             return Ok(());
         }
         let command = match &request.subject {
-            Some(v2::RequestPermissionSubject::Command(cmd)) => Some(ApprovalBody::command(cmd.command.clone())),
+            Some(v2::RequestPermissionSubject::Command(cmd)) => {
+                let sanitized: String = cmd
+                    .command
+                    .chars()
+                    .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+                    .collect();
+                Some(ApprovalBody::command(sanitized))
+            }
             _ => None,
         };
         let update = match request.subject {

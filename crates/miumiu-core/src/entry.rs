@@ -209,9 +209,15 @@ impl ApprovalBody {
         Self::Input(Self::bounded(text.into()))
     }
 
-    fn bounded(mut text: String) -> String {
-        text.truncate(text.floor_char_boundary(MAX_APPROVAL_BODY_BYTES));
-        text
+    fn bounded(text: String) -> String {
+        if text.len() <= MAX_APPROVAL_BODY_BYTES {
+            return text;
+        }
+        const EDGE: usize = MAX_APPROVAL_BODY_BYTES / 2 - 48;
+        let head = &text[..text.floor_char_boundary(EDGE)];
+        let tail = &text[text.ceil_char_boundary(text.len() - EDGE)..];
+        let omitted = text.len().saturating_sub(head.len() + tail.len());
+        format!("{head}\n… [truncated {omitted} bytes] …\n{tail}")
     }
 }
 
