@@ -264,3 +264,107 @@ async fn each_session_uses_its_frozen_models_window_before_generation() {
     assert_eq!(model.request_count(), 1);
     kernel.shutdown().await.unwrap();
 }
+
+async fn run_turn(kernel: &Kernel, id: SessionId, turn: u64, text: &str) {
+    kernel
+        .submit(id, input(text, WhenBusy::Reject))
+        .await
+        .unwrap();
+    through_turn(&mut kernel.watch(id, None), turn).await;
+}
+
+async fn tool_history(path: &Path, summary: &str) -> (Kernel, SessionId, MockModel, String) {
+    let output = "界".repeat(800);
+    let model = MockModel::from_stream_turns([
+        vec![Mock::tool_call("a", "echo", json!({"text":output}))],
+        vec![Mock::text("done")],
+        vec![Mock::text(summary)],
+        vec![Mock::text("reply")],
+        vec![Mock::text("next")],
+    ]);
+    let kernel = Kernel::start(
+        mmdb::Store::create(path.join("store")).unwrap(),
+        Drivers {
+            input_tokens: Arc::new(|_| Ok(4096)),
+            tools: Arc::new(Echo::read()),
+            ..drivers(path, model.clone())
+        },
+    )
+    .unwrap();
+    let id = kernel.open(chat(path)).await.unwrap();
+    run_turn(&kernel, id, 1, "echo").await;
+    run_turn(&kernel, id, 2, &"r".repeat(1300)).await;
+    (kernel, id, model, output)
+}
+
+#[tokio::test]
+async fn summarizer_sees_shrunk_tool_outputs_while_the_log_and_reply_keep_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (kernel, id, model, output) = tool_history(dir.path(), &checkpoint("saved")).await;
+    run_turn(&kernel, id, 3, "continue").await;
+    let requests = model.requests();
+    let original = &requests[1];
+    let maintenance = &requests[2];
+    assert_eq!(original.messages[2].text_estimate(), output);
+    assert_eq!(maintenance.messages[..2], original.messages[..2]);
+    let edge = "界".repeat(170);
+    assert_eq!(
+        maintenance.messages[2].text_estimate(),
+        format!("{edge}\n… [1380 bytes of tool output omitted before summarizing] …\n{edge}")
+    );
+    let reply = &requests[3];
+    assert_eq!(reply.system, original.system);
+    assert_eq!(reply.tools, original.tools);
+    assert!(reply.messages[0].text_estimate().contains("saved"));
+    assert_eq!(reply.messages[1].text_estimate(), "r".repeat(1300));
+    assert_eq!(requests[4].messages[..reply.messages.len()], reply.messages);
+    kernel
+        .reader
+        .read(move |db| {
+            assert!(db.session(id)?.unwrap().window.iter().any(
+                |r| matches!(&r.entry, Entry::Outcome { result, .. } if result.text() == output)
+            ));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn oversized_summarizer_input_compacts_after_shrinking() {
+    use crate::kernel::compaction::{prepare, Generation};
+    use miumiu_core::render::Message;
+    let dir = tempfile::tempdir().unwrap();
+    let (kernel, id, _, _) = tool_history(dir.path(), "invalid").await;
+    kernel
+        .reader
+        .read(move |db| {
+            let view = db.session(id)?.unwrap();
+            let mut plan = render(&db.head(id)?.unwrap(), &view.window);
+            let Message::Tool { text, .. } = &mut plan.messages[2] else {
+                panic!()
+            };
+            *text = "x".repeat(10000);
+            assert!(serde_json::to_vec(&plan.messages[..3]).unwrap().len() > 2 * 4096);
+            assert!(matches!(
+                prepare(plan, &view, 4096, true)?,
+                Generation::Summarize(_)
+            ));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn rejected_checkpoint_reply_keeps_full_tool_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let (kernel, _, model, output) = tool_history(dir.path(), "invalid").await;
+    let requests = model.requests();
+    assert!(requests[2].messages[2].text_estimate().contains("omitted"));
+    assert_eq!(requests[3].messages[2].text_estimate(), output);
+    assert_eq!(requests[3].messages[..3], requests[1].messages[..]);
+    kernel.shutdown().await.unwrap();
+}
